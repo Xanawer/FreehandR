@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
+pub mod oauth;
+
 pub const AGENT_NAME: &str = "Freehand";
 pub const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 pub const RESOURCE: &str = "https://api.openai.com/v1";
@@ -413,7 +415,7 @@ struct Callback {
 }
 
 impl Callback {
-    fn start(state: String, port: u16) -> std::io::Result<Callback> {
+    fn start(state: String, port: u16, path: &'static str) -> std::io::Result<Callback> {
         let listener = TcpListener::bind(("127.0.0.1", port)).or_else(|e| {
             if port == 0 {
                 Err(e)
@@ -443,8 +445,8 @@ impl Callback {
             let n = conn.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/").to_string();
-            let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-            if path != CALLBACK_PATH {
+            let (requested, query) = target.split_once('?').unwrap_or((&target, ""));
+            if requested != path {
                 let _ = conn.write_all(&page(404, "Not found."));
                 continue;
             }
@@ -454,18 +456,33 @@ impl Callback {
                 continue;
             }
             if util::truthy(q.get("error")) {
-                let _ = conn.write_all(&page(400, "ChatGPT was not connected. You can close this window."));
+                let _ = conn.write_all(&page(400, "Sign-in was not completed. You can close this window."));
             } else if !util::truthy(q.get("code")) {
                 let _ = conn.write_all(&page(400, "The callback did not contain an authorization code."));
                 q = Map::new();
                 q.insert("error".into(), json!("missing_code"));
             } else {
-                let _ = conn.write_all(&page(200, "Signed in. You can close this window and return to the terminal."));
+                let _ = conn.write_all(&page(200, "Code received. Return to Freehand to check your sign-in."));
             }
             let _ = tx.send(q);
             return;
         });
         Ok(Callback { port, rx, stop })
+    }
+
+    fn wait(&self, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<Map<String, Value>, AuthError> {
+        let end = std::time::Instant::now() + timeout;
+        loop {
+            if cancelled() {
+                return Err(AuthError::Temporary("sign-in cancelled".into()));
+            }
+            let wait = end.saturating_duration_since(std::time::Instant::now());
+            match self.rx.recv_timeout(wait.min(Duration::from_millis(100))) {
+                Ok(v) => return Ok(v),
+                Err(mpsc::RecvTimeoutError::Timeout) if !wait.is_zero() => continue,
+                _ => return Err(AuthError::Temporary("timed out waiting for the browser sign-in".into())),
+            }
+        }
     }
 
     fn redirect_uri(&self) -> String {
@@ -526,7 +543,7 @@ pub fn login_cancelable(
     rand::thread_rng().fill_bytes(&mut vb);
     let verifier = b64url(&vb);
     let (state, nonce) = (random_token(32), random_token(32));
-    let cb = Callback::start(state.clone(), port).map_err(tmp)?;
+    let cb = Callback::start(state.clone(), port, CALLBACK_PATH).map_err(tmp)?;
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
     let scope = scope();
     let redirect = cb.redirect_uri();
@@ -554,16 +571,7 @@ pub fn login_cancelable(
     let url = format!("{}/api/accounts/authorize?{query}", auth_base());
     notify(&format!("Continue with ChatGPT in your browser. If it does not open, visit:\n{url}"));
     open(&url);
-    let end = std::time::Instant::now() + timeout;
-    let result = loop {
-        check()?;
-        let wait = end.saturating_duration_since(std::time::Instant::now());
-        match cb.rx.recv_timeout(wait.min(Duration::from_millis(100))) {
-            Ok(v) => break v,
-            Err(mpsc::RecvTimeoutError::Timeout) if !wait.is_zero() => continue,
-            _ => return Err(AuthError::Temporary("timed out waiting for the browser sign-in".into())),
-        }
-    };
+    let result = cb.wait(timeout, cancelled)?;
     check()?;
     drop(cb);
     if let Some(e) = result.get("error").and_then(Value::as_str) {

@@ -285,3 +285,21 @@ fn gateway_discovery_uses_its_own_key_and_lists_every_family_on_the_shared_route
     assert!(requests[0].header("authorization").is_none());
     assert!(requests[1].header("authorization").is_some());
 }
+
+#[test]
+fn jcode_provider_login_is_oauth_but_positional_openai_and_anthropic_are_still_keys() {
+    let home = tempfile::tempdir().unwrap();
+    for (service, alias, host) in [("openai", "codex", "auth.openai.com"), ("anthropic", "claude", "claude.com")] {
+        for args in [vec!["login", "--provider", service], vec!["login", alias]] {
+            let out = cli(home.path()).args(args).arg("--no-browser").output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("https://{host}/")));
+        }
+        let out = cli(home.path()).args(["login", service]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("No key given"));
+        let out = cli(home.path()).args(["models", "--provider", alias]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+    }
+    assert!(!home.path().join("auth.json").exists());
+}

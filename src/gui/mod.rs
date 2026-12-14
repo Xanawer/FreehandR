@@ -128,6 +128,7 @@ struct App {
     status: Option<Job>,
     /// Signed in with ChatGPT, as the last `freehand status` found it.
     signed_in: bool,
+    oauth: [bool; 2],
     login: Option<(Job, &'static str)>,
     device: Option<copilot::DeviceLogin>,
     consent: bool,
@@ -177,6 +178,7 @@ impl App {
             toast: None,
             status: None,
             signed_in: auth::Store::default().has_login(),
+            oauth: auth::oauth::OAuth::ALL.map(|p| auth::Store::default().has_oauth(p)),
             login: None,
             device: None,
             consent: false,
@@ -301,7 +303,9 @@ impl App {
     }
 
     fn model_source(&self) -> String {
-        if crate::runtime::cliproxy::active(&self.chat().cfg) {
+        if let Ok(Some(p)) = auth::oauth::OAuth::selected(&self.chat().cfg) {
+            p.id().into()
+        } else if crate::runtime::cliproxy::active(&self.chat().cfg) {
             "cliproxy".into()
         } else {
             self.chat().provider()
@@ -377,11 +381,12 @@ impl App {
         if self.status.as_ref().and_then(Job::finished).is_some() {
             self.status = None;
             self.signed_in = auth::Store::default().has_login();
+            self.oauth = auth::oauth::OAuth::ALL.map(|p| auth::Store::default().has_oauth(p));
             self.saved_keys = auth::Store::default().api_keys().keys().cloned().collect();
         }
         if let Some((out, what)) = self.login.as_ref().and_then(|(j, w)| j.finished().map(|o| (o, *w))) {
             self.login = None;
-            if out.ok && what == "CLIProxy" && self.chat().dir.is_none() {
+            if out.ok && matches!(what, "CLIProxy" | "Codex OAuth" | "Claude OAuth") && self.chat().dir.is_none() {
                 let chat = self.chat();
                 let next = if chat.is_loose() {
                     Chat::new_loose(Default::default())
@@ -1193,12 +1198,36 @@ impl App {
                 });
             });
         });
+        group_label(ui, "Subscription sign-in", p);
+        group(ui, p, |ui| {
+            for (i, provider) in auth::oauth::OAuth::ALL.into_iter().enumerate() {
+                let signed = self.oauth[i];
+                let detail = if signed { "Signed in" } else { "Sign in and use for new chats" };
+                detail_row(ui, provider.label(), detail, p, |ui| {
+                    ui.add_enabled_ui(!working, |ui| {
+                        if button(ui, if signed { "Sign out" } else { "Sign in" }, !signed, p) {
+                            let ctx = self.notify.clone();
+                            let args: &[&str] = if signed {
+                                &["logout", provider.id()]
+                            } else {
+                                &["login", provider.id(), "--default"]
+                            };
+                            let job = Job::run(args, None, move || ctx());
+                            self.login = Some((job, if signed { "Sign out" } else { provider.label() }));
+                        }
+                    });
+                });
+            }
+        });
         if let Some((_, what)) = &self.login {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 ui.add(egui::Spinner::new().size(12.0).color(p.faint));
-                let text =
-                    if *what == "ChatGPT sign-in" { "Finish the sign-in in your browser…" } else { "Working…" };
+                let text = if matches!(*what, "ChatGPT sign-in" | "Codex OAuth" | "Claude OAuth") {
+                    "Finish the sign-in in your browser…"
+                } else {
+                    "Working…"
+                };
                 ui.label(RichText::new(text).font(theme::font(12.5)).color(p.muted));
             });
         }
@@ -1272,8 +1301,7 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            let note = "Claude models need an Anthropic API key: Anthropic has no sign-in. \
-                        Keys are saved in auth.json in Freehand's folder, readable only by you.";
+            let note = "Keys are saved in auth.json in Freehand's folder, readable only by you.";
             ui.add(egui::Label::new(RichText::new(note).font(theme::font(12.0)).color(p.faint)).wrap());
             ui.add_space(8.0);
         });

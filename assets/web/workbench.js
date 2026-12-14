@@ -1300,15 +1300,18 @@
       let data = await request("connections");
       if (!active(body)) return;
       body.classList.add("models-simple");
-      const ordered = [...data.presets.filter((p) => p.id === "chatgpt"),
-        ...data.presets.filter((p) => !["chatgpt", "custom", "ollama", "lmstudio"].includes(p.id)),
+      const subscriptions = ["chatgpt", "codex", "claude"];
+      const ordered = [...data.presets.filter((p) => subscriptions.includes(p.id)),
+        ...data.presets.filter((p) => ![...subscriptions, "custom", "ollama", "lmstudio"].includes(p.id)),
         ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
       // the service a connection is to; none for a gateway, which routes each model where its name says, whatever
       // the endpoint left beside it
-      const serviceOf = (p) => p.config.gateway ? null : data.presets.find((x) => x.name === p.name)
+      const serviceOf = (p) => p.config.gateway ? null : subscriptions.includes(p.config.auth)
+        ? data.presets.find((x) => x.id === p.config.auth)
+        : data.presets.find((x) => x.name === p.name && !["codex", "claude"].includes(x.id))
         || data.presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config.api_base || "")
           && x.config.provider === p.config.provider
-          && (x.config.auth === "chatgpt") === (p.config.auth === "chatgpt"));
+          && !subscriptions.includes(x.config.auth));
       const mark = (p) => {
         const initial = ((p.name || "?").trim() || "?").slice(0, 1).toUpperCase(), service = serviceOf(p);
         if (p.config.gateway) return brandTile([], initial);
@@ -1318,7 +1321,7 @@
       // the exact ID stays in the tooltip and in what is saved
       const modelOf = (p) => p.config.model || p.default_model || "";
       const nameOf = (id) => id ? [modelLabel(id), modelSource(id)].filter(Boolean).join(" · ") : "";
-      const signs = (p) => p.config.provider === "copilot" || p.config.auth === "chatgpt"
+      const signs = (p) => p.config.provider === "copilot" || subscriptions.includes(p.config.auth)
         || (serviceOf(p)?.id === "chatgpt");
       const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
         : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
@@ -1434,6 +1437,19 @@
                 "需要安装可选的官方 SDK；使用你的 Copilot 订阅。"),
             button(tr("Sign in with GitHub", "使用 GitHub 登录"), () => signIn(() => request("connections")
               .then((d) => { data = d; if (active(body)) draw(); }), "copilot"), "ink"));
+          }
+          if (["codex", "claude"].includes(p.config.auth)) {
+            const service = p.config.auth, label = serviceOf(p).name;
+            const refresh = async () => { data = await request("connections"); if (active(body)) draw(); };
+            if (!p.credential?.ready) return sub(label, tr("Sign in to use this connection.", "登录后使用此连接。"),
+              button(tr("Sign in", "登录"), () => signIn(refresh, service), "ink"));
+            return sub(label, tr("Signed in", "已登录"), button(tr("Sign out", "退出登录"), async () => {
+              if (!await danger(tr(`Sign out of ${label}?`, `退出 ${label}？`),
+                tr("Removes the local sign-in for all connections using this account.", "删除此账户的本地登录。"),
+                tr("Sign out", "退出登录"))) return;
+              await api("/api/logout", { service });
+              await refresh();
+            }, "quiet-btn"));
           }
           if (signs(p)) {
             if (p.credential?.ready) return sub(tr("ChatGPT", "ChatGPT"), tr("Signed in with your ChatGPT plan.",
@@ -1715,6 +1731,8 @@
             tile.type = "button";
             tile.dataset.service = preset.id;
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
+              : preset.id === "codex" ? tr("OpenAI subscription, no key", "OpenAI 订阅，无需密钥")
+              : preset.id === "claude" ? tr("Anthropic subscription, no key", "Anthropic 订阅，无需密钥")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
               : preset.id === "cliproxy" ? tr("Local model pool", "本机模型池")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
@@ -1856,6 +1874,10 @@
             "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
           button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
             () => ready ? create() : signIn(create, "copilot"), "ink")));
+        } else if (["codex", "claude"].includes(preset.id)) {
+          nodes.push(actions(tr("Your browser will open for sign-in. No API key needed.", "在浏览器中登录，无需密钥。"),
+            button(preset.ready ? tr("Add", "添加") : tr("Sign in", "登录"),
+              () => preset.ready ? create() : signIn(create, preset.id), "ink")));
         } else if (preset.id === "chatgpt") {
           const ready = data.items.some((p) => serviceOf(p)?.id === "chatgpt" && p.credential?.ready);
           nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
@@ -1901,6 +1923,9 @@
             if (signin?.done) { await then(); return; }
             await new Promise((r) => setTimeout(r, 1500));
             const next = await api(withCwd("/api/settings")).catch(() => null);
+            if (next?.signin?.service && next.signin.service !== service) {
+              throw new Error(tr("Another sign-in started.", "已开始另一次登录。"));
+            }
             if (next?.signin) signin = next.signin;
           }
           if (active(body)) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
@@ -1967,7 +1992,8 @@
       };
       // what a row says under its name: the model, then whether it can be used yet
       const status = (p) => {
-        const source = p.credential?.source, signs = p.config.auth === "chatgpt" || p.config.provider === "copilot";
+        const source = p.credential?.source;
+        const signs = ["chatgpt", "codex", "claude"].includes(p.config.auth) || p.config.provider === "copilot";
         const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
           "client-key": tr("Local client key", "本机客户端密钥"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
@@ -2099,7 +2125,8 @@
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
-        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
+        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["codex", "Codex OAuth"], ["claude", "Claude OAuth"],
+        ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
         ["none", tr("No authentication", "无需认证")]],
       values.auth || "auto");
       authentication.setAttribute("aria-label", "Authentication");
@@ -2126,10 +2153,9 @@
         fields[name] = f.input;
         return f.wrap;
       };
-      const signInHint = text(tr("Use Continue with ChatGPT in Accounts and keys below to sign in. "
-        + "Signing in and choosing a default connection are separate steps.",
-      "请使用下方“账号和密钥”中的“使用 ChatGPT 继续”完成登录；登录与选择默认连接是两个独立操作。"));
-      const showSignIn = () => { signInHint.hidden = authentication.value !== "chatgpt"; };
+      const signInHint = text(tr("Save this connection, then sign in under Models. Use the official endpoint only.",
+        "保存连接后，请在“模型”页面登录。仅限使用官方接口。"));
+      const showSignIn = () => { signInHint.hidden = !["chatgpt", "codex", "claude"].includes(authentication.value); };
       authentication.addEventListener("change", showSignIn);
       showSignIn();
       const model = entry("model", profile ? tr("Model", "模型") : tr("Default model", "默认模型"),
@@ -2202,8 +2228,8 @@
           "Tokens available for context. Your entry overrides the connection's catalog defaults.",
           "上下文可用 Token 数；手动填写可覆盖目录建议值。"), "", "tokens"),
         entry("max_output_tokens", tr("Output token limit", "输出 Token 上限"), tr(
-          "Maximum tokens per reply. ChatGPT sign-in ignores this setting.",
-          "每次回复的 Token 上限；ChatGPT 登录模式不使用此项。"), "", "tokens"),
+          "Maximum tokens per reply. ChatGPT and Codex ignore this setting.",
+          "每次回复的 Token 上限；ChatGPT 和 Codex 登录模式不使用此项。"), "", "tokens"),
       ];
       const limitNote = text("", "model-limit-note");
       limitNote.setAttribute("role", "status");
@@ -2433,6 +2459,9 @@
           throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
             "请使用大写密钥变量名，例如 CUSTOM_API_KEY。"));
         }
+        if (["codex", "claude"].includes(next.auth) && (key.value || removeKey)) {
+          throw new Error(tr("Clear the API key change before switching to OAuth.", "请先清除密钥更改，再切换到 OAuth。"));
+        }
         if (authentication.value === "chatgpt" && (next.provider !== "openai-responses" || next.gateway
             || next.api_base && next.api_base.replace(/\/+$/, "") !== "https://api.openai.com/v1")) {
           throw new Error(tr("ChatGPT sign-in is only for the official OpenAI Responses endpoint.",
@@ -2483,10 +2512,9 @@
       if (profile) identity.push(card(tr("Name", "名称"), "", profileName));
       const forNew = profile && !profile.id ? [card(tr("Use for new conversations", "用于新会话"), "",
         toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations", "用于新会话")))] : [];
-      // A key means nothing to a ChatGPT sign-in or to a local server without authentication.
       const showKey = () => {
-        keyCard.hidden = provider.value === "copilot" || (Boolean(profile)
-          && ["chatgpt", "none"].includes(authentication.value));
+        keyCard.hidden = provider.value === "copilot" || ["codex", "claude"].includes(authentication.value)
+          || (Boolean(profile) && ["chatgpt", "none"].includes(authentication.value));
       };
       authentication.addEventListener("change", showKey);
       showKey();

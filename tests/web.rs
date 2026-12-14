@@ -1375,3 +1375,32 @@ fn cliproxy_preset_checks_the_local_pool_without_pasting_or_saving_a_key() {
     }
     assert!(!a.home.join("auth.json").exists());
 }
+
+#[test]
+fn oauth_presets_are_separate_from_keys_and_never_expose_tokens() {
+    let a = App::start(None);
+    let overview = "/api/workbench/connections";
+    let path = "/api/workbench/connection";
+    for (id, provider) in [("codex", "openai-responses"), ("claude", "anthropic")] {
+        let v = a.get(overview);
+        let preset = v["presets"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap();
+        assert_eq!(preset["config"], json!({"auth":id,"provider":provider}));
+        let mut profile = json!({"name":id,"default":true,"config":preset["config"]});
+        profile["config"]["api_base"] = json!("https://proxy.example/v1");
+        assert_eq!(a.post(path, profile.clone()).0, 400);
+        profile["config"] = preset["config"].clone();
+        profile["key"] = json!("not-a-key");
+        assert_eq!(a.post(path, profile.clone()).0, 400);
+        profile["key"] = Value::Null;
+        a.ok(path, profile);
+        assert_eq!(a.get("/api/settings")["current"], id);
+        let marker = uuid::Uuid::new_v4().to_string();
+        util::write_json(&a.home.join("auth.json"), &json!({"oauth":{(id):{"refresh_token":marker}}})).unwrap();
+        let settings = a.get("/api/settings");
+        assert_eq!(settings["connection_credential"]["source"], "sign-in");
+        assert!(!settings.to_string().contains(&marker));
+        assert!(!a.get(overview).to_string().contains(&marker));
+        let after = a.ok("/api/logout", json!({"service":id}));
+        assert_eq!(after["connection_credential"]["ready"], false);
+    }
+}

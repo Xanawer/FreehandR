@@ -1,4 +1,5 @@
 //! Model lists follow the session's connection even if another one is now active.
+use crate::runtime::auth::oauth::{OAuth, CODEX_BASE};
 use crate::runtime::{agent, auth, cliproxy, http, providers};
 use crate::{pyjson, session, util};
 use serde_json::{json, Map, Value};
@@ -211,6 +212,9 @@ fn proxy_models() -> Result<Vec<String>, DiscoveryError> {
 }
 
 fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
+    if let Some(p) = OAuth::selected(cfg).map_err(sign_in_failure)? {
+        return oauth_models(p).map(|list| list.into_iter().map(|(slug, _, _)| slug).collect());
+    }
     if cliproxy::active(cfg) {
         return proxy_models();
     }
@@ -273,6 +277,31 @@ fn http_failure(error: http::HttpError) -> DiscoveryError {
     }
 }
 
+pub(crate) type Catalog = Vec<(String, String, Option<i64>)>;
+
+pub(crate) fn oauth_models(p: OAuth) -> Result<Catalog, DiscoveryError> {
+    let store = auth::Store::default();
+    let mut retry = false;
+    loop {
+        let token = store.oauth_token(p, retry).map_err(sign_in_failure)?;
+        let mut headers = p.headers(&token);
+        let base = providers::defaults(p.provider()).0;
+        let url = match p {
+            OAuth::Codex => format!("{CODEX_BASE}/models?client_version=1.0.0"),
+            OAuth::Claude => {
+                headers.push(("anthropic-version".into(), providers::anthropic::API_VERSION.into()));
+                format!("{base}/v1/models?limit=1000")
+            }
+        };
+        let borrowed = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>();
+        match http::get_json_with(&url, &borrowed, Duration::from_secs(5)) {
+            Err(http::HttpError::Status { status: 401, .. }) if !retry => retry = true,
+            Err(e) => return Err(http_failure(e)),
+            Ok(data) => return Ok(catalog(data, p.provider(), base, true)),
+        }
+    }
+}
+
 /// A plain API list contains IDs only. Only a plan, Anthropic or an explicit refresh supplies shared metadata.
 pub(crate) fn query(
     provider: &str,
@@ -293,20 +322,23 @@ pub(crate) fn query(
         http::get_json(&format!("{base}/models"), (!token.is_empty()).then_some(token), timeout)
     }
     .map_err(http_failure)?;
-    let rows = service_rows(data, anthropic, refresh);
+    Ok(catalog(data, provider, base, refresh))
+}
+
+fn catalog(data: Value, provider: &str, base: &str, refresh: bool) -> Catalog {
+    let rows = service_rows(data, provider == providers::ANTHROPIC, refresh);
     if refresh {
         let responses = (provider == providers::RESPONSES).then_some(base);
         let _ = session::remember_metadata(&rows, responses);
     }
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .filter(|m| m.get("visibility").is_none_or(|v| v == "list"))
         .filter_map(|m| {
             let slug = m.get("slug")?.as_str().filter(|s| !s.is_empty())?;
             let label = m["display_name"].as_str().filter(|s| !s.is_empty()).unwrap_or(slug);
             Some((slug.to_owned(), label.to_owned(), m["context_window"].as_i64()))
         })
-        .collect())
+        .collect()
 }
 
 fn service_rows(mut data: Value, anthropic: bool, refresh: bool) -> Vec<Value> {

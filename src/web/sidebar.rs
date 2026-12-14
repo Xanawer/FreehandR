@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub(super) fn service(cfg: &Obj, kind: &str) -> String {
+    if let Ok(Some(p)) = crate::runtime::auth::oauth::OAuth::selected(cfg) {
+        return p.label().into();
+    }
     if crate::runtime::cliproxy::active(cfg) {
         return "CLIProxy".into();
     }

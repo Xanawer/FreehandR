@@ -139,6 +139,30 @@ An API key in the environment also works, for example `OPENAI_API_KEY` or `ANTHR
 These two are sent only to OpenAI's and Anthropic's own addresses. With an `--api-base` of your own (a gateway, a
 proxy, a local server) no key is sent unless `--api-key-env` (or `api_key_env` in `config.json`) names one.
 
+### Codex and Claude OAuth
+
+Choose **Continue with Codex** or **Continue with Claude** in `/login`. In Workbench, open **Settings → Models →
+Add a connection**. In the native app, look under **Subscription sign-in**. You can also sign in from the terminal:
+
+```sh
+freehand login codex --default    # same as: freehand login --provider openai --default
+freehand login claude --default   # same as: freehand login --provider claude --default
+```
+
+`--default` selects the account for new sessions. Omit it to keep an existing default. Use `freehand --provider codex`
+or `freehand --provider claude` for one new session. `freehand models --provider claude` lists the account's models.
+The original `freehand login` still uses Freehand's ChatGPT sign-in. **`login openai` and `login anthropic` still
+save API keys**; `login --provider openai` and `login --provider anthropic` start OAuth instead.
+
+For SSH or a machine without a browser, add `--no-browser`. Open the printed link on your own device. For Codex,
+paste the full `localhost` callback URL from the address bar, even if the page cannot load. For Claude, paste the
+code from the provider. Use only the hidden sign-in prompt, not the chat or shell command line.
+
+FreehandR stores each sign-in separately in `auth.json` and refreshes it automatically. It does not read credentials
+from other apps. These connections use the provider's own endpoint, never a gateway or a fallback API key.
+Access depends on your account and the provider's OAuth permissions. `freehand logout codex` and
+`freehand logout claude` remove the local sign-in. To revoke access, use the provider's account settings.
+
 ### Local CLIProxy pool
 
 With CLIProxyAPI running on this computer, use its client key and live model list without pasting a key:
@@ -285,7 +309,7 @@ copies private. Sessions and traces can include prompts, local files and command
 | `sessions/<id>/log/` | `journal.jsonl` (every call, command and note), full command outputs, `result.md` |
 | `sessions/<id>/.state/meta.json` | counters, tokens, cost |
 | `trace/<id>/` | every request as sent, for `freehand trace` |
-| `auth.json` | the sign-in and saved API keys (mode 0600) |
+| `auth.json` | sign-ins and saved API keys (mode 0600) |
 | `config.json` | your settings |
 
 ## CLI benchmarks

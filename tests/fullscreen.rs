@@ -81,12 +81,13 @@ impl Pty {
         let initial = termios(&slave);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_freehand"));
         cmd.args(args);
-        // nothing of the person's environment: no keys, no Freehand home
+        // No keys or Freehand home. Never open a real browser if the sign-in menu changes.
         cmd.env_clear()
             .current_dir(&work)
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &home)
             .env("FREEHAND_HOME", &freehand_home)
+            .env("SSH_TTY", "test")
             .env("TERM", "xterm-256color")
             .env("LANG", "en_US.UTF-8")
             .env("OPENAI_API_KEY", KEY)
@@ -821,6 +822,8 @@ fn ctrl_r_recalls_a_filtered_message_without_losing_the_draft_and_ctrl_c_clears_
 fn setup_masks_the_key_and_keeps_it_out_of_the_message_history_and_scrollback() {
     let mut pty = Pty::start_args("", false, &["--provider", "anthropic"]);
     pty.wait_for("Set up FreehandR", 1);
+    pty.wait_for("Continue with Codex", 1);
+    pty.wait_for("Continue with Claude", 1);
     pty.send("\x1b[B\x1b[B\r");
     pty.wait_for("enter save", 1);
     let value = format!("{}{}", "temporary", std::process::id());

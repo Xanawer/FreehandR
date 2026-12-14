@@ -6,6 +6,7 @@ use super::{
     Sse, IMAGE_REMOVED,
 };
 use crate::pyjson;
+use crate::runtime::auth::oauth::{OAuth, CODEX_BASE};
 use crate::util::truthy;
 use serde_json::{json, Map, Value};
 
@@ -151,16 +152,25 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
 }
 
 fn prepare(req: &Request, token: Option<&str>, kind: &str) -> (Map<String, Value>, String, Vec<(String, String)>) {
-    let body = Responses.body(req, kind == "chatgpt");
+    let codex = kind == "codex";
+    let body = Responses.body(req, codex || kind == "chatgpt");
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
     if let Some(t) = token {
-        headers.push(("Authorization".into(), format!("Bearer {t}")));
+        if codex {
+            headers.extend(OAuth::Codex.headers(t));
+        } else {
+            headers.push(("Authorization".into(), format!("Bearer {t}")));
+        }
     }
     if req.cfg.get("prompt_cache_key").map(|v| truthy(Some(v))).unwrap_or(true) {
         // Session affinity: without it the ChatGPT sign-in route sent each call to a different cache.
         headers.push(("session_id".into(), uuid_form(req.session_id)));
     }
-    let base = req.cfg.get("api_base").and_then(Value::as_str).unwrap_or(Responses.api_base());
+    let base = if codex {
+        CODEX_BASE
+    } else {
+        req.cfg.get("api_base").and_then(Value::as_str).unwrap_or(Responses.api_base())
+    };
     let url = format!("{}/responses", base.trim_end_matches('/'));
     (body, url, headers)
 }
@@ -348,6 +358,33 @@ impl Provider for Responses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_oauth_uses_the_subscription_backend_and_streams() {
+        let cfg = json!({"api_base":"https://example.org", "stream":false, "max_output_tokens":128});
+        let req = Request {
+            cfg: cfg.as_object().unwrap(),
+            prompt: "test",
+            items: &[],
+            tools: &[],
+            session_id: "s",
+            request_ends: &mut vec![],
+            no_stream_options: &mut false,
+        };
+        let claims = json!({"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}});
+        let payload = crate::runtime::auth::b64url(claims.to_string().as_bytes());
+        let value = format!("h.{payload}.s");
+        let (body, url, headers) = prepare(&req, Some(&value), "codex");
+        assert_eq!(url, "https://chatgpt.com/backend-api/codex/responses");
+        assert_eq!(body["stream"], true);
+        assert!(!body.contains_key("max_output_tokens"));
+        assert!(headers.iter().any(|(k, v)| k == "ChatGPT-Account-Id" && v == "test-account"));
+        assert!(headers.iter().any(|(k, v)| k == "Authorization" && v == &format!("Bearer {value}")));
+        let (body, url, headers) = prepare(&req, Some(&value), "api_key");
+        assert_eq!(url, "https://example.org/responses");
+        assert_eq!(body["stream"], false);
+        assert!(!headers.iter().any(|(k, _)| k == "ChatGPT-Account-Id" || k == "originator"));
+    }
 
     #[test]
     fn pair_calls_puts_outputs_after_their_run() {

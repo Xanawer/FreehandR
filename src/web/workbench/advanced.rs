@@ -80,7 +80,7 @@ pub(super) fn validate(values: &Obj) -> Result<()> {
             "gateway" => gateway(v)?,
             "provider" => require(PROVIDERS.contains(&text), "Unknown provider.")?,
             "auth" => require(
-                matches!(text, "auto" | "chatgpt" | "api_key" | "google" | "none"),
+                matches!(text, "auto" | "chatgpt" | "codex" | "claude" | "api_key" | "google" | "none"),
                 "Unknown authentication method.",
             )?,
             "api_key_env" => require(variable(text), "Choose the environment variable containing the API key.")?,
@@ -161,6 +161,7 @@ pub(super) fn save(data: &Value) -> Result<Value> {
             cfg.insert(k.clone(), v.clone());
         }
     }
+    auth::oauth::OAuth::selected(&cfg).map_err(|e| Error::bad(&e.to_string()))?;
     session::sync_connection(&mut cfg);
     session::write_settings(&cfg)?;
     Ok(json!({"ok":true}))

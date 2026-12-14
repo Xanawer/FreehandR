@@ -5451,7 +5451,7 @@ function brandTile(names, initial) {
 // the brand of a service as the icon catalog names it: ChatGPT is OpenAI's, Anthropic shows Claude's spark (what
 // people know it by), a mainland endpoint its maker's
 // Kimi's coloured mark has a black K lost on a dark page: Moonshot's one-colour mark takes the text's colour
-const serviceBrand = (id) => ({ chatgpt: "openai", anthropic: "claude", kimi: "moonshot", "kimi-cn": "moonshot",
+const serviceBrand = (id) => ({ chatgpt: "openai", codex: "openai", claude: "claude", anthropic: "claude", kimi: "moonshot", "kimi-cn": "moonshot",
   vertex: "vertexai" })[id]
   || String(id || "").replace(/-cn$/, "");
 // a service's tile: its brand, with the service named on it for styles that want it

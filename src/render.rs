@@ -1317,6 +1317,9 @@ pub(crate) fn plan_of(config: &Map<String, Value>, meta: &Map<String, Value>) ->
         let source = crate::runtime::cliproxy::credential().map(|(_, source)| source).unwrap_or("missing key");
         return format!("CLIProxy · {}{via} · {source}", providers::format_name(&provider));
     }
+    if let Ok(Some(p)) = crate::runtime::auth::oauth::OAuth::selected(config) {
+        return format!("Using {}", p.label());
+    }
     let key = key_text(&env);
     // At another service the provider's default key is never used. Name the option that actually works there.
     let unnamed = !via.is_empty() && env.is_empty();

@@ -1,7 +1,7 @@
 //! Interactive sign-in uses the same credential store and service presets as the command line.
 use super::Repl;
 use crate::cli::{self, KEY_SERVICES};
-use crate::runtime::{auth, copilot};
+use crate::runtime::{auth, auth::oauth::OAuth, copilot};
 use crate::session;
 use crate::tui::{self, Choices, ScreenLog};
 use crate::util;
@@ -72,6 +72,8 @@ impl Repl {
             ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
             ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
             ("Use CLIProxy for new sessions", "check the local model pool using its client key"),
+            ("Continue with Codex", "OpenAI OAuth; use for new sessions"),
+            ("Continue with Claude", "Anthropic OAuth; use for new sessions"),
         ]);
         let why = if missing { "Nothing to sign requests with yet. " } else { "" };
         let pick = Choices::new(if missing { "Set up FreehandR" } else { "Sign in" }, rows)
@@ -84,6 +86,8 @@ impl Repl {
             Some(3) => self.other_service(&log),
             Some(4) => self.login_copilot(&log),
             Some(5) => cli::login_proxy(true).map(|msg| self.report(&msg, "ok")),
+            Some(6) => self.login_oauth(&log, OAuth::Codex),
+            Some(7) => self.login_oauth(&log, OAuth::Claude),
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -121,6 +125,34 @@ impl Repl {
             ),
             "dim",
         );
+        Ok(())
+    }
+
+    fn login_oauth(&self, log: &ScreenLog, p: OAuth) -> Result<(), String> {
+        let remote = cli::remote_sign_in(auth::DEFAULT_PORT).is_some();
+        let login = p.begin(auth::DEFAULT_PORT, remote).map_err(|e| e.to_string())?;
+        let input = if remote {
+            let title =
+                if p == OAuth::Codex { "Paste the full localhost callback URL" } else { "Paste the Claude code" };
+            let Some(value) = tui::ask(log, title, &format!("Open this link to sign in: {}", login.url), "", true)
+            else {
+                return Ok(());
+            };
+            Some(value)
+        } else {
+            None
+        };
+        let result = tui::wait(log, "Waiting for sign-in", move |flag, notes| {
+            if !remote {
+                let _ = notes.send(format!("If the browser does not open, visit:\n{}", login.url));
+                auth::open_browser(&login.url);
+            }
+            login.finish(&auth::Store::default(), input.as_deref(), &|| flag.load(Ordering::SeqCst))
+        });
+        let Some(result) = result else { return Ok(()) };
+        result.map_err(|e| e.to_string())?;
+        session::default_oauth(p)?;
+        self.report(&format!("Signed in. New sessions use {}.", p.label()), "ok");
         Ok(())
     }
 
@@ -309,11 +341,21 @@ impl Repl {
             return;
         };
         let store = auth::Store::default();
+        enum Saved {
+            ChatGPT,
+            Login(OAuth),
+            Key(String),
+        }
         let mut found = vec![];
+        for p in OAuth::ALL {
+            if store.has_oauth(p) {
+                found.push((Saved::Login(p), p.label().to_string(), "remove local sign-in".to_string()));
+            }
+        }
         if store.has_login() {
             let account = store.active().unwrap_or_default();
             let email = account.get("email").and_then(Value::as_str).unwrap_or("");
-            found.push((None, "ChatGPT sign-in".to_string(), email.to_string()));
+            found.push((Saved::ChatGPT, "ChatGPT sign-in".to_string(), email.to_string()));
         }
         let mut names = store.api_keys().into_iter().map(|p| p.0).collect::<Vec<_>>();
         names.sort();
@@ -322,15 +364,15 @@ impl Repl {
                 .iter()
                 .find(|s| s.3 == name)
                 .map_or_else(|| format!("API key {name}"), |s| format!("{} API key", s.1));
-            found.push((Some(name.clone()), label, format!("saved as {name}")));
+            found.push((Saved::Key(name.clone()), label, format!("saved as {name}")));
         }
         if found.is_empty() {
-            self.report("Nothing to remove: no ChatGPT sign-in and no saved API key.", "dim");
+            self.report("Nothing to remove: no sign-in or saved API key.", "dim");
             return;
         }
         if found.len() > 1 {
             let mut rows: Vec<_> = found.iter().map(|(_, label, detail)| (label.clone(), detail.clone())).collect();
-            rows.push(("All of them".into(), "the sign-in and every saved key".into()));
+            rows.push(("All of them".into(), "all sign-ins listed here and every saved key".into()));
             let Some(i) = Choices::new("Remove which credential?", rows)
                 .fixed()
                 .subtitle("It is removed from auth.json; a key in the environment is not touched.")
@@ -343,7 +385,12 @@ impl Repl {
             }
         }
         for (name, label, _) in found {
-            if let Some(name) = name {
+            if let Saved::Login(p) = name {
+                match store.remove_oauth(p) {
+                    Ok(()) => self.report(&format!("Removed {label} locally."), "dim"),
+                    Err(e) => self.report(&e.to_string(), "err"),
+                }
+            } else if let Saved::Key(name) = name {
                 match store.set_api_key(&name, None) {
                     Ok(_) => {
                         let extra = if std::env::var_os(&name).is_some() {

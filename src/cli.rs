@@ -10,6 +10,7 @@ pub(crate) mod workbench;
 
 use crate::render::{self, JsonEvents, Renderer, JSON_SCHEMA};
 use crate::runtime::agent::{self, Agent, TurnError, RUST_VERSION, VERSION};
+use crate::runtime::auth::oauth::OAuth;
 use crate::runtime::calltrace;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, COPILOT, RESPONSES};
 use crate::runtime::{agent::Shared, auth, cliproxy, copilot};
@@ -77,8 +78,8 @@ pub struct Cli {
     /// reasoning effort for this session (none turns thinking off, persistent follows long-running tasks)
     #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(crate::modelmetadata::LEVELS.iter().copied()))]
     pub effort: Option<String>,
-    /// the model API: OpenAI Responses (default), Anthropic, Chat Completions (--api-base) or GitHub Copilot
-    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT])]
+    /// the model API: OpenAI Responses (default), Anthropic, Chat Completions, Copilot, or OAuth (codex, claude)
+    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude"])]
     pub provider: Option<String>,
     /// API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat
     #[arg(long)]
@@ -98,11 +99,15 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Sign in with ChatGPT or GitHub Copilot, or save a key with `login openai` or `login anthropic`
+    /// Sign in with ChatGPT, Codex, Claude or Copilot, or save a service API key
     Login {
-        /// chatgpt signs in through the browser; cliproxy checks the local client key and lists the pool
+        /// chatgpt, codex, claude or copilot for sign-in; openai or anthropic for keys; cliproxy for the local pool
         #[arg(default_value = "chatgpt")]
         service: String,
+        /// OAuth provider instead of a service name (openai = codex, anthropic = claude)
+        #[arg(long, value_parser = ["openai", "codex", "anthropic", "claude"],
+              conflicts_with_all = ["service", "key_env"])]
+        provider: Option<String>,
         /// save a key under this variable's name instead, for a gateway or another service that config.json names
         /// with "api_key_env"
         #[arg(long, value_name = "NAME")]
@@ -128,14 +133,14 @@ pub enum Cmd {
         /// local callback port
         #[arg(long, default_value_t = auth::DEFAULT_PORT)]
         port: u16,
-        /// print the sign-in link instead of opening a browser
+        /// print the link instead of opening a browser; for codex/claude, paste the callback at the prompt
         #[arg(long)]
         no_browser: bool,
         /// Copilot only: agree to keep the GitHub sign-in in a file under the private Freehand home
         #[arg(long)]
         allow_plaintext: bool,
     },
-    /// revoke and remove the ChatGPT sign-in, or remove a saved API key
+    /// revoke ChatGPT sign-in or remove a saved login (codex, claude, copilot) or API key
     Logout {
         #[arg(default_value = "chatgpt")]
         service: String,
@@ -148,7 +153,7 @@ pub enum Cmd {
     /// list the models you can use
     Models {
         /// default: the provider of new sessions
-        #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT])]
+        #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude"])]
         provider: Option<String>,
         /// refresh model capabilities and pricing from the catalog
         #[arg(long)]
@@ -411,6 +416,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         return match cmd {
             Cmd::Login {
                 service,
+                provider,
                 key_env,
                 default,
                 region,
@@ -422,7 +428,11 @@ pub fn main(argv: Vec<String>) -> i32 {
                 no_browser,
                 allow_plaintext,
             } => cmd_login(
-                &service,
+                match provider.as_deref() {
+                    Some("openai" | "codex") => "codex",
+                    Some("anthropic" | "claude") => "claude",
+                    _ => &service,
+                },
                 key_env,
                 default,
                 region,
@@ -800,8 +810,10 @@ pub(crate) fn save_key(
     model: Option<&str>,
 ) -> Result<(Vec<String>, bool), String> {
     let store = auth::Store::default();
-    let others =
-        store.has_login() || copilot::ready() || KEY_SERVICES.iter().any(|s| providers::api_key(s.3).is_some());
+    let others = store.has_login()
+        || OAuth::ALL.iter().any(|&p| store.has_oauth(p))
+        || copilot::ready()
+        || KEY_SERVICES.iter().any(|s| providers::api_key(s.3).is_some());
     store.set_api_key(name, Some(key)).map_err(|e| e.to_string())?;
     let mut said = vec![format!(
         "Saved in {} (only your account can read it). It is used when {name} is not set in the environment.",
@@ -880,6 +892,17 @@ fn cmd_login(
     no_browser: bool,
     allow_plaintext: bool,
 ) -> i32 {
+    if key_env.is_none() {
+        if let Some(p) = oauth_service(service) {
+            return match login_oauth(p, default, no_browser, port) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            };
+        }
+    }
     if key_env.is_none() && service == "cliproxy" {
         return match login_proxy(default) {
             Ok(msg) => {
@@ -918,7 +941,7 @@ fn cmd_login(
     };
     if target.is_none() && service != "chatgpt" {
         eprintln!(
-            "Unknown service '{service}'. Services: chatgpt, cliproxy, copilot, vertex, vertex-claude, {}.",
+            "Unknown service '{service}'. Try chatgpt, codex, claude, cliproxy, copilot, vertex, vertex-claude, {}.",
             KEY_SERVICES.iter().map(|s| s.0).collect::<Vec<_>>().join(", ")
         );
         return 2;
@@ -1032,6 +1055,48 @@ Freehand's weekly share or check your usage at {}\n",
     0
 }
 
+fn oauth_service(service: &str) -> Option<OAuth> {
+    match service {
+        "anthropic-oauth" => Some(OAuth::Claude),
+        "openai-oauth" => Some(OAuth::Codex),
+        _ => OAuth::from_id(service),
+    }
+}
+
+fn login_oauth(p: OAuth, default: bool, no_browser: bool, port: u16) -> Result<(), String> {
+    let store = auth::Store::default();
+    let settings = session::load_settings();
+    let first = !["provider", "gateway", "api_base", "active_connection"].iter().any(|k| settings.contains_key(*k))
+        && !store.has_login()
+        && !copilot::ready()
+        && !OAuth::ALL.iter().any(|&q| store.has_oauth(q))
+        && !KEY_SERVICES.iter().any(|s| providers::api_key(s.3).is_some());
+    let manual = no_browser || remote_sign_in(port).is_some();
+    let login = p.begin(port, manual).map_err(|e| e.to_string())?;
+    let input = if manual {
+        eprintln!("Open this link to sign in with {}:\n{}", p.label(), login.url);
+        let prompt = if p == OAuth::Codex {
+            "Paste the full localhost URL from the address bar, even if the page cannot load: "
+        } else {
+            "Paste the Claude authorization code or callback URL: "
+        };
+        Some(read_secret(prompt).map_err(|e| e.to_string())?)
+    } else {
+        eprintln!("Finish signing in with {} in the browser. If it does not open, visit:\n{}", p.label(), login.url);
+        auth::open_browser(&login.url);
+        None
+    };
+    login.finish(&store, input.as_deref(), &|| false).map_err(|e| e.to_string())?;
+    println!("Signed in with {}.", p.label());
+    if first || default {
+        session::default_oauth(p)?;
+        println!("New sessions use {}.", p.label());
+    } else {
+        println!("Use `freehand --provider {}` for a new session, or sign in with --default.", p.id());
+    }
+    Ok(())
+}
+
 fn login_copilot(default: bool, no_browser: bool, allow_plaintext: bool) -> i32 {
     if !allow_plaintext {
         println!("{}", copilot::storage_notice());
@@ -1082,6 +1147,18 @@ fn login_copilot(default: bool, no_browser: bool, allow_plaintext: bool) -> i32 
 }
 
 fn cmd_logout(service: &str, key_env: Option<String>) -> i32 {
+    if let Some(p) = oauth_service(service).filter(|_| key_env.is_none()) {
+        return match auth::Store::default().remove_oauth(p) {
+            Ok(()) => {
+                println!("Removed {} locally. Revoke access in your provider's account settings.", p.label());
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
     if key_env.is_none() && service == COPILOT {
         let still_signed = match copilot::logout() {
             Ok(still_signed) => still_signed,
@@ -1153,6 +1230,13 @@ fn cmd_status() -> i32 {
     } else {
         println!("Not signed in with ChatGPT (`freehand login`).");
     }
+    let mut oauth_ready = false;
+    for p in OAuth::ALL {
+        if store.has_oauth(p) {
+            println!("{}: signed in (refreshed automatically).", p.label());
+            oauth_ready = true;
+        }
+    }
     let saved = store.api_keys();
     let mut names: Vec<String> = KEY_SERVICES.iter().map(|s| s.3.to_string()).chain(saved.keys().cloned()).collect();
     names.sort();
@@ -1195,8 +1279,11 @@ fn cmd_status() -> i32 {
         settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES),
         if session::gateway().is_some() { " (through the gateway in config.json)" } else { "" }
     );
+    if let Ok(Some(p)) = OAuth::selected(&settings) {
+        println!("Authentication: {}", p.label());
+    }
     println!("Credentials: {}", store.path.display());
-    if signed_in || !found.is_empty() || copilot_ready || proxy_ready {
+    if signed_in || oauth_ready || !found.is_empty() || copilot_ready || proxy_ready {
         0
     } else {
         1
@@ -1264,6 +1351,19 @@ fn cmd_models(provider: Option<String>) -> i32 {
         .or(provider)
         .or_else(|| settings.get("provider").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_else(|| RESPONSES.into());
+    if let Some(p) = OAuth::from_id(&name) {
+        return print_models(crate::models::oauth_models(p));
+    }
+    if settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES) == name {
+        match OAuth::selected(&settings) {
+            Ok(Some(p)) => return print_models(crate::models::oauth_models(p)),
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+            Ok(None) => {}
+        }
+    }
     if name == COPILOT {
         return match copilot::models() {
             Ok(list) => {
@@ -1325,7 +1425,11 @@ fn cmd_models(provider: Option<String>) -> i32 {
             None => String::new(),
         }
     };
-    match crate::models::query(&name, &token, &base, plan || name == ANTHROPIC) {
+    print_models(crate::models::query(&name, &token, &base, plan || name == ANTHROPIC))
+}
+
+fn print_models(result: Result<crate::models::Catalog, crate::models::DiscoveryError>) -> i32 {
+    match result {
         Ok(models) => {
             for (slug, n, _) in models {
                 if n == slug {

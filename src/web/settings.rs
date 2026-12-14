@@ -1,6 +1,7 @@
 //! Settings and sign-in use the same private store and connection profiles as the terminal. The page
 //! receives sources and variable names, never the saved keys or the contents of sign-in records.
 use super::{workbench::connections, Error, Hub, Result};
+use crate::runtime::auth::oauth::OAuth;
 use crate::{
     mcp,
     runtime::{
@@ -59,6 +60,11 @@ pub(super) fn credentials() -> Vec<Value> {
             "primary":true,"provider":providers::COPILOT,"source":if ready{"sign-in"}else{""},
             "detail":s(&copilot::cached_status(),"login")}),
     ];
+    for p in OAuth::ALL {
+        let ready = store.has_oauth(p);
+        rows.push(json!({"id":p.id(),"name":p.label(),"label":p.label(),"provider":p.provider(),
+            "primary":true,"present":ready,"source":if ready{"sign-in"}else{""},"detail":""}));
+    }
     let saved = store.api_keys();
     for svc in session::services() {
         let Some(env) = svc.api_key_env else {
@@ -87,6 +93,9 @@ fn current(cfg: &Obj) -> Option<&'static str> {
     if util::truthy(cfg.get("gateway")) {
         return None;
     }
+    if let Ok(Some(p)) = OAuth::selected(cfg) {
+        return Some(p.id());
+    }
     let (provider, base, _, _, _) = session::identity(cfg);
     if provider == providers::COPILOT {
         return Some("copilot");
@@ -99,6 +108,10 @@ fn current(cfg: &Obj) -> Option<&'static str> {
 
 fn builtin(service: &str) -> Result<(&'static str, Obj)> {
     let mut extra = Obj::new();
+    if let Some(p) = OAuth::from_id(service) {
+        extra.insert("auth".into(), json!(p.id()));
+        return Ok((p.provider(), extra));
+    }
     match service {
         "copilot" => Ok((providers::COPILOT, extra)),
         "chatgpt" | "openai" => {
@@ -136,6 +149,8 @@ fn sign_out(service: &str) -> Result<()> {
     let store = auth::Store::default();
     if let Some(env) = session::service(service).and_then(|s| s.api_key_env) {
         store.set_api_key(env, None)?;
+    } else if let Some(p) = OAuth::from_id(service) {
+        store.remove_oauth(p)?;
     } else if service == "chatgpt" {
         auth::logout(&store);
     } else if service == providers::COPILOT {
@@ -194,9 +209,11 @@ impl SignIn {
         let _ = ready.recv_timeout(Duration::from_secs(1));
         Ok(json!({"signin":self.view()}))
     }
-    fn start(&mut self) -> Result<Value> {
+    fn start(&mut self, provider: Option<OAuth>) -> Result<Value> {
         self.cancel();
-        let state = Arc::new(Mutex::new(json!({"url":null,"error":null,"done":false,"code":null,"service":null})));
+        let state = Arc::new(Mutex::new(
+            json!({"url":null,"error":null,"done":false,"code":null,"service":provider.map_or("chatgpt", OAuth::id)}),
+        ));
         self.state = state.clone();
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
@@ -206,15 +223,25 @@ impl SignIn {
                 state.lock().unwrap()["url"] = json!(url);
                 let _ = send.send(());
             };
-            let result = auth::login_cancelable(
-                &auth::Store::default(),
-                false,
-                auth::DEFAULT_PORT,
-                &opened,
-                &|_| {},
-                Duration::from_secs(600),
-                &|| cancel.load(Ordering::SeqCst),
-            );
+            let cancelled = || cancel.load(Ordering::SeqCst);
+            let store = auth::Store::default();
+            let result = if let Some(p) = provider {
+                p.begin(auth::DEFAULT_PORT, false).and_then(|login| {
+                    opened(&login.url);
+                    login.finish(&store, None, &cancelled)
+                })
+            } else {
+                auth::login_cancelable(
+                    &store,
+                    false,
+                    auth::DEFAULT_PORT,
+                    &opened,
+                    &|_| {},
+                    Duration::from_secs(600),
+                    &cancelled,
+                )
+                .map(|_| ())
+            };
             let mut v = state.lock().unwrap();
             match result {
                 Ok(_) => v["done"] = json!(true),
@@ -333,7 +360,9 @@ impl Hub {
         let service = s(d, "service");
         match action {
             "settings" => preference(d)?,
-            "login" if service == "chatgpt" => return self.signin.lock().unwrap().start(),
+            "login" if service == "chatgpt" || OAuth::from_id(service).is_some() => {
+                return self.signin.lock().unwrap().start(OAuth::from_id(service));
+            }
             "login" if service == providers::COPILOT => {
                 return self.signin.lock().unwrap().copilot(d["allow_plaintext"] == true);
             }

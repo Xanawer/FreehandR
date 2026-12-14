@@ -14,7 +14,7 @@
 //!
 //! The files are the same as the Python runtime writes, so one session can be continued by either.
 
-use super::auth::{self, AuthError};
+use super::auth::{self, oauth::OAuth, AuthError};
 use super::calltrace::{trace_dir, Trace};
 use super::compaction;
 use super::http::NetError;
@@ -1149,13 +1149,19 @@ each got an error result. Re-run them if still needed."
 
     // ---- model ------------------------------------------------------------------------------------------------- //
 
-    /// The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none".
+    /// The secret for the next call and which credential it is: a sign-in, "api_key" or "none".
     pub fn credentials(&self, force_refresh: bool) -> Result<(Option<String>, &'static str), AuthError> {
         if self.provider.name() == providers::COPILOT {
             return Ok((None, "copilot"));
         }
         let cfg = self.summary_input.as_ref().map(|s| &s.cfg).unwrap_or(&self.cfg);
         let mode = cfg.get("auth").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or("auto");
+        if let Some(p) = OAuth::selected(cfg)? {
+            if self.provider.name() != p.provider() {
+                return Err(AuthError::NeedLogin("OAuth provider mismatch.".into()));
+            }
+            return auth::Store::default().oauth_token(p, force_refresh).map(|t| (Some(t), p.id()));
+        }
         if mode == "google" {
             return auth::google_token(force_refresh).map(|t| (Some(t), "google"));
         }
@@ -1488,6 +1494,9 @@ because waiting does not start a server"),
                 "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again.".into()
             }
             401 => {
+                if let Some(p) = self.meta.get("auth").and_then(Value::as_str).and_then(OAuth::from_id) {
+                    return format!("{} was not accepted (HTTP 401). Run `freehand login {}`.", p.label(), p.id());
+                }
                 let fix = match env {
                     _ if chatgpt => format!("Run {} to sign in again.", self.login_hint),
                     Some(env) => format!("Check the key in ${env}, or save a new one with {}.", self.login_hint),
@@ -1580,7 +1589,7 @@ because waiting does not start a server"),
                 Err(SendErr::Call(CallError::Http { status: s, body, retry_after: ra })) => {
                     self.check_cancel()?;
                     let m = ModelError::new(s, body.clone());
-                    if s == 401 && (kind == "chatgpt" || kind == "google") && !refreshed {
+                    if s == 401 && matches!(kind, "chatgpt" | "google" | "claude" | "codex") && !refreshed {
                         refreshed = true;
                         force_refresh = true;
                         continue;

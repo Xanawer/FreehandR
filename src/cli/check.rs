@@ -13,7 +13,7 @@ pub struct Options {
     /// service preset, e.g. gemini or deepseek
     #[arg(value_parser = clap::builder::PossibleValuesParser::new(KEY_SERVICES.iter().map(|s|s.0)))]
     service: Option<String>,
-    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT])]
+    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude"])]
     provider: Option<String>,
     #[arg(long)]
     api_base: Option<String>,
@@ -155,7 +155,8 @@ pub(super) fn run(opts: Options, mut overrides: Obj) -> i32 {
     let get = |key: &str| cfg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let (name, base, env) = (get("provider"), get("api_base"), get("api_key_env"));
     let store = auth::Store::default();
-    let plan = name == RESPONSES
+    let plan = matches!(get("auth").as_str(), "auto" | "chatgpt")
+        && name == RESPONSES
         && base.trim_end_matches('/') == providers::defaults(RESPONSES).0.trim_end_matches('/')
         && !overrides.contains_key("api_key_env")
         && store.active().is_some_and(|a| util::truthy(a.get("refresh_token")));
@@ -197,11 +198,11 @@ pub(super) fn run(opts: Options, mut overrides: Obj) -> i32 {
             return 1;
         }
         println!("Freehand {RUST_VERSION} check: {name} at {}", util::clean(&base));
-        let token = if name == COPILOT || get("auth") == "none" { None } else { providers::api_key(&env) };
         let mut model = get("model");
-        let list = if cliproxy::active(&cfg) {
+        let list = if OAuth::selected(&cfg).ok().flatten().is_some() || cliproxy::active(&cfg) {
             crate::models::list(&cfg).map(|names| names.into_iter().map(|m| (m, String::new(), None)).collect())
         } else {
+            let token = if name == COPILOT || get("auth") == "none" { None } else { providers::api_key(&env) };
             fetch_models(&name, token.as_deref().unwrap_or_default(), &base)
         };
         match list {

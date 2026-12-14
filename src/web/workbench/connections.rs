@@ -8,6 +8,7 @@ use crate::{
     models, pyjson,
     runtime::{
         agent::plan_signs,
+        auth::oauth::OAuth,
         cliproxy,
         providers::{self, ANTHROPIC, CHAT, COPILOT, RESPONSES},
     },
@@ -29,6 +30,10 @@ fn key_env(cfg: &Obj) -> String {
 pub(in crate::web) fn credential(cfg: &Obj) -> Value {
     let store = auth::Store::default();
     let mode = cfg.get("auth").and_then(Value::as_str).unwrap_or("auto");
+    if let Some(p) = OAuth::from_id(mode) {
+        let ready = OAuth::selected(cfg).is_ok() && store.has_oauth(p);
+        return json!({"source":if ready{"sign-in"}else{""},"ready":ready,"variable":"","saved":false});
+    }
     let env = key_env(cfg);
     let saved = store.api_keys().contains_key(&env);
     if cliproxy::active(cfg) {
@@ -111,6 +116,10 @@ pub(super) fn overview() -> Result<Value> {
         json!({"id":"lmstudio","name":"LM Studio (local)","config":{"provider":CHAT,
             "api_base":"http://localhost:1234/v1","auth":"none"}}),
     ];
+    for p in OAuth::ALL {
+        let cfg = json!({"provider":p.provider(),"auth":p.id()});
+        presets.push(json!({"id":p.id(),"name":p.label(),"config":cfg,"ready":auth::Store::default().has_oauth(p)}));
+    }
     presets.extend(session::services().iter().map(preset));
     let mut items = vec![];
     for (id, p) in data["connections"].as_object().unwrap() {
@@ -132,13 +141,14 @@ fn validate(v: &Value) -> Result<Obj> {
     let mut cfg = fields.clone();
     cfg.retain(|_, v| !v.is_null());
     cfg.entry("provider").or_insert(json!(RESPONSES));
+    OAuth::selected(&cfg).map_err(|e| Error::bad(&e.to_string()))?;
     let name = provider(&cfg);
     let mode = cfg.get("auth").and_then(Value::as_str).unwrap_or("auto");
     let gateway = util::truthy(cfg.get("gateway"));
     let base = cfg.get("api_base").and_then(Value::as_str).unwrap_or("").trim_end_matches('/');
     require(
         mode != "none" || name != ANTHROPIC,
-        "Anthropic Messages currently requires an API key; use an API-key connection.",
+        "Anthropic Messages needs Claude OAuth, Google Cloud sign-in or an API key.",
     )?;
     if name == COPILOT {
         require(
@@ -221,6 +231,8 @@ fn save(data: &mut Obj, id: &str, d: &Value) -> Result<bool> {
         (key.is_none() && !remove) || provider(&cfg) != COPILOT,
         "Use GitHub Copilot sign-in instead of saving an API key.",
     )?;
+    let oauth = OAuth::from_id(cfg.get("auth").and_then(Value::as_str).unwrap_or("")).is_some();
+    require(!oauth || (key.is_none() && !remove), "OAuth connections do not use API keys.")?;
     require(key.is_none() || !remove, "Choose either replacing or removing the key.")?;
     if data["active_connection"] == id || d["default"] == true {
         usable(&cfg)?;
@@ -231,6 +243,7 @@ fn save(data: &mut Obj, id: &str, d: &Value) -> Result<bool> {
     if !util::truthy(cfg.get("api_key_env"))
         && !util::truthy(cfg.get("gateway"))
         && id != "current"
+        && !oauth
         && provider(&cfg) != COPILOT
         && cfg.get("auth").and_then(Value::as_str) != Some("google")
     {

@@ -9,7 +9,7 @@ use crate::render::{edit_note, viewed_note};
 use crate::runtime::agent::{default_config, plan_signs, Agent};
 use crate::runtime::pricing::base_model;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, RESPONSES};
-use crate::runtime::{auth, cliproxy};
+use crate::runtime::{auth, auth::oauth::OAuth, cliproxy};
 use crate::util::{self, truthy, FileLock};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -624,6 +624,9 @@ fn connection_label(config: &Map<String, Value>) -> String {
     if truthy(config.get("gateway")) {
         return if cliproxy::active(config) { "CLIProxy" } else { "Gateway" }.into();
     }
+    if let Ok(Some(p)) = OAuth::selected(config) {
+        return p.label().into();
+    }
     let (name, base, env, _, _) = identity(config);
     if let Some(s) = service_of(&name, &base) {
         if env == s.api_key_env.unwrap_or("") {
@@ -730,10 +733,20 @@ fn uuid_hex(n: usize) -> String {
     uuid::Uuid::new_v4().simple().to_string()[..n].to_string()
 }
 
+pub(crate) fn default_oauth(p: OAuth) -> Result<(), String> {
+    let extra = Map::from_iter([("auth".into(), json!(p.id()))]);
+    set_default_provider(p.provider(), &extra).map(|_| ())
+}
+
 /// Why a session with this config has nothing to sign its requests with, in words for the person. None when it has,
 /// and for any service but the two public ones: a gateway or a local server may need no key at all.
 pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
     let name = cfg.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(RESPONSES);
+    match OAuth::selected(cfg) {
+        Ok(Some(p)) => return (!auth::Store::default().has_oauth(p)).then(|| p.need_login().to_string()),
+        Err(e) => return Some(e.to_string()),
+        Ok(None) => {}
+    }
     if name == providers::COPILOT {
         return crate::runtime::copilot::problem();
     }
@@ -761,9 +774,8 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
     }
     if name == ANTHROPIC {
         return Some(format!(
-            "No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n(Claude subscriptions \
-                cannot \
-be used; Claude models need an API key.)"
+            "No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n\
+            To use Claude OAuth for new sessions, run `freehand login claude --default`."
         ));
     }
     if mode == "chatgpt" {
@@ -964,6 +976,17 @@ pub(crate) fn config_from_settings(
     overrides: &Map<String, Value>,
     settings: &Map<String, Value>,
 ) -> Map<String, Value> {
+    // A one-shot subscription choice never inherits a saved proxy, key, deployment or request payload.
+    if let Some(p) = overrides.get("provider").and_then(Value::as_str).and_then(OAuth::from_id) {
+        let mut overrides = overrides.clone();
+        overrides.insert("provider".into(), json!(p.provider()));
+        overrides.insert("auth".into(), json!(p.id()));
+        let mut settings = settings.clone();
+        for key in connection_settings() {
+            settings.remove(key);
+        }
+        return config_from_settings(cwd, interactive, &overrides, &settings);
+    }
     let explicit = overrides.get("gateway");
     let mut gw = explicit
         .or_else(|| settings.get("gateway"))
@@ -1984,6 +2007,38 @@ mod tests {
             assert_eq!(trust(&dir), Some(true));
             set_trust(&dir, false).unwrap();
             assert_eq!(trust(&dir), Some(false));
+        });
+    }
+
+    #[test]
+    fn oauth_profiles_and_one_off_selection_are_distinct_from_keys_and_gateways() {
+        with_home(|cwd| {
+            let extra = Map::from_iter([
+                ("gateway".into(), json!({"api_base":"https://proxy.example/v1"})),
+                ("model".into(), json!("gateway-model")),
+                ("api_key_env".into(), json!("CUSTOM_KEY")),
+            ]);
+            set_default_provider(RESPONSES, &extra).unwrap();
+            let gateway = load_settings();
+            for p in OAuth::ALL {
+                let overrides = Map::from_iter([("provider".into(), json!(p.id()))]);
+                let cfg = new_config(cwd, false, &overrides);
+                assert_eq!(OAuth::selected(&cfg).unwrap(), Some(p));
+                assert_eq!(cfg["provider"], p.provider());
+                assert_eq!(cfg["model"], default_model(p.provider()));
+                assert_eq!(cfg["api_base"], providers::defaults(p.provider()).0);
+                assert!(cfg["gateway"].is_null());
+                assert_eq!(load_settings(), gateway);
+            }
+            for p in OAuth::ALL {
+                default_oauth(p).unwrap();
+                let cfg = new_config(cwd, false, &Map::new());
+                assert_eq!(OAuth::selected(&cfg).unwrap(), Some(p));
+                assert_eq!(connection_label(&cfg), p.label());
+                assert!(!plan_signs(&cfg));
+                assert!(credentials_problem(&cfg).unwrap().contains(p.id()));
+            }
+            assert_eq!(load_settings()["connections"].as_object().unwrap().len(), 4);
         });
     }
 

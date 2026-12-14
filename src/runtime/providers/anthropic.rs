@@ -9,6 +9,7 @@ use super::{
     data_url, deployment, post, with_header_retry, Answer, Call, CallError, Hooks, Provider, Request, Sse,
     IMAGE_REMOVED,
 };
+use crate::runtime::auth::oauth::OAuth;
 use crate::runtime::calltrace::mark_cache_points;
 use crate::runtime::images::image_mime;
 use crate::util::truthy;
@@ -468,6 +469,48 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
     Ok(Value::Object(msg))
 }
 
+impl Anthropic {
+    fn destination(
+        &self,
+        cfg: &Map<String, Value>,
+        token: &str,
+        kind: &str,
+        wire: &mut Map<String, Value>,
+    ) -> Result<(String, Vec<(String, String)>), CallError> {
+        let base = cfg.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(self.api_base());
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Accept".to_string(), "text/event-stream".to_string()),
+            ("anthropic-version".to_string(), API_VERSION.to_string()),
+        ];
+        let base = base.trim_end_matches('/');
+        let url = if kind == "claude" {
+            headers.extend(OAuth::Claude.headers(token));
+            format!("{}/v1/messages?beta=true", self.api_base())
+        } else if kind == "google" {
+            if !vertex_base(base) {
+                return Err(CallError::Http {
+                    status: 400,
+                    body: "Invalid Vertex AI project or location.".into(),
+                    retry_after: None,
+                });
+            }
+            headers.push(("Authorization".into(), format!("Bearer {token}")));
+            let model = wire.remove("model").unwrap_or_default();
+            let model = model.as_str().unwrap_or_default();
+            const SEGMENT: &percent_encoding::AsciiSet =
+                &percent_encoding::CONTROLS.add(b'/').add(b'%').add(b'?').add(b'#').add(b' ');
+            let model = percent_encoding::utf8_percent_encode(model, SEGMENT);
+            wire.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
+            format!("{base}/publishers/anthropic/models/{model}:streamRawPredict")
+        } else {
+            headers.push(("x-api-key".into(), token.to_string()));
+            format!("{base}/v1/messages")
+        };
+        Ok((url, headers))
+    }
+}
+
 impl Provider for Anthropic {
     fn name(&self) -> &'static str {
         super::ANTHROPIC
@@ -659,10 +702,9 @@ impl Provider for Anthropic {
         &self,
         req: &mut Request,
         token: Option<&str>,
-        _kind: &str,
+        kind: &str,
         hooks: &mut dyn Hooks,
     ) -> Result<Value, CallError> {
-        let vertex = req.cfg.get("auth").and_then(Value::as_str) == Some("google");
         let Some(token) = token else {
             let need = match super::key_env(req.cfg, self.name()) {
                 Some(env) => format!("set {env}"),
@@ -683,33 +725,7 @@ impl Provider for Anthropic {
             wire.insert("messages".into(), Value::Array(mark_cache_points(&messages, &points)));
         }
         wire.insert("stream".into(), json!(true));
-        let base = req.cfg.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(self.api_base());
-        let mut headers = vec![
-            ("Content-Type".to_string(), "application/json".to_string()),
-            ("Accept".to_string(), "text/event-stream".to_string()),
-            ("anthropic-version".to_string(), API_VERSION.to_string()),
-        ];
-        let base = base.trim_end_matches('/');
-        let url = if vertex {
-            if !vertex_base(base) {
-                return Err(CallError::Http {
-                    status: 400,
-                    body: "Invalid Vertex AI project or location.".into(),
-                    retry_after: None,
-                });
-            }
-            headers.push(("Authorization".into(), format!("Bearer {token}")));
-            let model = wire.remove("model").unwrap_or_default();
-            let model = model.as_str().unwrap_or_default();
-            const SEGMENT: &percent_encoding::AsciiSet =
-                &percent_encoding::CONTROLS.add(b'/').add(b'%').add(b'?').add(b'#').add(b' ');
-            let model = percent_encoding::utf8_percent_encode(model, SEGMENT);
-            wire.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
-            format!("{base}/publishers/anthropic/models/{model}:streamRawPredict")
-        } else {
-            headers.push(("x-api-key".into(), token.to_string()));
-            format!("{base}/v1/messages")
-        };
+        let (url, headers) = self.destination(req.cfg, token, kind, &mut wire)?;
         let data = match post(hooks, &url, &headers, &wire)? {
             Answer::Stream(mut s) => {
                 let ra = s.retry_after;
@@ -763,6 +779,21 @@ impl Provider for Anthropic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_oauth_uses_bearer_auth_only_at_the_messages_endpoint() {
+        let value = uuid::Uuid::new_v4().to_string();
+        let cfg = Map::from_iter([("api_base".into(), json!("https://proxy.example"))]);
+        let (url, headers) = Anthropic.destination(&cfg, &value, "claude", &mut Map::new()).unwrap();
+        assert_eq!(url, "https://api.anthropic.com/v1/messages?beta=true");
+        assert!(headers.iter().any(|(k, v)| k == "Authorization" && v == &format!("Bearer {value}")));
+        assert!(headers.iter().any(|(k, v)| k == "anthropic-beta" && v.contains("oauth-2025-04-20")));
+        assert!(!headers.iter().any(|(k, _)| k == "x-api-key"));
+        let (url, headers) = Anthropic.destination(&cfg, &value, "api_key", &mut Map::new()).unwrap();
+        assert_eq!(url, "https://proxy.example/v1/messages");
+        assert!(headers.iter().any(|(k, _)| k == "x-api-key"));
+        assert!(!headers.iter().any(|(k, _)| k == "Authorization" || k == "anthropic-beta"));
+    }
 
     #[test]
     fn system_message_models() {

@@ -93,7 +93,14 @@ pub fn serve(replies: Vec<Reply>) -> Fake {
                 .unwrap_or(0);
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body).unwrap();
-            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let form = headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("content-type") && value.starts_with("application/x-www-form-urlencoded")
+            });
+            let body = if form {
+                Value::from_iter(url::form_urlencoded::parse(&body).into_owned())
+            } else {
+                serde_json::from_slice(&body).unwrap_or(Value::Null)
+            };
             seen.lock().unwrap().push(Req { path, headers, body });
             let out = match replies.next() {
                 Some(Reply::Raw(answer)) => {

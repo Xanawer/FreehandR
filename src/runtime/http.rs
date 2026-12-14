@@ -175,6 +175,19 @@ pub fn post_form(url: &str, fields: &[(&str, &str)], timeout: Duration) -> Resul
     read_json_response(resp)
 }
 
+pub(super) fn post_json(
+    url: &str,
+    data: &serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, HttpError> {
+    let resp = agent_for(url, timeout)
+        .post(url)
+        .set("Accept", "application/json")
+        .set("Content-Type", "application/json")
+        .send_string(&crate::pyjson::dumps(data));
+    read_json_response(resp)
+}
+
 pub fn get_json(url: &str, token: Option<&str>, timeout: Duration) -> Result<serde_json::Value, HttpError> {
     let agent = agent_for(url, timeout);
     let mut req = agent.get(url).set("Accept", "application/json");
