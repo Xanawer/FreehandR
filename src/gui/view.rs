@@ -49,17 +49,58 @@ pub struct ModelList {
     pub error: Option<String>,
 }
 
-/// Parsed replies, by the hash of their text.
-pub type MdCache = HashMap<u64, Arc<Vec<md::Block>>>;
+struct ConvLayout {
+    width_bits: u32,
+    thinking: String,
+    heights: Vec<f32>,
+}
 
-fn parsed(cache: &mut MdCache, text: &str) -> Arc<Vec<md::Block>> {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
-    let key = h.finish();
-    if cache.len() > 400 {
-        cache.clear(); // a streamed reply leaves one entry per frame
+/// Parsed replies, streaming buffer, and per-entry heights for virtualized scrolling.
+#[derive(Default)]
+pub struct MdCache {
+    blocks: HashMap<u64, Arc<Vec<md::Block>>>,
+    streaming: Option<(u64, Arc<Vec<md::Block>>)>,
+    layouts: HashMap<String, ConvLayout>,
+}
+
+impl MdCache {
+    pub fn new() -> Self {
+        Self::default()
     }
-    cache.entry(key).or_insert_with(|| Arc::new(md::parse(text))).clone()
+
+    fn parsed(&mut self, text: &str, live: bool) -> Arc<Vec<md::Block>> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        let key = h.finish();
+        if live {
+            if let Some((k, ref blocks)) = self.streaming {
+                if k == key {
+                    return blocks.clone();
+                }
+            }
+            let blocks = Arc::new(md::parse(text));
+            self.streaming = Some((key, blocks.clone()));
+            return blocks;
+        }
+        if let Some(blocks) = self.blocks.get(&key) {
+            return blocks.clone();
+        }
+        if self.blocks.len() > 512 {
+            self.blocks.clear();
+        }
+        let blocks = Arc::new(md::parse(text));
+        self.blocks.insert(key, blocks.clone());
+        blocks
+    }
+}
+
+fn estimate_entry(entry: &Entry) -> f32 {
+    match entry {
+        Entry::User { text, .. } => 56.0 + (text.len() / 70).min(12) as f32 * 22.0,
+        Entry::Work(_) => 38.0,
+        Entry::Reply(text) => 60.0 + (text.len() / 65).min(40) as f32 * 24.0,
+        Entry::Note { .. } => 34.0,
+    }
 }
 
 /// A centered column of at most COLUMN wide, with *pad* on each side when the room is short.
@@ -103,96 +144,200 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
     let chat = s.chat;
     let key = chat.dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let busy = chat.busy();
-    ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).id_salt(("conv", &key)).show(ui, |ui| {
-        column(ui, 32.0, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(20.0);
-            let entries = &chat.conv.entries;
-            let mut ended: Option<f64> = None;
-            let mut turns = 0_usize;
-            for (i, entry) in entries.iter().enumerate() {
-                ui.push_id(i, |ui| match entry {
-                    Entry::User { text, queued, shared } => {
-                        if !queued && !shared {
-                            turns += 1;
+    let entries = &chat.conv.entries;
+    // Precompute per-entry turn index and work end timestamp so virtualized slices stay exact.
+    let mut turn_at = Vec::with_capacity(entries.len());
+    let mut ended_at = Vec::with_capacity(entries.len());
+    let mut turns = 0usize;
+    let mut ended: Option<f64> = None;
+    for entry in entries {
+        match entry {
+            Entry::User { queued, shared, .. } => {
+                if !queued && !shared {
+                    turns += 1;
+                }
+            }
+            Entry::Work(w) => ended = w.ended,
+            _ => {}
+        }
+        turn_at.push(turns);
+        ended_at.push(ended);
+    }
+    ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).id_salt(("conv", &key)).show_viewport(
+        ui,
+        |ui, viewport| {
+            column(ui, 32.0, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(20.0);
+                let render_entry = |ui: &mut Ui, i: usize, cache: &mut MdCache, actions: &mut Vec<Action>| {
+                    let entry = &entries[i];
+                    let entry_turns = turn_at[i];
+                    let entry_ended = ended_at[i];
+                    ui.push_id(i, |ui| match entry {
+                        Entry::User { text, queued, shared } => {
+                            ui.add_space(if i == 0 { 0.0 } else { 18.0 });
+                            let tag = if *queued {
+                                Some("Sent while the model worked")
+                            } else if *shared {
+                                Some("You ran a command and shared its output")
+                            } else {
+                                None
+                            };
+                            user(ui, text, tag, *shared, &p);
+                            if let Some(pictures) = chat.conv.pictures.get(&i) {
+                                ui.add_space(5.);
+                                ui.horizontal_wrapped(|ui| {
+                                    for file in pictures {
+                                        let name = file.file_name().unwrap_or_default().to_string_lossy();
+                                        media::picture(ui, chat, &file.to_string_lossy(), &name, true);
+                                    }
+                                });
+                            }
+                            let turn =
+                                (!busy && !queued && !shared).then_some(entry_turns).and_then(|t| t.checked_sub(1));
+                            let target = chat.dir.as_ref().zip(turn);
+                            message_actions(ui, text, target, &p, actions);
+                            ui.add_space(6.0);
                         }
-                        ui.add_space(if i == 0 { 0.0 } else { 18.0 });
-                        let tag = if *queued {
-                            Some("Sent while the model worked")
-                        } else if *shared {
-                            Some("You ran a command and shared its output")
-                        } else {
-                            None
-                        };
-                        user(ui, text, tag, *shared, &p);
-                        if let Some(pictures) = chat.conv.pictures.get(&i) {
-                            ui.add_space(5.);
-                            ui.horizontal_wrapped(|ui| {
-                                for file in pictures {
-                                    let name = file.file_name().unwrap_or_default().to_string_lossy();
-                                    media::picture(ui, chat, &file.to_string_lossy(), &name, true);
-                                }
-                            });
+                        Entry::Work(w) => {
+                            work(ui, w, Id::unique(("work", &key, i)), s.thinking, s.now, cache, &p);
                         }
-                        let turn = (!busy && !queued && !shared).then_some(turns).and_then(|t| t.checked_sub(1));
-                        let target = chat.dir.as_ref().zip(turn);
-                        message_actions(ui, text, target, &p, actions);
-                        ui.add_space(6.0);
-                    }
-                    Entry::Work(w) => {
-                        ended = w.ended;
-                        work(ui, w, Id::unique(("work", &key, i)), s.thinking, s.now, &p);
-                    }
-                    Entry::Reply(text) => {
-                        ui.add_space(12.0);
-                        md::show(ui, &parsed(cache, text), chat);
-                        let ends_turn = !matches!(entries.get(i + 1), Some(Entry::Work(_)) | Some(Entry::Reply(_)));
-                        if ends_turn && !(busy && i + 1 == entries.len()) {
-                            let fork = chat.dir.clone().filter(|_| !busy).zip(turns.checked_sub(1));
-                            reply_foot(ui, text, fork, ended, &p, actions);
+                        Entry::Reply(text) => {
+                            ui.add_space(12.0);
+                            let live = busy && i + 1 == entries.len();
+                            let blocks = cache.parsed(text, live);
+                            md::show(ui, &blocks, chat);
+                            let ends_turn = !matches!(entries.get(i + 1), Some(Entry::Work(_)) | Some(Entry::Reply(_)));
+                            if ends_turn && !live {
+                                let fork = chat.dir.clone().filter(|_| !busy).zip(entry_turns.checked_sub(1));
+                                reply_foot(ui, text, fork, entry_ended, &p, actions);
+                            }
+                            ui.add_space(12.0);
                         }
-                        ui.add_space(12.0);
+                        Entry::Note { text, error } => {
+                            ui.add_space(8.0);
+                            let color = if *error { p.red } else { p.secondary };
+                            ui.add(
+                                egui::Label::new(RichText::new(text).font(theme::secondary_font()).color(color)).wrap(),
+                            );
+                            ui.add_space(8.0);
+                        }
+                    });
+                };
+                if entries.len() <= 16 {
+                    for i in 0..entries.len() {
+                        render_entry(ui, i, cache, actions);
                     }
-                    Entry::Note { text, error } => {
-                        ui.add_space(8.0);
-                        let color = if *error { p.red } else { p.secondary };
-                        ui.add(egui::Label::new(RichText::new(text).font(theme::secondary_font()).color(color)).wrap());
-                        ui.add_space(8.0);
+                } else {
+                    let width_bits = ui.available_width().round().to_bits();
+                    if cache.layouts.len() > 24 && !cache.layouts.contains_key(&key) {
+                        cache.layouts.clear();
                     }
-                });
-            }
-            if busy && !matches!(entries.last(), Some(Entry::Work(_))) {
-                let secs = chat.started.map(|t| (s.now - t).max(0.0) as i64).unwrap_or(0);
-                working(ui, &format!("Working · {secs}s"), &p);
-            }
-            for q in &chat.queued {
-                ui.add_space(18.0);
-                user(ui, q, Some("Waiting for the model's next step"), false, &p);
-            }
-            if !busy && !chat.status.is_empty() {
-                ui.add_space(10.0);
-                let status = RichText::new(&chat.status).font(theme::secondary_font()).color(p.secondary);
-                ui.add(egui::Label::new(status).wrap());
-            }
-            ui.add_space(32.0);
-        });
-    });
+                    let mut heights = {
+                        let layout = cache.layouts.entry(key.clone()).or_insert_with(|| ConvLayout {
+                            width_bits,
+                            thinking: s.thinking.to_owned(),
+                            heights: Vec::new(),
+                        });
+                        if layout.width_bits != width_bits || layout.thinking != s.thinking {
+                            layout.width_bits = width_bits;
+                            layout.thinking.clear();
+                            layout.thinking.push_str(s.thinking);
+                            layout.heights.clear();
+                        }
+                        if layout.heights.len() > entries.len() {
+                            layout.heights.truncate(entries.len());
+                        }
+                        while layout.heights.len() < entries.len() {
+                            layout.heights.push(estimate_entry(&entries[layout.heights.len()]));
+                        }
+                        std::mem::take(&mut layout.heights)
+                    };
+                    let top_bound = (viewport.min.y - 420.0).max(0.0);
+                    let bottom_bound = viewport.max.y + 420.0;
+                    let mut y = 20.0;
+                    let mut first = 0usize;
+                    while first < entries.len() && y + heights[first] < top_bound {
+                        y += heights[first];
+                        first += 1;
+                    }
+                    let top_spacer = (y - 20.0).max(0.0);
+                    if top_spacer > 0.0 {
+                        ui.add_space(top_spacer);
+                    }
+                    let mut end = first;
+                    let mut changed = false;
+                    while end < entries.len() && y <= bottom_bound {
+                        let before = ui.cursor().top();
+                        render_entry(ui, end, cache, actions);
+                        let measured = (ui.cursor().top() - before).max(1.0);
+                        if (measured - heights[end]).abs() > 1.0 {
+                            heights[end] = measured;
+                            changed = true;
+                        }
+                        y += measured;
+                        end += 1;
+                    }
+                    let tail_last = busy && end < entries.len();
+                    let skip_end = if tail_last { entries.len() - 1 } else { entries.len() };
+                    let bottom_spacer: f32 = heights[end..skip_end].iter().sum();
+                    if bottom_spacer > 0.0 {
+                        ui.add_space(bottom_spacer);
+                    }
+                    if tail_last {
+                        let last = entries.len() - 1;
+                        let before = ui.cursor().top();
+                        render_entry(ui, last, cache, actions);
+                        let measured = (ui.cursor().top() - before).max(1.0);
+                        if (measured - heights[last]).abs() > 1.0 {
+                            heights[last] = measured;
+                            changed = true;
+                        }
+                    }
+                    if let Some(layout) = cache.layouts.get_mut(&key) {
+                        layout.heights = heights;
+                    }
+                    if changed {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if busy && !matches!(entries.last(), Some(Entry::Work(_))) {
+                    let secs = chat.started.map(|t| (s.now - t).max(0.0) as i64).unwrap_or(0);
+                    working(ui, &format!("Working · {secs}s"), &p);
+                }
+                for q in &chat.queued {
+                    ui.add_space(18.0);
+                    user(ui, q, Some("Waiting for the model's next step"), false, &p);
+                }
+                if !busy && !chat.status.is_empty() {
+                    ui.add_space(10.0);
+                    let status = RichText::new(&chat.status).font(theme::secondary_font()).color(p.secondary);
+                    ui.add(egui::Label::new(status).wrap());
+                }
+                ui.add_space(32.0);
+            });
+        },
+    );
 }
 
 /// "Working · 12s", a light passing over it (`.working`, `.shimmer`).
 fn working(ui: &mut Ui, text: &str, p: &Palette) {
     ui.add_space(14.0);
     let t = ui.input(|i| i.time) as f32;
-    let chars: Vec<char> = text.chars().collect();
+    let focused = ui.input(|i| i.viewport().focused != Some(false));
+    let count = text.chars().count();
     let mut job = LayoutJob::default();
-    let at = ((t / 2.4).fract() * 2.0 - 0.5) * chars.len() as f32;
-    for (k, c) in chars.iter().enumerate() {
+    let at = ((t / 2.4).fract() * 2.0 - 0.5) * count as f32;
+    let mut buf = [0u8; 4];
+    for (k, c) in text.chars().enumerate() {
         let near = (1.0 - ((k as f32 - at).abs() / 4.0)).clamp(0.0, 1.0);
         let color = p.muted.lerp_to_gamma(p.ink, near);
-        job.append(&c.to_string(), 0.0, TextFormat::simple(theme::font(13.0), color));
+        job.append(c.encode_utf8(&mut buf), 0.0, TextFormat::simple(theme::font(13.0), color));
     }
     ui.label(job);
-    ui.ctx().request_repaint();
+    if focused {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+    }
 }
 
 /// A person's message (`.you`): the width of the column, on the sidebar's colour.
@@ -295,7 +440,7 @@ fn reply_foot(
 
 /// A turn's work (`.turn`): one line, "Worked for 22s ›", that opens onto its steps. While the model works the
 /// steps are shown, with "Working · 3s" under them.
-fn work(ui: &mut Ui, w: &Work, id: Id, thinking: &str, now: f64, p: &Palette) {
+fn work(ui: &mut Ui, w: &Work, id: Id, thinking: &str, now: f64, cache: &mut MdCache, p: &Palette) {
     let running = w.ended.is_none();
     ui.add_space(12.0);
     let mut open = running || ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
@@ -323,9 +468,8 @@ fn work(ui: &mut Ui, w: &Work, id: Id, thinking: &str, now: f64, p: &Palette) {
     }
     if open {
         ui.add_space(4.0);
-        let steps = |ui: &mut Ui| steps(ui, w, id, thinking, p);
         if running {
-            steps(ui);
+            steps(ui, w, id, thinking, cache, p);
             let secs = (now - w.started).max(0.0) as i64;
             working(ui, &format!("Working · {secs}s"), p);
         } else {
@@ -333,7 +477,7 @@ fn work(ui: &mut Ui, w: &Work, id: Id, thinking: &str, now: f64, p: &Palette) {
                 .id_salt(id.with("body"))
                 .max_height(320.0)
                 .auto_shrink([false, true])
-                .show(ui, steps);
+                .show(ui, |ui| steps(ui, w, id, thinking, cache, p));
             ui.add_space(10.0);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
             ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.hair));
@@ -342,8 +486,9 @@ fn work(ui: &mut Ui, w: &Work, id: Id, thinking: &str, now: f64, p: &Palette) {
     }
 }
 
-fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, p: &Palette) {
+fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, cache: &mut MdCache, p: &Palette) {
     let mut dots: Vec<egui::Pos2> = vec![];
+    let running = w.ended.is_none();
     for (k, step) in w.steps.iter().enumerate() {
         ui.push_id(k, |ui| match step {
             Step::Thought { title, body } => {
@@ -359,9 +504,11 @@ fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, p: &Palette) {
                         }
                         if thinking == "full" && !body.is_empty() {
                             let look = md::Look { size: 13.5, color: p.muted, weight: 400 };
-                            for b in md::parse(body) {
+                            let live = running && k + 1 == w.steps.len();
+                            let blocks = cache.parsed(body, live);
+                            for b in blocks.iter() {
                                 if let md::Block::Paragraph(spans) = b {
-                                    md::text(ui, &spans, look);
+                                    md::text(ui, spans, look);
                                 }
                             }
                         }
@@ -416,9 +563,12 @@ fn command_step(
     let painter = ui.painter();
     if running {
         let t = ui.input(|i| i.time) as f32;
+        let focused = ui.input(|i| i.viewport().focused != Some(false));
         let alpha = 0.35 + 0.65 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.2).cos());
         painter.circle_filled(dot, 4.25, p.pink.gamma_multiply(alpha));
-        ui.ctx().request_repaint();
+        if focused {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
+        }
     } else if failed {
         painter.circle_filled(dot, 4.25, p.red);
     } else {
@@ -482,27 +632,77 @@ fn pre(ui: &mut Ui, text: &str, id: Id, p: &Palette) {
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ScrollArea::vertical().id_salt(id).max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
-                let mut job = LayoutJob::default();
-                job.wrap.max_width = ui.available_width();
-                job.append(
-                    text,
-                    0.0,
-                    TextFormat {
-                        font_id: theme::mono(12.0),
-                        color: p.soft,
-                        line_height: Some(18.6),
-                        ..Default::default()
+            if text.len() <= 4096 {
+                ScrollArea::vertical().id_salt(id).max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+                    let mut job = LayoutJob::default();
+                    job.wrap.max_width = ui.available_width();
+                    job.append(
+                        text,
+                        0.0,
+                        TextFormat {
+                            font_id: theme::mono(12.0),
+                            color: p.soft,
+                            line_height: Some(18.6),
+                            ..Default::default()
+                        },
+                    );
+                    ui.add(egui::Label::new(job).selectable(true));
+                });
+            } else {
+                let lines: Vec<&str> = text.split('\n').collect();
+                ScrollArea::vertical().id_salt(id).max_height(200.0).auto_shrink([false, true]).show_rows(
+                    ui,
+                    18.6,
+                    lines.len(),
+                    |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let font = theme::mono(12.0);
+                        for line in &lines[range] {
+                            let shown = if line.is_empty() { " " } else { line };
+                            let mut job = LayoutJob::default();
+                            job.wrap.max_width = ui.available_width();
+                            job.append(
+                                shown,
+                                0.0,
+                                TextFormat {
+                                    font_id: font.clone(),
+                                    color: p.soft,
+                                    line_height: Some(18.6),
+                                    ..Default::default()
+                                },
+                            );
+                            ui.add(egui::Label::new(job).selectable(true));
+                        }
                     },
                 );
-                ui.add(egui::Label::new(job).selectable(true));
-            });
+            }
         });
     ui.add_space(8.0);
 }
 
 pub fn composer_id() -> Id {
     Id::unique("composer")
+}
+
+fn cached_credentials_problem(chat: &Chat) -> Option<String> {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    type Key = (String, String, String, String);
+    thread_local! {
+        static CACHE: RefCell<Option<(Key, Instant, Option<String>)>> = const { RefCell::new(None) };
+    }
+    let get = |k: &str| chat.cfg.get(k).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+    let key: Key = (get("provider"), get("auth"), get("api_base"), get("api_key_env"));
+    CACHE.with(|cell| {
+        if let Some((ref ck, at, ref val)) = *cell.borrow() {
+            if *ck == key && at.elapsed() < Duration::from_secs(1) {
+                return val.clone();
+            }
+        }
+        let val = chat.credentials_problem();
+        *cell.borrow_mut() = Some((key, Instant::now(), val.clone()));
+        val
+    })
 }
 
 /// The message box (`#composer`) with the model chip and the send / stop button, and the hint under it.
@@ -517,7 +717,7 @@ pub fn composer(
 ) {
     let p = theme::pal(ui);
     let busy = chat.busy();
-    if let Some(problem) = chat.credentials_problem() {
+    if let Some(problem) = cached_credentials_problem(chat) {
         Frame::new()
             .fill(p.raised)
             .stroke(Stroke::new(1.0, p.amber.gamma_multiply(0.6)))
@@ -943,9 +1143,9 @@ fn models_panel(
     if let Some(e) = &models.error {
         note(ui, &clip_lines(e, 3), p.red);
     }
-    ScrollArea::vertical().id_salt("model-list").max_height(260.0).show(ui, |ui| {
+    ScrollArea::vertical().id_salt("model-list").max_height(260.0).show_rows(ui, 28.0, listed.len(), |ui, range| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for m in listed {
+        for &m in &listed[range] {
             ui.push_id(m, |ui| model_row(ui, m, m == model, prefs, out, p));
         }
     });

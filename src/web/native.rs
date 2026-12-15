@@ -31,6 +31,7 @@ impl DesktopSession {
             .redirects(0)
             .timeout_connect(Duration::from_secs(2))
             .timeout_read(Duration::from_secs(35)) // two missed event-stream heartbeats
+            .tls_config(crate::runtime::http::plain_tls_config())
             .build();
         Ok(Self { agent, base: format!("{url}/api/sessions/{id}"), token: s(&state, "token").into() })
     }
@@ -43,6 +44,7 @@ impl DesktopSession {
 
     pub fn running(&self) -> bool {
         self.request("GET", "running")
+            .set("Connection", "keep-alive")
             .timeout(Duration::from_secs(1))
             .call()
             .ok()
@@ -51,7 +53,11 @@ impl DesktopSession {
     }
 
     pub fn post(&self, action: &str, data: Value) -> Result<Value, String> {
-        let req = self.request("POST", action).timeout(Duration::from_secs(10)).set("Content-Type", "application/json");
+        let req = self
+            .request("POST", action)
+            .set("Connection", "keep-alive")
+            .timeout(Duration::from_secs(10))
+            .set("Content-Type", "application/json");
         let response = match req.send_string(&pyjson::to_string(&data, pyjson::UNICODE)) {
             Ok(response) | Err(ureq::Error::Status(_, response)) => response,
             Err(_) => return Err(UNAVAILABLE.into()),

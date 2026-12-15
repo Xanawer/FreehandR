@@ -69,11 +69,12 @@ pub(super) struct Updates {
     wire: Output,
     tool: Option<String>,
     output: String,
+    output_chars: usize,
 }
 
 impl Updates {
     pub fn new(sid: String, wire: Output) -> Self {
-        Self { sid, wire, tool: None, output: String::new() }
+        Self { sid, wire, tool: None, output: String::new(), output_chars: 0 }
     }
 
     fn update(&self, update: Value) {
@@ -90,6 +91,7 @@ impl Updates {
     fn start(&mut self, event: &Value) {
         self.tool = Some(uuid::Uuid::new_v4().simple().to_string());
         self.output.clear();
+        self.output_chars = 0;
         let args = &event["args"];
         let name = s(event, "name");
         let title = args["description"].as_str().filter(|s| !s.is_empty()).unwrap_or(name);
@@ -121,9 +123,19 @@ impl Updates {
             }
             "tool_start" => self.start(&event),
             "tool_output" if self.tool.is_some() => {
-                let left = control::OUTPUT_MAX.saturating_sub(self.output.chars().count());
-                self.output.extend(s(&event, "delta").chars().take(left));
-                self.progress(&self.output, "in_progress");
+                let left = control::OUTPUT_MAX.saturating_sub(self.output_chars);
+                if left > 0 {
+                    let delta = s(&event, "delta");
+                    let mut added = 0;
+                    for c in delta.chars().take(left) {
+                        self.output.push(c);
+                        added += 1;
+                    }
+                    self.output_chars += added;
+                    if added > 0 {
+                        self.progress(&self.output, "in_progress");
+                    }
+                }
             }
             "tool_end" | "tool" => {
                 if event["type"] == "tool" {

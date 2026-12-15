@@ -115,7 +115,7 @@ pub fn base_model(model: &str) -> String {
     table()
         .iter()
         .map(|(k, _)| *k)
-        .filter(|k| low.ends_with(&format!("-{k}")))
+        .filter(|k| low.strip_suffix(k).is_some_and(|p| p.ends_with('-')))
         .max_by_key(|k| k.len())
         .map(str::to_string)
         .unwrap_or(slug)
@@ -123,11 +123,12 @@ pub fn base_model(model: &str) -> String {
 
 /// Per-token pricing from models.json (populated by `freehand models --sync`), when not in the table.
 pub fn cached_pricing(model: &str) -> Option<Value> {
-    let data = crate::util::read_json(&super::auth::home().join("models.json")).ok()?;
-    let models = data.get("models")?.as_object()?;
+    let cache = crate::session::models_cache();
+    let models = cache.get("models")?.as_object()?;
     let bm = base_model(model);
-    for key in [model.to_string(), bm.clone(), bm.to_lowercase()] {
-        if let Some(p) = models.get(&key).and_then(|e| e.get("pricing")) {
+    let low = bm.to_lowercase();
+    for key in [model, bm.as_str(), low.as_str()] {
+        if let Some(p) = models.get(key).and_then(|e| e.get("pricing")) {
             if p.is_object() {
                 return Some(p.clone());
             }

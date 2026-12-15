@@ -1,19 +1,31 @@
 //! Offline capabilities bundled with Freehand and public fields imported by an explicit catalog sync.
 //! Host-specific reasoning options intentionally remain separate from model limits.
-use crate::runtime::{agent::default_config, pricing::base_model, providers};
+use crate::runtime::{pricing::base_model, providers};
 use crate::util::{self, s};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 use url::Url;
 
 pub const PERSISTENT: &str = "persistent";
 pub const LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max", PERSISTENT];
 pub const DEFAULT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const LIMITS: [&str; 2] = ["context_window", "max_output_tokens"];
-static BUNDLED: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../assets/model-metadata.json")).expect("bundled model metadata")
-});
+
+include!(concat!(env!("OUT_DIR"), "/bundled_metadata.rs"));
+
+fn bundled_model(model: &str) -> Option<BundledModel> {
+    BUNDLED_MODELS.binary_search_by_key(&model, |&(k, _)| k).ok().map(|i| BUNDLED_MODELS[i].1)
+}
+
+fn bundled_effort(service: &str, model: &str) -> Option<&'static str> {
+    let i = BUNDLED_EFFORTS.binary_search_by_key(&service, |&(k, _)| k).ok()?;
+    let table = BUNDLED_EFFORTS[i].1;
+    table.binary_search_by_key(&model, |&(k, _)| k).ok().map(|j| table[j].1)
+}
+
+pub(crate) fn bundled_context_window(model: &str) -> Option<u64> {
+    bundled_model(model).and_then(|m| (m.context_window > 0).then_some(m.context_window as u64))
+}
 const HOST_PROVIDERS: &[(&str, &str)] = &[
     ("api.openai.com", "openai"),
     ("chatgpt.com", "openai"),
@@ -54,7 +66,33 @@ pub fn clean(value: &Value) -> Object {
 }
 
 pub fn lookup(model: &str) -> Object {
-    clean(&BUNDLED["models"][model])
+    let Some(m) = bundled_model(model) else { return Map::new() };
+    let mut out = Map::new();
+    if m.context_window > 0 {
+        out.insert("context_window".into(), json!(m.context_window));
+    }
+    if m.max_output_tokens > 0 {
+        out.insert("max_output_tokens".into(), json!(m.max_output_tokens));
+    }
+    if m.modalities_mask != 0 {
+        let mods: Vec<Value> = BUNDLED_MODALITIES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (m.modalities_mask & (1u32 << i)) != 0)
+            .map(|(_, &name)| Value::String(name.to_string()))
+            .collect();
+        out.insert("input_modalities".into(), Value::Array(mods));
+    }
+    match m.reasoning {
+        1 => {
+            out.insert("reasoning".into(), Value::Bool(false));
+        }
+        2 => {
+            out.insert("reasoning".into(), Value::Bool(true));
+        }
+        _ => {}
+    }
+    out
 }
 
 fn capabilities(info: &Value) -> Object {
@@ -179,27 +217,50 @@ fn level(value: &str) -> Option<&'static str> {
     LEVELS.iter().copied().find(|s| *s == value)
 }
 
+fn parse_levels(levels: &str) -> Option<Vec<&'static str>> {
+    levels.split_whitespace().map(level).collect()
+}
+
 pub fn efforts(cached: Option<&Value>, base: &str, model: &str) -> Option<Vec<&'static str>> {
     let host = host(base)?;
     if model.is_empty() {
         return None;
     }
-    let services: Vec<_> = HOST_PROVIDERS
-        .iter()
-        .filter(|(suffix, _)| host == *suffix || host.ends_with(&format!(".{suffix}")))
-        .map(|(_, name)| *name)
-        .chain([host.as_str()])
-        .collect();
+    let mut services: [&str; 4] = [""; 4];
+    let mut svc_len = 0;
+    for &(suffix, name) in HOST_PROVIDERS {
+        if host == suffix || host.strip_suffix(suffix).is_some_and(|p| p.ends_with('.')) {
+            services[svc_len] = name;
+            svc_len += 1;
+        }
+    }
+    services[svc_len] = host.as_str();
+    svc_len += 1;
+    let services = &services[..svc_len];
+
     let plain = model.split('@').next()?;
+    let bare = plain.rsplit('/').next()?;
     let default = format!("{plain}@default");
-    let names = [model, plain, plain.rsplit('/').next()?, &default];
-    for table in cached.into_iter().chain([&BUNDLED["efforts"]]) {
-        for &service in &services {
-            for name in names {
-                if let Some(levels) = table[service][name].as_str() {
-                    if let Some(values) = levels.split_whitespace().map(level).collect::<Option<Vec<_>>>() {
-                        return Some(values);
+    let names = [model, plain, bare, &default];
+
+    if let Some(table) = cached.and_then(Value::as_object) {
+        for &service in services {
+            if let Some(svc_tbl) = table.get(service).and_then(Value::as_object) {
+                for name in names {
+                    if let Some(levels) = svc_tbl.get(name).and_then(Value::as_str) {
+                        if let Some(values) = parse_levels(levels) {
+                            return Some(values);
+                        }
                     }
+                }
+            }
+        }
+    }
+    for &service in services {
+        for name in names {
+            if let Some(levels) = bundled_effort(service, name) {
+                if let Some(values) = parse_levels(levels) {
+                    return Some(values);
                 }
             }
         }
@@ -251,19 +312,22 @@ pub(crate) fn offered(cache: &Object, cfg: &Object, model: &str, proxy: bool) ->
 
 /// Prefer the stronger choice on a tie. Persistent is an explicit mode, never a substitute for a level.
 pub fn fit_effort(effort: &Value, offered: &[&str]) -> Value {
+    const DEFAULT_EFFORT: &str = "high";
     if effort.as_str().is_some_and(|s| offered.contains(&s)) {
         return effort.clone();
     }
-    let effort = if effort == PERSISTENT { &default_config()["reasoning_effort"] } else { effort };
+    let fallback;
+    let effort = if effort == PERSISTENT {
+        fallback = Value::String(DEFAULT_EFFORT.into());
+        &fallback
+    } else {
+        effort
+    };
     if offered.is_empty() {
         return effort.clone();
     }
     let index = |s: &str| LEVELS.iter().position(|l| *l == s);
-    let at = effort
-        .as_str()
-        .and_then(index)
-        .or_else(|| default_config()["reasoning_effort"].as_str().and_then(index))
-        .unwrap_or(3);
+    let at = effort.as_str().and_then(index).or_else(|| index(DEFAULT_EFFORT)).unwrap_or(3);
     let best = offered.iter().filter(|&&s| s != "none" && s != PERSISTENT).min_by_key(|s| {
         let i = index(s).unwrap_or(3);
         (at.abs_diff(i), std::cmp::Reverse(i))
@@ -335,9 +399,19 @@ mod tests {
     }
     #[test]
     fn bundled_models_are_usable_offline() {
-        assert!(BUNDLED["models"].as_object().unwrap().len() > 1000);
+        assert!(BUNDLED_MODELS.len() > 1000);
         assert!(!lookup("gpt-5").is_empty());
         assert!(efforts(None, "https://api.openai.com/v1", "gpt-5").is_some());
+        // Verify compile-time generated tables match assets/model-metadata.json exactly.
+        let raw: Value = serde_json::from_str(include_str!("../assets/model-metadata.json")).unwrap();
+        for (model, val) in raw["models"].as_object().unwrap() {
+            assert_eq!(lookup(model), clean(val), "model mismatch: {model}");
+        }
+        for (svc, tbl) in raw["efforts"].as_object().unwrap() {
+            for (model, val) in tbl.as_object().unwrap() {
+                assert_eq!(bundled_effort(svc, model), val.as_str(), "effort mismatch: {svc}/{model}");
+            }
+        }
     }
 
     #[test]

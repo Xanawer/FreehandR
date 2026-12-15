@@ -406,27 +406,53 @@ fn context(ui: &mut Ui, data: &Value, p: &Palette) {
         }
     });
     hairline(ui, p);
-    ScrollArea::vertical().auto_shrink([false, false]).id_salt(("items", s(data, "path"))).show(ui, |ui| {
-        for (idx, item) in items.iter().enumerate() {
-            let key = kind(item);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{}  {}", idx + 1, KINDS[key].1)).color(color(key)));
-                ui.label(RichText::new(kfmt(tokens(item))).font(theme::mono(12.)).color(p.muted));
-                if let Some(n) = item["images"].as_u64().filter(|n| *n > 0) {
-                    ui.label(RichText::new(format!("Images · {n}")).size(12.).color(p.faint));
+    ScrollArea::vertical().auto_shrink([false, false]).id_salt(("items", s(data, "path"))).show_viewport(
+        ui,
+        |ui, viewport| {
+            let draw_item = |ui: &mut Ui, idx: usize, item: &Value| {
+                let key = kind(item);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}  {}", idx + 1, KINDS[key].1)).color(color(key)));
+                    ui.label(RichText::new(kfmt(tokens(item))).font(theme::mono(12.)).color(p.muted));
+                    if let Some(n) = item["images"].as_u64().filter(|n| *n > 0) {
+                        ui.label(RichText::new(format!("Images · {n}")).size(12.).color(p.faint));
+                    }
+                });
+                let preview = s(item, "preview");
+                if !preview.is_empty() {
+                    ui.add(
+                        egui::Label::new(RichText::new(preview).font(theme::font(12.5)).color(p.soft))
+                            .wrap()
+                            .selectable(true),
+                    );
                 }
-            });
-            let preview = s(item, "preview");
-            if !preview.is_empty() {
-                ui.add(
-                    egui::Label::new(RichText::new(preview).font(theme::font(12.5)).color(p.soft))
-                        .wrap()
-                        .selectable(true),
-                );
+                ui.add_space(8.);
+            };
+            if items.len() <= 30 {
+                for (idx, item) in items.iter().enumerate() {
+                    draw_item(ui, idx, item);
+                }
+                return;
             }
-            ui.add_space(8.);
-        }
-    });
+            let est = 56.0f32;
+            let first = ((viewport.min.y - 240.0).max(0.0) / est) as usize;
+            let first = first.min(items.len());
+            if first > 0 {
+                ui.add_space(first as f32 * est);
+            }
+            let mut y = first as f32 * est;
+            let mut end = first;
+            while end < items.len() && y <= viewport.max.y + 240.0 {
+                let before = ui.cursor().top();
+                draw_item(ui, end, &items[end]);
+                y += (ui.cursor().top() - before).max(est);
+                end += 1;
+            }
+            if end < items.len() {
+                ui.add_space((items.len() - end) as f32 * est);
+            }
+        },
+    );
 }
 
 #[cfg(test)]

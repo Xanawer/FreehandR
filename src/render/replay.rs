@@ -69,7 +69,7 @@ impl Renderer {
                 self.close_line();
                 self.in_reply = false;
                 if e["kind"] == "assistant" {
-                    self.write(&format!("{}\n", s(e, "text")));
+                    self.write(s(e, "text"));
                     self.close_line();
                 } else if !s(e, "summary").trim().is_empty() {
                     self.reply(s(e, "summary"));

@@ -5,7 +5,8 @@ use crate::pyjson;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::fmt::Write as _;
+use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -24,8 +25,8 @@ impl Request {
     pub fn header(&self, key: &str) -> &str {
         self.headers.get(key).map_or("", String::as_str)
     }
-    pub fn read(reader: &mut BufReader<&TcpStream>) -> Result<Self> {
-        let mut buf = vec![];
+    pub fn read(reader: &mut BufReader<&TcpStream>) -> Result<Option<Self>> {
+        let mut buf = Vec::with_capacity(1024);
         let start = Instant::now();
         loop {
             let n = reader
@@ -33,6 +34,9 @@ impl Request {
                 .take((HEADER_LIMIT - buf.len()) as u64)
                 .read_until(b'\n', &mut buf)
                 .map_err(|_| Error::bad("Invalid request."))?;
+            if n == 0 && buf.is_empty() {
+                return Ok(None);
+            }
             if n == 0 || buf.len() >= HEADER_LIMIT || start.elapsed() > Duration::from_secs(15) {
                 return Err(Error::bad("Invalid request headers."));
             }
@@ -75,7 +79,7 @@ impl Request {
                 query[name.as_ref()] = Value::String(value.into_owned());
             }
         }
-        Ok(Self { post, path: path.into(), query, headers: seen })
+        Ok(Some(Self { post, path: path.into(), query, headers: seen }))
     }
 
     pub fn body(&self, reader: &mut BufReader<&TcpStream>) -> Result<Value> {
@@ -90,7 +94,7 @@ impl Request {
         if n == 0 {
             return Ok(json!({}));
         }
-        let mut data = vec![];
+        let mut data = Vec::with_capacity(n.min(1 << 20));
         let start = Instant::now();
         let mut buf = [0; 65536];
         while data.len() < n {
@@ -137,9 +141,13 @@ impl Reply {
         }
         self
     }
-    pub fn send(self, mut out: &TcpStream) -> io::Result<()> {
+    pub fn send(self, out: &TcpStream) -> io::Result<()> {
+        self.send_conn(out, false)
+    }
+    pub fn send_conn(self, mut out: &TcpStream, keep_alive: bool) -> io::Result<()> {
         let reason = match self.status {
             200 => "OK",
+            304 => "Not Modified",
             400 => "Bad Request",
             401 => "Unauthorized",
             403 => "Forbidden",
@@ -155,21 +163,50 @@ impl Reply {
             503 => "Service Unavailable",
             _ => "Internal Server Error",
         };
-        let mut head = format!(
-            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
-            X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n",
-            self.status,
-            self.mime,
-            self.body.len()
-        );
+        let conn = if keep_alive { "keep-alive" } else { "close" };
+        let mut head = String::with_capacity(256);
+        let _ = write!(head, "HTTP/1.1 {} {reason}\r\n", self.status);
+        if self.status != 304 {
+            let _ = write!(head, "Content-Type: {}\r\nContent-Length: {}\r\n", self.mime, self.body.len());
+        }
+        let _ =
+            write!(head, "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: {conn}\r\n");
         if !self.headers.iter().any(|(k, _)| *k == "Cache-Control") {
-            head += "Cache-Control: no-store\r\n";
+            head.push_str("Cache-Control: no-store\r\n");
         }
         for (k, v) in self.headers {
-            head += &format!("{k}: {v}\r\n");
+            let _ = write!(head, "{k}: {v}\r\n");
         }
-        head += "\r\n";
-        out.write_all(head.as_bytes())?;
-        out.write_all(&self.body)
+        head.push_str("\r\n");
+        if self.body.is_empty() {
+            return out.write_all(head.as_bytes());
+        }
+        write_both(&mut out, head.as_bytes(), &self.body)
     }
+}
+
+fn write_both(out: &mut &TcpStream, mut a: &[u8], mut b: &[u8]) -> io::Result<()> {
+    while !a.is_empty() || !b.is_empty() {
+        let n = if !a.is_empty() && !b.is_empty() {
+            out.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
+        } else if !a.is_empty() {
+            out.write(a)
+        } else {
+            out.write(b)
+        };
+        match n {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write response")),
+            Ok(n) => {
+                if n >= a.len() {
+                    b = &b[n - a.len()..];
+                    a = &[];
+                } else {
+                    a = &a[n..];
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }

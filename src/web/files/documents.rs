@@ -154,15 +154,40 @@ fn preview(path: &Path, mut data: Value, previews: &Previews) -> Result<Value> {
             limit / 1_000_000
         )
     };
-    let bytes = read(path, limit, &msg)?;
-    data["size"] = json!(bytes.len());
     if image || ext == "pdf" {
-        if !image && !bytes.starts_with(b"%PDF-") {
-            return Err(Error::new(415, "This file does not look like a PDF."));
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| Error::new(404, "This file could not be found or read."))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::missing());
         }
+        if meta.len() > limit {
+            return Err(Error::new(413, &msg));
+        }
+        if !image {
+            let mut head = [0u8; 5];
+            let mut got = 0;
+            while got < head.len() {
+                match file.read(&mut head[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if &head[..got] != b"%PDF-" {
+                return Err(Error::new(415, "This file does not look like a PDF."));
+            }
+        }
+        data["size"] = json!(meta.len());
         data["kind"] = json!(if image { "image" } else { "pdf" });
         return Ok(data);
     }
+    let bytes = read(path, limit, &msg)?;
+    data["size"] = json!(bytes.len());
     let binary =
         || Error::new(415, "This is a binary file or not UTF-8 text. Download it or open it with an app instead.");
     let text = std::str::from_utf8(&bytes).map_err(|_| binary())?;

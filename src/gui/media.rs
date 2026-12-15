@@ -175,22 +175,32 @@ struct Cache {
     done: mpsc::Receiver<(Id, Option<ColorImage>)>,
     stored: HashMap<Id, Entry>,
     loading: std::collections::HashSet<Id>,
+    total_bytes: usize,
     clock: u64,
 }
 
 impl Cache {
-    fn new() -> Self {
-        let (sender, requests) = mpsc::sync_channel::<Job>(8);
-        let (images, done) = mpsc::sync_channel(3);
+    fn new(ctx: Context) -> Self {
+        let (sender, requests) = mpsc::sync_channel::<Job>(64);
+        let (images, done) = mpsc::sync_channel(16);
         let _ = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
             while let Ok(job) = requests.recv() {
                 let loaded = std::panic::catch_unwind(|| job.src.load()).unwrap_or(None);
                 if images.send((job.key, loaded)).is_err() {
                     break;
                 }
+                ctx.request_repaint();
             }
         });
-        Self { sender, done, stored: Default::default(), loading: Default::default(), clock: 0 }
+        Self { sender, done, stored: Default::default(), loading: Default::default(), total_bytes: 0, clock: 0 }
+    }
+
+    fn remove_entry(&mut self, key: &Id) {
+        if let Some(old) = self.stored.remove(key) {
+            if let Some(tex) = &old.image {
+                self.total_bytes = self.total_bytes.saturating_sub(tex.byte_size());
+            }
+        }
     }
 
     fn get(&mut self, ctx: &Context, key: Id, src: impl FnOnce() -> Source) -> Option<Option<TextureHandle>> {
@@ -198,13 +208,17 @@ impl Cache {
         while let Ok((id, data)) = self.done.try_recv() {
             self.loading.remove(&id);
             let image = data.map(|pixels| ctx.load_texture("local picture", pixels, egui::TextureOptions::LINEAR));
-            self.stored.insert(id, Entry { seen: self.clock, image });
-            while self.stored.len() > 128
-                || self.stored.values().filter_map(|v| v.image.as_ref()).map(TextureHandle::byte_size).sum::<usize>()
-                    > 64 * 1024 * 1024
-            {
+            if let Some(tex) = &image {
+                self.total_bytes += tex.byte_size();
+            }
+            if let Some(old) = self.stored.insert(id, Entry { seen: self.clock, image }) {
+                if let Some(tex) = &old.image {
+                    self.total_bytes = self.total_bytes.saturating_sub(tex.byte_size());
+                }
+            }
+            while self.stored.len() > 1024 || self.total_bytes > 64 * 1024 * 1024 {
                 let oldest = *self.stored.iter().min_by_key(|(_, e)| e.seen).unwrap().0;
-                self.stored.remove(&oldest);
+                self.remove_entry(&oldest);
             }
         }
         if let Some(entry) = self.stored.get_mut(&key) {
@@ -254,16 +268,21 @@ pub fn modal(ctx: &Context) -> bool {
 }
 
 fn cache(ui: &Ui) -> Arc<Mutex<Cache>> {
+    let ctx = ui.ctx().clone();
     ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_insert_with(Id::unique("local-pictures"), || Arc::new(Mutex::new(Cache::new()))).clone()
+        d.get_temp_mut_or_insert_with(Id::unique("local-pictures"), || Arc::new(Mutex::new(Cache::new(ctx)))).clone()
     })
 }
 
 pub fn formula(ui: &mut Ui, source: &str, width: f32, color: egui::Color32) {
     let (body, display) = super::math::parts(source);
     let key = Id::unique(("formula", body, display, color));
-    let remembered = key.with(("layout", width.to_bits()));
-    let size = ui.ctx().data(|d| d.get_temp::<Vec2>(remembered)).unwrap_or(egui::vec2(width.min(40.), 24.));
+    let nat_key = key.with("nat");
+    let size = ui
+        .ctx()
+        .data(|d| d.get_temp::<Vec2>(nat_key))
+        .map(|nat| nat * (width.max(1.) / nat.x).min(1.))
+        .unwrap_or(egui::vec2(width.min(40.), 24.));
     let place = egui::Rect::from_min_size(ui.next_widget_position(), size);
     if !ui.is_rect_visible(place.expand(180.)) {
         ui.allocate_exact_size(size, Sense::hover());
@@ -271,17 +290,14 @@ pub fn formula(ui: &mut Ui, source: &str, width: f32, color: egui::Color32) {
     }
     let stored = cache(ui).lock().unwrap().get(ui.ctx(), key, || Source::Formula { body: body.into(), display, color });
     if let Some(Some(tex)) = &stored {
-        let size = tex.resolution_vec2() / 2.;
-        let scale = (width.max(1.) / size.x).min(1.);
-        ui.ctx().data_mut(|d| d.insert_temp(remembered, size * scale));
-        let r = ui.add(egui::Image::new(tex).fit_to_exact_size(size * scale).sense(Sense::click()));
+        let nat = tex.resolution_vec2() / 2.;
+        let scale = (width.max(1.) / nat.x).min(1.);
+        ui.ctx().data_mut(|d| d.insert_temp(nat_key, nat));
+        let r = ui.add(egui::Image::new(tex).fit_to_exact_size(nat * scale).sense(Sense::click()));
         if r.on_hover_text(format!("{source}\nClick to copy TeX")).clicked() {
             ui.ctx().copy_text(source.into());
         }
     } else {
-        if stored.is_none() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-        }
         ui.add(egui::Label::new(egui::RichText::new(source).monospace().color(color)).wrap().selectable(true));
     }
 }
@@ -316,12 +332,11 @@ fn show(ui: &mut Ui, key: Id, src: impl FnOnce() -> Source, label: &str, max: Ve
                 ui.label(egui::RichText::new(label).color(p.muted));
             }
             if r.interact(Sense::click()).clicked() {
-                cache.lock().unwrap().stored.remove(&key);
+                cache.lock().unwrap().remove_entry(&key);
                 ui.ctx().request_repaint();
             }
         }
         None => {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             ui.add(egui::Spinner::new().size(17.0));
         }
     }

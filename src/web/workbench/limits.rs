@@ -125,17 +125,19 @@ impl Cache {
     }
 
     fn cached(&self, fresh: bool, get: impl FnOnce() -> Value) -> Value {
-        let mut cache = self.0.lock().unwrap();
-        if let Some((when, last)) = cache.as_ref() {
-            if !fresh && when.elapsed() < Duration::from_secs(60) {
-                return last.clone();
+        if !fresh {
+            if let Some((when, last)) = self.0.lock().unwrap().as_ref() {
+                if when.elapsed() < Duration::from_secs(60) {
+                    return last.clone();
+                }
             }
         }
+        let fetched = get();
         let mut item = json!({"id":"chatgpt","name":"ChatGPT","source":"Codex CLI","manage":auth::USAGE_URL,
             "service":"ChatGPT plan","checked":util::now()});
-        item.as_object_mut().unwrap().extend(get().as_object().unwrap().clone());
+        item.as_object_mut().unwrap().extend(fetched.as_object().unwrap().clone());
         let result = json!({"items":[item]});
-        *cache = Some((Instant::now(), result.clone()));
+        *self.0.lock().unwrap() = Some((Instant::now(), result.clone()));
         result
     }
     pub(super) fn install(&self, d: &Value) -> Result<Value> {

@@ -16,10 +16,11 @@ const CLAUDE_MANUAL: &str = "https://platform.claude.com/oauth/code/callback";
 pub enum OAuth {
     Codex,
     Claude,
+    ClaudeCode,
 }
 
 impl OAuth {
-    pub const ALL: [Self; 2] = [Self::Codex, Self::Claude];
+    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::ClaudeCode];
 
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.id() == id)
@@ -29,6 +30,7 @@ impl OAuth {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::ClaudeCode => "claude-code",
         }
     }
 
@@ -36,19 +38,21 @@ impl OAuth {
         match self {
             Self::Codex => "Codex OAuth",
             Self::Claude => "Claude OAuth",
+            Self::ClaudeCode => "Claude Code OAuth",
         }
     }
 
     pub fn provider(self) -> &'static str {
         match self {
             Self::Codex => RESPONSES,
-            Self::Claude => ANTHROPIC,
+            Self::Claude | Self::ClaudeCode => ANTHROPIC,
         }
     }
 
     // Public PKCE client identifiers. The verifier is generated for each attempt and never appears in the URL.
     fn client(self) -> &'static str {
         match self {
+            Self::ClaudeCode => unreachable!("Claude Code handles its own token exchange"),
             Self::Codex => "app_EMoamEEZ73f0CkXaXp7hrann",
             Self::Claude => "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
         }
@@ -56,6 +60,7 @@ impl OAuth {
 
     fn token_url(self) -> &'static str {
         match self {
+            Self::ClaudeCode => unreachable!("Claude Code handles its own token exchange"),
             Self::Codex => "https://auth.openai.com/oauth/token",
             Self::Claude => "https://platform.claude.com/v1/oauth/token",
         }
@@ -93,6 +98,7 @@ impl OAuth {
                     }
                 }
             }
+            Self::ClaudeCode => return vec![],
             Self::Claude => headers.push(("anthropic-beta".into(), CLAUDE_BETA.into())),
         }
         headers
@@ -103,6 +109,9 @@ impl OAuth {
     }
 
     pub fn begin(self, port: u16, manual: bool) -> Result<Login, AuthError> {
+        if self == Self::ClaudeCode {
+            return Err(self.need_login());
+        }
         let state = random_token(32);
         let verifier = random_token(32);
         let path = if self == Self::Codex { super::CALLBACK_PATH } else { "/callback" };
@@ -125,6 +134,7 @@ impl OAuth {
         };
         let (base, scope) = match self {
             Self::Codex => ("https://auth.openai.com/oauth/authorize", "openid profile email offline_access"),
+            Self::ClaudeCode => return Err(self.need_login()),
             Self::Claude => ("https://claude.com/cai/oauth/authorize", "user:profile user:inference"),
         };
         let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
@@ -144,6 +154,7 @@ impl OAuth {
                 ("codex_cli_simplified_flow", "true"),
                 ("originator", "codex_cli_rs"),
             ]),
+            Self::ClaudeCode => return Err(self.need_login()),
             Self::Claude => params.append_pair("code", "true"),
         };
         let url = format!("{base}?{}", params.finish());
@@ -154,6 +165,7 @@ impl OAuth {
         let timeout = Duration::from_secs(30);
         let result = match self {
             Self::Codex => http::post_form(url, fields, timeout),
+            Self::ClaudeCode => return Err(self.need_login()),
             Self::Claude => http::post_json(url, &Value::from_iter(fields.iter().copied()), timeout),
         };
         // An error body can echo code, verifier or token. Only display the HTTP status.
@@ -260,22 +272,29 @@ impl Login {
             fields.push(("state", &self.state));
         }
         let record = p.record(&p.request(url, &fields)?, None)?;
-        let _lock = store.locked().map_err(io_error)?;
-        check()?;
-        let mut data = store.load();
+        store.save_oauth(p, record, cancelled)
+    }
+}
+
+impl Store {
+    pub(super) fn save_oauth(&self, p: OAuth, record: Value, cancelled: &dyn Fn() -> bool) -> Result<(), AuthError> {
+        let _lock = self.locked().map_err(io_error)?;
+        if cancelled() {
+            return Err(AuthError::Temporary("Sign-in cancelled.".into()));
+        }
+        let mut data = self.load();
         let records = data
             .entry("oauth")
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .ok_or_else(|| AuthError::Temporary("Invalid OAuth section in auth.json. Nothing saved.".into()))?;
         records.insert(p.id().into(), record);
-        store.save(&data).map_err(io_error)
+        self.save(&data).map_err(io_error)
     }
-}
 
-impl Store {
     pub fn has_oauth(&self, p: OAuth) -> bool {
-        self.load().get("oauth").is_some_and(|v| v[p.id()]["refresh_token"].as_str().is_some_and(|s| !s.is_empty()))
+        let key = if p == OAuth::ClaudeCode { "binary" } else { "refresh_token" };
+        self.load().get("oauth").is_some_and(|v| v[p.id()][key].as_str().is_some_and(|s| !s.is_empty()))
     }
 
     pub fn remove_oauth(&self, p: OAuth) -> std::io::Result<()> {
@@ -289,6 +308,9 @@ impl Store {
     }
 
     pub fn oauth_token(&self, p: OAuth, force: bool) -> Result<String, AuthError> {
+        if p == OAuth::ClaudeCode {
+            return Err(p.need_login());
+        }
         self.oauth_token_at(p, force, p.token_url())
     }
 
@@ -334,12 +356,13 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const DIRECT: [OAuth; 2] = [OAuth::Codex, OAuth::Claude];
     use crate::common::{serve, Reply};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn pkce_and_pasted_callbacks_are_bound_to_the_attempt() {
-        for provider in OAuth::ALL {
+        for provider in DIRECT {
             let login = provider.begin(1455, true).unwrap();
             let (base, query) = login.url.split_once('?').unwrap();
             let params = query_params(query);
@@ -356,6 +379,7 @@ mod tests {
             assert!(login.pasted(&callback.replace(&login.redirect, "https://example.org")).is_err());
             assert!(provider.begin(1455, true).unwrap().pasted(&callback).is_err());
             match provider {
+                OAuth::ClaudeCode => unreachable!(),
                 OAuth::Claude => {
                     assert_eq!(base, "https://claude.com/cai/oauth/authorize");
                     assert_eq!(params["redirect_uri"], CLAUDE_MANUAL);
@@ -401,13 +425,13 @@ mod tests {
     fn browser_logins_coexist_and_local_logout_removes_only_the_chosen_one() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(Some(dir.path()));
-        for p in OAuth::ALL {
+        for p in DIRECT {
             let fake = serve(vec![reply(json!({"access_token":random_token(12),
                 "refresh_token":random_token(12),"expires_in":3600}))]);
             browser_code(p).finish_at(&store, None, &|| false, &fake.base).unwrap();
             assert_eq!(fake.requests.lock().unwrap()[0].body["grant_type"], "authorization_code");
         }
-        assert!(OAuth::ALL.iter().all(|&p| store.has_oauth(p)));
+        assert!(DIRECT.iter().all(|&p| store.has_oauth(p)));
         store.remove_oauth(OAuth::Codex).unwrap();
         assert!(!store.has_oauth(OAuth::Codex));
         assert!(store.has_oauth(OAuth::Claude));
@@ -422,7 +446,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(Some(dir.path()));
         store.set_api_key("TEST", Some(&random_token(12))).unwrap();
-        for p in OAuth::ALL {
+        for p in DIRECT {
             let login = p.begin(1455, true).unwrap();
             let state = login.state.clone();
             let verifier = login.verifier.clone();
@@ -453,6 +477,7 @@ mod tests {
             let first = &requests[0];
             let content = first.header("content-type").unwrap();
             match p {
+                OAuth::ClaudeCode => unreachable!(),
                 OAuth::Claude => {
                     assert!(content.starts_with("application/json"));
                     assert!(first.body["state"] == state);

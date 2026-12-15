@@ -42,7 +42,7 @@ serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip"]
 sha2 = "0.10"
 shlex = "2"
 unicode-width = "0.2"
-ureq = { version = "2.12", features = ["tls", "native-certs"] }
+ureq = { version = "2.12", features = ["tls"] }
 url = "2.5"
 uuid = { version = "1.10", features = ["v4"] }
 eframe = { version = "0.38", optional = true }
@@ -53,6 +53,8 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 rfd = { version = "0.18", optional = true }
 
+tiktoken = { version = "5.9.2", default-features = false, features = ["vocab-o200k_base"] }
+
 tempfile = "3.10"
 csv = "1.4"
 percent-encoding = "2.3"
@@ -62,8 +64,12 @@ nix = { version = "0.32", features = ["term", "poll", "signal"] }
 terminput = "0.5.16"
 terminput-crossterm = "0.4.12"
 
+[build-dependencies]
+serde_json = "1.0"
+
 [profile.release]
 lto = "thin"
+codegen-units = 1
 strip = true
 
 [lints.rust]

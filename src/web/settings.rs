@@ -6,7 +6,7 @@ use crate::{
     mcp,
     runtime::{
         agent::{self, VERSION},
-        auth, copilot, providers,
+        auth, copilot, providers, tuning,
     },
     session,
     util::{self, s, Obj},
@@ -24,6 +24,15 @@ const SIMPLE: &[&str] =
     &["show_thinking", "web_theme", "notify", "progress_updates", "next_question", "session_titles"];
 fn preference(d: &Value) -> Result<()> {
     let (key, value) = (s(d, "key"), &d["value"]);
+    if matches!(key, "rtk" | "pxpipe" | "telemetry") {
+        let on = value.as_bool().ok_or_else(|| Error::bad("Expected true or false."))?;
+        return tuning::Tuning::save(
+            (key == "rtk").then_some(on),
+            (key == "pxpipe").then_some(on),
+            (key == "telemetry").then_some(on),
+        )
+        .map_err(Error::refused);
+    }
     let valid = match key {
         "show_thinking" => matches!(value.as_str(), Some("titles" | "full" | "off")),
         "web_theme" => matches!(value.as_str(), Some("system" | "light" | "dark")),
@@ -225,7 +234,10 @@ impl SignIn {
             };
             let cancelled = || cancel.load(Ordering::SeqCst);
             let store = auth::Store::default();
-            let result = if let Some(p) = provider {
+            let result = if provider == Some(OAuth::ClaudeCode) {
+                let _ = send.send(());
+                auth::claude_code::login(true, &cancelled)
+            } else if let Some(p) = provider {
                 p.begin(auth::DEFAULT_PORT, false).and_then(|login| {
                     opened(&login.url);
                     login.finish(&store, None, &cancelled)
@@ -344,6 +356,10 @@ impl Hub {
         let mut values =
             SIMPLE.iter().map(|k| (k.to_string(), cfg.get(*k).cloned().unwrap_or_default())).collect::<Obj>();
         values.insert("session_titles".into(), json!(session::title_mode(&cfg)));
+        let prefs = tuning::Tuning::load().unwrap_or_default();
+        values.insert("rtk".into(), json!(prefs.rtk));
+        values.insert("telemetry".into(), json!(prefs.telemetry));
+        values.insert("pxpipe".into(), json!(prefs.pxpipe));
         let trusted = cwd.as_deref().and_then(session::trust) == Some(true);
         let skills=session::skills(cwd.as_deref().unwrap_or(&auth::home()),trusted).iter().map(|sk|{
             json!({"name":sk.name,"path":sk.path,"description":sk.description,"model_invocation":sk.model_invocation})
@@ -352,6 +368,7 @@ impl Hub {
             "provider":cfg.get("provider").and_then(Value::as_str).unwrap_or(providers::RESPONSES),
             "model":new.get("model"),"current":current(&cfg),"gateway":util::truthy(cfg.get("gateway")),
             "api_base":cfg.get("api_base"),"connection_name":name,"connection_credential":connections::credential(&cfg),
+            "tuning":{"rtk":tuning::rtk_status(),"pxpipe":tuning::pxpipe_status()},
             "values":values,"mcp":servers,"skills":skills,"instructions":session::user_file(),
             "home":auth::home(),"version":VERSION,"paths":{"config":session::settings_path(),
             "sessions":session::sessions_dir()}}))

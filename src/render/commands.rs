@@ -17,6 +17,7 @@ pub(super) struct Group {
 
 struct Call {
     command: String,
+    kind: usize,
     timeout: Option<f64>,
     result: Option<String>,
     output: Option<String>,
@@ -25,8 +26,15 @@ struct Call {
 impl Group {
     pub fn add(&mut self, log: Option<&ScreenLog>, args: &Value, output: Option<String>) {
         let command = clean(args["command"].as_str().unwrap_or(""));
+        let call_kind = kind(&command);
         let timeout = args["timeout_s"].as_f64().or_else(|| args["timeout_s"].as_str()?.parse().ok());
-        self.calls.lock().unwrap().push(Call { command, result: None, timeout, output: output.clone() });
+        self.calls.lock().unwrap().push(Call {
+            command,
+            kind: call_kind,
+            result: None,
+            timeout,
+            output: output.clone(),
+        });
         let Some(log) = log else { return };
         if let Some(i) = self.index {
             log.update(i);
@@ -36,10 +44,7 @@ impl Group {
                 false,
                 Box::new(move |width, expanded| {
                     let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
-                    render(&calls, width, expanded)
-                        .iter()
-                        .map(|l| Renderer::draw(l, Some(rich::ColorSystem::TrueColor)) + "\n")
-                        .collect()
+                    Renderer::draw_lines(&render(&calls, width, expanded), Some(rich::ColorSystem::TrueColor))
                 }),
             ));
         }
@@ -109,7 +114,7 @@ fn kind(command: &str) -> usize {
 fn summary(calls: &[Call], active: bool) -> Line {
     let mut counts = [0; 4];
     for c in calls {
-        counts[kind(&c.command)] += 1;
+        counts[c.kind] += 1;
     }
     let mut line = vec![];
     for (i, n) in counts.into_iter().enumerate().filter(|(_, n)| *n > 0) {
@@ -207,7 +212,7 @@ fn detail(out: &mut Vec<Line>, c: &Call, width: usize) {
     };
     out.push(header(c, width, BRANCH, &status, style));
     for part in c.command.trim().lines().skip(1) {
-        let text = rich::plain(&rich::expand_tabs(&[seg(part, "")], 4));
+        let text = rich::expand_tabs_str(part, 4);
         out.push(vec![
             seg(" │  \u{2064}", "rule"),
             seg(fit(&format!("  {text}"), width.saturating_sub(5).max(20)), ""),
@@ -216,8 +221,14 @@ fn detail(out: &mut Vec<Line>, c: &Call, width: usize) {
     if c.result.is_none() && body.trim().is_empty() {
         return;
     }
-    let mut rows: Vec<_> = crate::util::splitlines(body.trim_end_matches('\n')).take(500).map(clean).collect();
-    let n = crate::util::splitlines(body.trim_end_matches('\n')).count();
+    let mut rows = Vec::new();
+    let mut n = 0usize;
+    for line in crate::util::splitlines(body.trim_end_matches('\n')) {
+        if n < 500 {
+            rows.push(clean(line));
+        }
+        n += 1;
+    }
     if n > 500 {
         rows.push(format!("… +{} lines", n - 500));
     } else if rows.is_empty() {
@@ -257,13 +268,22 @@ fn render(calls: &[Call], width: usize, expanded: bool) -> Vec<Line> {
     lines(&mut out, BRANCH, line, width);
     for &(c, body, ref status) in failed.iter().take(3) {
         out.push(header(c, width, INDENT, status, "err"));
-        let rows: Vec<_> = crate::util::splitlines(body.trim_end_matches('\n')).collect();
-        let mut tail = vec![];
-        if rows.len() > 8 {
-            let hint = if width >= 56 { " (ctrl+o for all of it)" } else { " (ctrl+o)" };
-            tail.push(format!("… +{} earlier lines{hint}", rows.len() - 7));
+        let mut ring = std::collections::VecDeque::with_capacity(8);
+        let mut total = 0usize;
+        for line in crate::util::splitlines(body.trim_end_matches('\n')) {
+            if ring.len() == 8 {
+                ring.pop_front();
+            }
+            ring.push_back(line);
+            total += 1;
         }
-        tail.extend(rows[if rows.len() > 8 { rows.len() - 7 } else { 0 }..].iter().copied().map(clean));
+        let mut tail = Vec::with_capacity(8);
+        if total > 8 {
+            let hint = if width >= 56 { " (ctrl+o for all of it)" } else { " (ctrl+o)" };
+            tail.push(format!("… +{} earlier lines{hint}", total - 7));
+            ring.pop_front();
+        }
+        tail.extend(ring.into_iter().map(clean));
         for text in tail {
             out.push(vec![seg(" │      \u{2064}", "rule"), seg(fit(&text, width.saturating_sub(9).max(20)), "dim")]);
         }
@@ -300,6 +320,7 @@ mod tests {
         }
         let calls = ["make", "rg a", "cat f", "ls", "cat g"].map(|cmd| Call {
             command: cmd.into(),
+            kind: kind(cmd),
             timeout: None,
             result: None,
             output: None,
@@ -319,17 +340,22 @@ mod tests {
         let mut out: String = (0..30).map(|n| format!("step {n}\n")).collect();
         out.push_str("error: linker failed\n[exit 2, 3.0s]");
         let calls = (0..5)
-            .map(|n| Call {
-                command: format!("make target{n}"),
-                timeout: None,
-                output: None,
-                result: Some(if n == 0 {
-                    out.clone()
-                } else if n < 4 {
-                    "\n[exit 2, 3.0s]".into()
-                } else {
-                    "fine\n[exit 0, 0.1s]".into()
-                }),
+            .map(|n| {
+                let command = format!("make target{n}");
+                let call_kind = kind(&command);
+                Call {
+                    command,
+                    kind: call_kind,
+                    timeout: None,
+                    output: None,
+                    result: Some(if n == 0 {
+                        out.clone()
+                    } else if n < 4 {
+                        "\n[exit 2, 3.0s]".into()
+                    } else {
+                        "fine\n[exit 0, 0.1s]".into()
+                    }),
+                }
             })
             .collect::<Vec<_>>();
         let rows = plain(render(&calls, 100, false));

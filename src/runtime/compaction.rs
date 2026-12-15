@@ -140,30 +140,43 @@ pub fn text(content: &Value) -> String {
 }
 
 /// Tokens by the four-characters rule; an image counts as 1200.
-pub fn estimate(value: &Value) -> i64 {
-    fn chars(v: &Value) -> i64 {
-        match v {
-            Value::String(s) => s.chars().count() as i64,
-            Value::Array(a) => a.iter().map(chars).sum(),
-            Value::Object(m) => {
-                if matches!(m.get("type").and_then(Value::as_str), Some("image" | "input_image" | "image_url")) {
-                    return 4800;
-                }
-                m.iter()
-                    .filter(|(k, _)| {
-                        !matches!(k.as_str(), "id" | "signature" | "encrypted_content" | "thought_signature")
-                    })
-                    .map(|(_, x)| chars(x))
-                    .sum()
+fn estimate_chars(v: &Value) -> i64 {
+    match v {
+        Value::String(s) => {
+            if s.is_ascii() {
+                s.len() as i64
+            } else {
+                s.chars().count() as i64
             }
-            _ => 0,
         }
+        Value::Array(a) => a.iter().map(estimate_chars).sum(),
+        Value::Object(m) => {
+            if matches!(m.get("type").and_then(Value::as_str), Some("image" | "input_image" | "image_url")) {
+                return 4800;
+            }
+            m.iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "id" | "signature" | "encrypted_content" | "thought_signature"))
+                .map(|(_, x)| estimate_chars(x))
+                .sum()
+        }
+        _ => 0,
     }
-    (chars(value) + 3) / 4
+}
+
+pub fn estimate(value: &Value) -> i64 {
+    (estimate_chars(value) + 3) / 4
+}
+
+pub(crate) fn estimate_slice(items: &[Value]) -> i64 {
+    (items.iter().map(estimate_chars).sum::<i64>() + 3) / 4
 }
 
 pub fn fingerprint(value: &Value) -> String {
-    crate::util::sha_hex(super::images::sorted_dumps(value).as_bytes())
+    crate::pyjson::hash_sorted(value, crate::pyjson::UNICODE)
+}
+
+pub(crate) fn fingerprint_slice(items: &[Value]) -> String {
+    crate::pyjson::hash_sorted_slice(items, crate::pyjson::UNICODE)
 }
 
 pub fn request_fingerprint(model: &Value, provider: &str, prompt: &str, tools: &[Value]) -> String {
@@ -172,7 +185,7 @@ pub fn request_fingerprint(model: &Value, provider: &str, prompt: &str, tools: &
 
 /// Where usage was last measured: how many items, their fingerprint and the request's.
 pub fn usage_checkpoint(items: &[Value], request: String) -> Value {
-    json!({"count": items.len(), "prefix": fingerprint(&Value::Array(items.to_vec())), "request": request})
+    json!({"count": items.len(), "prefix": fingerprint_slice(items), "request": request})
 }
 
 /// The context now: the last measured request plus an estimate of what came after it, or an estimate of it all.
@@ -183,17 +196,19 @@ pub fn context_tokens(
     tools: &[Value],
     request: String,
 ) -> i64 {
-    let baseline = meta.get("compaction_usage").cloned().unwrap_or(json!({}));
-    let count = baseline.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let tokens = baseline.get("tokens").and_then(Value::as_i64).unwrap_or(0);
-    if tokens > 0
-        && count <= items.len()
-        && baseline.get("prefix").and_then(Value::as_str) == Some(&fingerprint(&Value::Array(items[..count].to_vec())))
-        && baseline.get("request").and_then(Value::as_str) == Some(&request)
-    {
-        return tokens + estimate(&Value::Array(items[count..].to_vec()));
+    if let Some(baseline) = meta.get("compaction_usage").and_then(Value::as_object) {
+        let count = baseline.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let tokens = baseline.get("tokens").and_then(Value::as_i64).unwrap_or(0);
+        if tokens > 0
+            && count <= items.len()
+            && baseline.get("request").and_then(Value::as_str) == Some(request.as_str())
+            && baseline.get("prefix").and_then(Value::as_str) == Some(fingerprint_slice(&items[..count]).as_str())
+        {
+            return tokens + estimate_slice(&items[count..]);
+        }
     }
-    estimate(&json!(prompt)) + estimate(&Value::Array(tools.to_vec())) + estimate(&Value::Array(items.to_vec()))
+    let prompt_chars = if prompt.is_ascii() { prompt.len() as i64 } else { prompt.chars().count() as i64 };
+    (prompt_chars + 3) / 4 + estimate_slice(tools) + estimate_slice(items)
 }
 
 fn calls_and_results(item: &Value) -> (Vec<String>, Vec<String>) {

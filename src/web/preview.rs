@@ -1,8 +1,10 @@
 //! One lazy, independent document origin. An opaque grant names one folder, never a session or an app token.
 use super::{access, files, Reply, Request};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::collections::VecDeque;
 use std::io::{self, BufReader};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -70,7 +72,8 @@ impl Server {
                     Ok((s, addr)) if addr.ip().is_loopback() && active.load(Ordering::Acquire) < 32 => s,
                     Ok(_) => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+                        let _ = poll(&mut fds, PollTimeout::from(100u16));
                         continue;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -96,11 +99,12 @@ impl Server {
 
 fn handle(stream: TcpStream, host: &str, roots: &Grants) -> io::Result<()> {
     stream.set_nonblocking(false)?;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let req = match Request::read(&mut BufReader::new(&stream)) {
-        Ok(r) => r,
-        Err(_) => return Reply::text(400, "Invalid request.").send(&stream),
+        Ok(Some(r)) => r,
+        Ok(None) | Err(_) => return Reply::text(400, "Invalid request.").send(&stream),
     };
     let (reply, source) = if req.header("host") != host {
         (Reply::text(403, "Not a local preview address."), "'none'".into())

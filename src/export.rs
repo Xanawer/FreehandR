@@ -11,11 +11,25 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 pub fn journal(dir: &Path) -> Vec<Value> {
-    let data = fs::read_to_string(dir.join("log/journal.jsonl")).unwrap_or_default();
-    util::splitlines(&data)
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(Value::is_object)
-        .collect()
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = fs::File::open(dir.join("log/journal.jsonl")) else {
+        return Vec::new();
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut line = Vec::with_capacity(1024);
+    let mut out = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Ok(v @ Value::Object(_)) = serde_json::from_slice(&line) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Rewind counts only messages that started turns. Keep the original records on disk for tracing.
@@ -42,6 +56,93 @@ fn active<T>(dir: &Path, mut map: impl FnMut(Value) -> T) -> Vec<T> {
         events.push(map(ev));
     }
     events
+}
+
+/// Single-pass journal read returning both active events and per-user-message stored picture lists.
+pub(crate) fn active_events_and_pictures(dir: &Path) -> (Vec<Value>, Vec<Vec<PathBuf>>) {
+    let stored = stored_images(dir);
+    let has_images = !stored.is_empty();
+    let mut files = stored.into_iter();
+    let mut events = Vec::new();
+    let mut pics: Vec<Option<Vec<PathBuf>>> = Vec::new();
+    let mut starts = Vec::new();
+    for ev in journal(dir) {
+        match s(&ev, "kind") {
+            "rewind" => {
+                let users = ev["users"].as_u64().unwrap_or(0) as usize;
+                if let Some(&index) = starts.get(users) {
+                    events.truncate(index);
+                    if has_images {
+                        pics.truncate(index);
+                    }
+                    starts.truncate(users);
+                }
+            }
+            "user" if !truthy(ev.get("queued")) && !truthy(ev.get("context_only")) => starts.push(events.len()),
+            _ => {}
+        }
+        if has_images {
+            let p = if ev["kind"] == "user" && !truthy(ev.get("context_only")) {
+                let n = ev["images"].as_u64().unwrap_or_default() as usize;
+                Some(files.by_ref().take(n).collect())
+            } else {
+                None
+            };
+            pics.push(p);
+        }
+        events.push(ev);
+    }
+    (events, pics.into_iter().flatten().collect())
+}
+
+/// Lightweight active user/assistant messages without reading tool outputs or full transcripts.
+pub(crate) fn active_messages(dir: &Path) -> Vec<Value> {
+    let (events, pics) = active_events_and_pictures(dir);
+    let mut pictures = pics.into_iter();
+    let mut known = None;
+    let mut out = Vec::new();
+    for ev in events {
+        match s(&ev, "kind") {
+            "user" if !truthy(ev.get("context_only")) => {
+                let mut item = json!({
+                    "type": "user",
+                    "kind": "user",
+                    "text": session::user_text(s(&ev, "text")),
+                    "queued": truthy(ev.get("queued")),
+                    "ts": ev["ts"],
+                });
+                let images = ev["images"].as_u64().unwrap_or(0);
+                if images > 0 {
+                    item["images"] = json!(images);
+                }
+                if let Some(files) = pictures.next() {
+                    let names: Vec<_> = files
+                        .into_iter()
+                        .filter_map(|p| p.file_name().map(|n| Value::String(n.to_string_lossy().into_owned())))
+                        .collect();
+                    if !names.is_empty() {
+                        item["pictures"] = Value::Array(names);
+                    }
+                }
+                out.push(item);
+            }
+            "assistant" => {
+                let text = s(&ev, "text");
+                let cut = text.len() >= OLD_TEXT_CUT
+                    && text.len() <= OLD_TEXT_CUT * 4
+                    && text.chars().count() == OLD_TEXT_CUT;
+                let whole = cut
+                    .then(|| known.get_or_insert_with(|| known_calls(dir)).get(&format!("text:{text}")))
+                    .flatten()
+                    .and_then(Value::as_str);
+                out.push(
+                    json!({"type": "assistant", "kind": "assistant", "text": whole.unwrap_or(text), "ts": ev["ts"]}),
+                );
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Allocate files in original journal order, then remove rewound turns. Old images stay on disk for forks.
@@ -89,7 +190,7 @@ fn known_calls(dir: &Path) -> Known {
 }
 
 /// Before 0.1, the journal cut JSON mid-string. Try the transcript, then back off an incomplete escape.
-fn arguments(raw: &str, known: &Known) -> Value {
+fn arguments(raw: &str, dir: &Path, known: &mut Option<Known>) -> Value {
     static FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^\{"(\w+)": ""#).unwrap());
     if raw.is_empty() {
         return json!({});
@@ -97,8 +198,10 @@ fn arguments(raw: &str, known: &Known) -> Value {
     if let Ok(args) = serde_json::from_str::<Value>(raw) {
         return if args.is_object() { args } else { json!({}) };
     }
-    if let Some(args) = known.get(raw).filter(|v| v.is_object()) {
-        return args.clone();
+    if raw.len() >= 3000 {
+        if let Some(args) = known.get_or_insert_with(|| known_calls(dir)).get(raw).filter(|v| v.is_object()) {
+            return args.clone();
+        }
     }
     if let Some(m) = FIELD.captures(raw) {
         let key = &m[1];
@@ -114,11 +217,11 @@ fn arguments(raw: &str, known: &Known) -> Value {
     json!({"_truncated":raw})
 }
 
-pub fn timeline(dir: &Path) -> Vec<Value> {
+pub(crate) fn timeline_from(dir: &Path, events: Vec<Value>) -> Vec<Value> {
     let mut out = vec![];
     let mut pending: Option<Value> = None;
     let mut known = None;
-    for ev in active_events(dir) {
+    for ev in events {
         let kind = s(&ev, "kind");
         if matches!(kind, "user" | "interrupt" | "assistant" | "rewind" | "tool_call") {
             if let Some(mut item) = pending.take() {
@@ -135,7 +238,9 @@ pub fn timeline(dir: &Path) -> Vec<Value> {
             "user" => json!({"kind":"user","text":session::user_text(text),"queued":truthy(ev.get("queued")),
                 "images":ev["images"].as_u64().unwrap_or(0),"ts":ts}),
             "assistant" => {
-                let cut = text.chars().count() == OLD_TEXT_CUT;
+                let cut = text.len() >= OLD_TEXT_CUT
+                    && text.len() <= OLD_TEXT_CUT * 4
+                    && text.chars().count() == OLD_TEXT_CUT;
                 let whole = cut
                     .then(|| known.get_or_insert_with(|| known_calls(dir)).get(&format!("text:{text}")))
                     .flatten()
@@ -144,9 +249,7 @@ pub fn timeline(dir: &Path) -> Vec<Value> {
             }
             "tool_call" => {
                 let raw = s(&ev, "args");
-                let empty = Known::new();
-                let lookup = if raw.len() >= 3000 { known.get_or_insert_with(|| known_calls(dir)) } else { &empty };
-                let args = arguments(raw, lookup);
+                let args = arguments(raw, dir, &mut known);
                 if ev["tool"] == "finish" {
                     json!({"kind":"finish","summary":s(&args,"summary"),"partial":truthy(args.get("_partial")),"ts":ts})
                 } else {
@@ -180,25 +283,63 @@ pub fn timeline(dir: &Path) -> Vec<Value> {
     out
 }
 
+pub fn timeline(dir: &Path) -> Vec<Value> {
+    timeline_from(dir, active_events(dir))
+}
+
+pub(crate) fn timeline_and_pictures(dir: &Path) -> (Vec<Value>, std::vec::IntoIter<Vec<PathBuf>>) {
+    let (events, pics) = active_events_and_pictures(dir);
+    (timeline_from(dir, events), pics.into_iter())
+}
+
+/// Canonicalizes `dir/log/outputs` once so replaying many bash commands avoids 2× `realpath` per command.
+pub(crate) struct OutputReader {
+    outputs: Option<PathBuf>,
+}
+
+impl OutputReader {
+    pub(crate) fn new(dir: &Path) -> Self {
+        let outputs = dir.join("log/outputs");
+        let ok =
+            outputs.canonicalize().ok().zip(dir.canonicalize().ok()).is_some_and(|(o, d)| o == d.join("log/outputs"));
+        Self { outputs: ok.then_some(outputs) }
+    }
+
+    pub(crate) fn read(&self, path: &str, command: Option<&str>) -> Option<String> {
+        let outputs = self.outputs.as_ref()?;
+        let path = Path::new(path);
+        if !path.parent()?.ends_with("log/outputs") {
+            return None;
+        }
+        let local = outputs.join(path.file_name()?);
+        if !local.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let data = fs::read(local).ok()?;
+        let body = if data.contains(&b'\r') {
+            String::from_utf8_lossy(&data).replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            match String::from_utf8(data) {
+                Ok(s) => s,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            }
+        };
+        let rest = command
+            .and_then(|cmd| body.strip_prefix(&format!("$ {cmd}\n")))
+            .or_else(|| body.split_once('\n').map(|(_, rest)| rest))
+            .unwrap_or(&body);
+        Some(rest.to_owned())
+    }
+
+    pub(crate) fn bash_output(&self, item: &Value) -> String {
+        self.read(s(&item["result"], "output"), item["args"]["command"].as_str()).unwrap_or_default()
+    }
+}
+
 /// A copied journal still points at its old absolute paths. Only use the filename in this session's output
 /// directory. Journal entries must never give a browser or an export arbitrary read access to the host.
 pub(crate) fn output(dir: &Path, path: &str, command: Option<&str>) -> Option<String> {
-    let path = Path::new(path);
-    let outputs = dir.join("log/outputs");
-    let local = outputs.join(path.file_name()?);
-    if !path.parent()?.ends_with("log/outputs")
-        || !local.symlink_metadata().ok()?.is_file()
-        || outputs.canonicalize().ok()? != dir.canonicalize().ok()?.join("log/outputs")
-    {
-        return None;
-    }
-    let data = fs::read(local).ok()?;
-    let body = String::from_utf8_lossy(&data).replace("\r\n", "\n").replace('\r', "\n");
-    let rest = command
-        .and_then(|cmd| body.strip_prefix(&format!("$ {cmd}\n")))
-        .or_else(|| body.split_once('\n').map(|(_, rest)| rest))
-        .unwrap_or(&body);
-    Some(rest.to_owned())
+    OutputReader::new(dir).read(path, command)
 }
 
 pub fn bash_output(dir: &Path, item: &Value) -> String {

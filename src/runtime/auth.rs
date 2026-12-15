@@ -73,7 +73,10 @@ pub fn home() -> PathBuf {
 
 pub(crate) fn private_home(path: PathBuf) -> PathBuf {
     static PRIVATE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-    if PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) {
+    let mut guard = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains(&path) {
+        guard.insert(path.clone());
+        drop(guard);
         let _ = make_private(&path); // a home that cannot be changed is used as it is
     }
     path
@@ -154,6 +157,19 @@ impl Store {
     }
 
     pub fn load(&self) -> Map<String, Value> {
+        type AuthCache = Option<(PathBuf, util::FileStamp, Map<String, Value>)>;
+        static CACHE: std::sync::OnceLock<Mutex<AuthCache>> = std::sync::OnceLock::new();
+        let stamp = util::FileStamp::path(&self.path);
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Some(st) = stamp {
+            if let Ok(guard) = cache.lock() {
+                if let Some((cp, cs, data)) = guard.as_ref() {
+                    if *cp == self.path && *cs == st {
+                        return data.clone();
+                    }
+                }
+            }
+        }
         let mut data = match util::read_json(&self.path) {
             Ok(Value::Object(m)) => m,
             _ => Map::new(),
@@ -161,6 +177,11 @@ impl Store {
         data.entry("active").or_insert(Value::Null);
         if !data.get("accounts").map(Value::is_object).unwrap_or(false) {
             data.insert("accounts".into(), json!({}));
+        }
+        if let Some(st) = stamp {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((self.path.clone(), st, data.clone()));
+            }
         }
         data
     }
@@ -181,7 +202,7 @@ impl Store {
     }
 
     pub fn save(&self, data: &Map<String, Value>) -> std::io::Result<()> {
-        let text = crate::pyjson::to_string(&Value::Object(data.clone()), crate::pyjson::FILE_ASCII) + "\n";
+        let text = crate::pyjson::to_string_object_with_newline(data, crate::pyjson::FILE_ASCII);
         self.write_private(&self.path, &text)
     }
 
@@ -711,6 +732,7 @@ pub fn list_models(token: &str, api_base: &str, timeout: Duration) -> Result<Vec
         .unwrap_or_default())
 }
 
+pub(crate) mod claude_code;
 mod google;
 pub use google::{problem as google_problem, token as google_token};
 

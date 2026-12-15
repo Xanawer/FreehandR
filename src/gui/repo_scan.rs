@@ -104,7 +104,26 @@ fn scan(root: &Path, known: &HashSet<PathBuf>, hidden: &HashSet<PathBuf>, cancel
             };
             // DirEntry::file_type doesn't follow symlinks.
             if kind.is_dir()
-                && !matches!(entry.file_name().to_str(), Some(".git" | "node_modules" | ".venv" | "target"))
+                && !matches!(
+                    entry.file_name().to_str(),
+                    Some(
+                        ".git"
+                            | "node_modules"
+                            | ".venv"
+                            | "venv"
+                            | "target"
+                            | "dist"
+                            | "build"
+                            | "__pycache__"
+                            | ".next"
+                            | ".cache"
+                            | "vendor"
+                            | ".cargo"
+                            | ".rustup"
+                            | ".Trash"
+                            | "Library"
+                    )
+                )
             {
                 stack.push(entry.path());
             }

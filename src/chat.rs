@@ -367,11 +367,7 @@ impl Chat {
         self.refresh();
         self.question = None;
         let mut agent = self.agent.take().ok_or("the session is not open")?;
-        let mut body = asked.clone();
-        if self.fresh {
-            let trusted = agent.cfg.get("project_instructions") != Some(&json!(false));
-            body = session::context_block(&self.cwd, 40000, trusted) + &body;
-        }
+        let fresh = self.fresh;
         let snapshots = Snapshots::new(
             &dir,
             agent
@@ -407,6 +403,12 @@ impl Chat {
         self.rx = Some(rx);
         let draft = draft.clone();
         std::thread::spawn(move || {
+            let body: std::borrow::Cow<'_, str> = if fresh {
+                let trusted = agent.cfg.get("project_instructions") != Some(&json!(false));
+                std::borrow::Cow::Owned(session::context_block(&work, 40000, trusted) + &asked)
+            } else {
+                std::borrow::Cow::Borrowed(&asked)
+            };
             let result = agent.submit_recorded(
                 &body,
                 parts,

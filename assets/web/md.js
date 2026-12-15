@@ -286,13 +286,18 @@ function codeRules(lang) {
     add("s", lang === "sql" ? /'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)/ : string);
   }
   if (lang !== "latex" && lang !== "markup") {
+    const callAhead = /\s*\(/y;
+    const typeWord = /^[A-Z][A-Za-z\d]*[a-z][A-Za-z\d]*$/;
+    const lowerLang = lang === "sql" || lang === "yaml";
+    const plainWord = ["json", "jsonc", "yaml", "toml", "ini", "bibtex"].includes(lang);
     add("n", /\b(?:0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b/);
     add((m, at, code) => {
-      const word = m[0], key = ["sql", "yaml"].includes(lang) ? word.toLowerCase() : word;
+      const word = m[0], key = lowerLang ? word.toLowerCase() : word;
       if (CODE_SETS[lang]?.has(key)) return tint("k", word);
-      if (["json", "jsonc", "yaml", "toml", "ini", "bibtex"].includes(lang)) return esc(word);
-      if (/^\s*\(/.test(code.slice(at + word.length))) return tint("f", word);
-      if (/^[A-Z][A-Za-z\d]*[a-z][A-Za-z\d]*$/.test(word)) return tint("t", word);
+      if (plainWord) return esc(word);
+      callAhead.lastIndex = at + word.length;
+      if (callAhead.test(code)) return tint("f", word);
+      if (typeWord.test(word)) return tint("t", word);
       return esc(word);
     }, /[A-Za-z_$][\w$]*/);
   }
@@ -300,11 +305,19 @@ function codeRules(lang) {
   return rules;
 }
 
+const HIGHLIGHT_CACHE = new Map();
 function highlight(code, lang) {
   lang = String(lang || "").toLowerCase();
   lang = Object.hasOwn(CODE_ALIASES, lang) ? CODE_ALIASES[lang] : lang;
   if (code.length > 60000 || !(Object.hasOwn(CODE_WORDS, lang) || ["latex", "bibtex", "markup"].includes(lang))) {
     return esc(code);
+  }
+  const cacheKey = `${lang}\0${code}`;
+  const hit = HIGHLIGHT_CACHE.get(cacheKey);
+  if (hit !== undefined) {
+    HIGHLIGHT_CACHE.delete(cacheKey);
+    HIGHLIGHT_CACHE.set(cacheKey, hit);
+    return hit;
   }
   const rules = codeRules(lang), out = [];
   for (let at = 0; at < code.length;) {
@@ -320,7 +333,10 @@ function highlight(code, lang) {
     }
     if (!found) out.push(esc(code[at++]));
   }
-  return out.join("");
+  const html = out.join("");
+  if (HIGHLIGHT_CACHE.size >= 256) HIGHLIGHT_CACHE.delete(HIGHLIGHT_CACHE.keys().next().value);
+  HIGHLIGHT_CACHE.set(cacheKey, html);
+  return html;
 }
 
 function codeBlock(code, lang) {
@@ -397,6 +413,18 @@ const MATH_STYLES = { mathrm: "normal", mathit: "italic", mathbf: "bold", boldsy
   bm: "bold-italic", mathsf: "sans-serif", mathtt: "monospace", mathcal: "script", mathscr: "script",
   mathfrak: "fraktur" };
 
+const TEX_CMD = /\\([a-zA-Z]+|[^\n])/y;
+const TEX_ALIGN = /\[[tbc]\]/y;
+const TEX_HLINE = /\\hline(?![A-Za-z])/y;
+const TEX_ROW_GAP = /\*?(?:\[\s*-?[\d.]+\s*[a-z]{2}\s*\])?/y;
+const TEX_RIGHT = /\\right\b/y;
+const TEX_STYLE_STOP = /\\(?:\\|end\b|right\b)/y;
+const TEX_NUM_SINGLE = /\d/y;
+const TEX_NUM = /(?:\d+(?:\.\d+)?|\.\d+)/y;
+const TEX_LIMITS = /\\(limits|nolimits)(?![A-Za-z])/y;
+const stickyAt = (re, str, pos) => { re.lastIndex = pos; return re.exec(str); };
+const stickyTest = (re, str, pos) => { re.lastIndex = pos; return re.test(str); };
+
 // Native MathML supplies layout, stretchy fences and accessibility without a font download or a TeX runtime.
 // This is a bounded, deliberately non-executable TeX subset. Unknown or unfinished input stays visible as source.
 function tex(source, display = false, nested = 0) {
@@ -409,13 +437,14 @@ function tex(source, display = false, nested = 0) {
   const op = (text, attrs = "") => tag("mo", esc(text), attrs);
   const skip = () => {
     while (at < src.length) {
-      if (/\s/.test(src[at])) at++;
-      else if (src[at] === "%") { while (at < src.length && src[at] !== "\n") at++; }
+      const c = src.charCodeAt(at);
+      if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || (c > 127 && /\s/.test(src[at]))) at++;
+      else if (c === 37) { while (at < src.length && src.charCodeAt(at) !== 10) at++; }
       else break;
     }
   };
   const readCommand = () => {
-    const m = /^\\([a-zA-Z]+|[^\n])/.exec(src.slice(at));
+    const m = stickyAt(TEX_CMD, src, at);
     if (!m) fail();
     at += m[0].length;
     return m[1];
@@ -456,7 +485,7 @@ function tex(source, display = false, nested = 0) {
     const rules = [];                                 // rows with an \hline above them
     if (env === "array") {
       skip();
-      if (/^\[[tbc]\]/.test(src.slice(at))) at += 3;
+      if (stickyTest(TEX_ALIGN, src, at)) at += 3;
       const spec = raw().replace(/\s/g, ""), columns = spec.replace(/\|/g, "");
       if (!/^[lcr|]{1,64}$/.test(spec) || !/^[lcr]{1,32}$/.test(columns)) fail();
       alignment = [...columns].map((c) => ({ l: "left", c: "center", r: "right" })[c]).join(" ");
@@ -466,7 +495,7 @@ function tex(source, display = false, nested = 0) {
     }
     const hlines = () => {
       skip();
-      while (env === "array" && /^\\hline(?![A-Za-z])/.test(src.slice(at))) { at += 6; ruled = true; skip(); }
+      while (env === "array" && stickyTest(TEX_HLINE, src, at)) { at += 6; ruled = true; skip(); }
     };
     const ending = () => env === "substack" ? src[at] === "}"
       : env ? src.startsWith("\\end", at) : at === src.length;
@@ -489,7 +518,7 @@ function tex(source, display = false, nested = 0) {
       if (!src.startsWith("\\\\", at)) fail();
       at += 2;
       // \\[6pt] asks for more room under the row; the length is not something to print
-      at += (/^\*?(?:\[\s*-?[\d.]+\s*[a-z]{2}\s*\])?/.exec(src.slice(at)) || [""])[0].length;
+      at += (stickyAt(TEX_ROW_GAP, src, at) || [""])[0].length;
       rows.push(cells);
       cells = [];
       hlines();
@@ -555,7 +584,7 @@ function tex(source, display = false, nested = 0) {
       return { html: index ? tag("mroot", group() + index) : tag("msqrt", group()) };
     }
     if (name === "left") {
-      const left = delimiter(), body = seq(() => /^\\right\b/.test(src.slice(at)));
+      const left = delimiter(), body = seq(() => stickyTest(TEX_RIGHT, src, at));
       if (readCommand() !== "right") fail();
       return { html: row(left + body + delimiter()) };
     }
@@ -618,7 +647,7 @@ function tex(source, display = false, nested = 0) {
       const previous = display;
       display = name === "displaystyle";
       let body;
-      try { body = seq(() => src[at] === "}" || src[at] === "&" || /^\\(?:\\|end\b|right\b)/.test(src.slice(at))); }
+      try { body = seq(() => src[at] === "}" || src[at] === "&" || stickyTest(TEX_STYLE_STOP, src, at)); }
       finally { display = previous; }
       const size = name === "scriptstyle" ? "1" : name === "scriptscriptstyle" ? "2" : "0";
       return { html: tag("mstyle", body, ` displaystyle="${name === "displaystyle"}" scriptlevel="${size}"`) };
@@ -685,7 +714,7 @@ function tex(source, display = false, nested = 0) {
       if (c === undefined || /[}_^&]/.test(c)) fail();
       if (c === "\\") return command();
       if (c === "{") return { html: group() };
-      const number = (single ? /^\d/ : /^(?:\d+(?:\.\d+)?|\.\d+)/).exec(src.slice(at));
+      const number = stickyAt(single ? TEX_NUM_SINGLE : TEX_NUM, src, at);
       if (number) { at += number[0].length; return { html: tag("mn", number[0]) }; }
       const ch = String.fromCodePoint(src.codePointAt(at));
       at += ch.length;
@@ -701,7 +730,7 @@ function tex(source, display = false, nested = 0) {
     let limits = base.forceLimits || (base.limits && display);
     while (true) {
       skip();
-      const mode = /^\\(limits|nolimits)(?![A-Za-z])/.exec(src.slice(at));
+      const mode = stickyAt(TEX_LIMITS, src, at);
       if (mode) {
         at += mode[0].length;
         limits = mode[1] === "limits";
@@ -774,11 +803,17 @@ function mathSpans(line) {
 }
 
 // ---- Markdown -------------------------------------------------------------------------------------------------------
+const BARE_WEB_ADDRESS = new RegExp(/(?<![\w/@.+-])https?:\/\//.source
+  + /(?:(?!&(?:lt|gt|quot|#39);)[^\s<>\u0000-\u0003，。！？；：、“”‘’（）【】《》])+/.source, "gi");
+const MD_DESTINATION = new RegExp(/\[([^\]\n]+)\]\([ \t]*/.source
+  + /(&lt;[^\n]*?&gt;|(?:[^\s()\u0000-\u0003]|\([^\s()\u0000-\u0003]*\))+)/.source
+  + /(?:\s+&quot;[^\n]*?&quot;)?[ \t]*\)/.source, "g");
+
 // Match escaped text without swallowing HTML entities used as quotes or angle brackets, or held inline markup.
 function bareWebLinks(source, link) {
-  const address = new RegExp(/(?<![\w/@.+-])https?:\/\//.source
-    + /(?:(?!&(?:lt|gt|quot|#39);)[^\s<>\u0000-\u0003，。！？；：、“”‘’（）【】《》])+/.source, "gi");
-  return source.replace(address, (whole) => {
+  if (!source.includes("http://") && !source.includes("https://") && !/https?:\/\//i.test(source)) return source;
+  BARE_WEB_ADDRESS.lastIndex = 0;
+  return source.replace(BARE_WEB_ADDRESS, (whole) => {
     let href = whole;
     // Sentence punctuation and unmatched wrappers belong to the prose, not to the destination.
     while (href) {
@@ -814,10 +849,8 @@ function inline(source) {
     : `<img class="md-img" alt="${alt}" data-path="${src}">`));
   // an address may hold parentheses of its own (Wikipedia's do): a pair inside it is part of it
   const link = (href, text) => hold(webLink(href, text));
-  const destination = new RegExp(/\[([^\]\n]+)\]\([ \t]*/.source
-    + /(&lt;[^\n]*?&gt;|(?:[^\s()\u0000-\u0003]|\([^\s()\u0000-\u0003]*\))+)/.source
-    + /(?:\s+&quot;[^\n]*?&quot;)?[ \t]*\)/.source, "g");
-  s = s.replace(destination, (whole, text, raw) => {
+  MD_DESTINATION.lastIndex = 0;
+  s = s.replace(MD_DESTINATION, (whole, text, raw) => {
     const href = raw.startsWith("&lt;") ? raw.slice(4, -4) : raw;
     if (!href || /[\u0000-\u0003]/.test(href)) return whole;
     if (/^https?:\/\//i.test(href)) return link(href, text);

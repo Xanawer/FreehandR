@@ -6,7 +6,7 @@
 
 use crate::pyjson;
 use crate::render::{edit_note, viewed_note};
-use crate::runtime::agent::{default_config, plan_signs, Agent};
+use crate::runtime::agent::{plan_signs, Agent};
 use crate::runtime::pricing::base_model;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, RESPONSES};
 use crate::runtime::{auth, auth::oauth::OAuth, cliproxy};
@@ -443,13 +443,32 @@ pub fn settings_path() -> PathBuf {
 /// The person's settings; {} when there is no file. A file that is not a JSON object is an error, so that nothing goes
 /// on as if the settings were the defaults (and nothing writes over what is in the file).
 pub fn read_settings() -> Result<Map<String, Value>, String> {
+    use std::sync::Mutex;
+    type JsonCache = Option<(PathBuf, util::FileStamp, Map<String, Value>)>;
+    static CACHE: OnceLock<Mutex<JsonCache>> = OnceLock::new();
     let path = settings_path();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(e) => return Err(format!("{} cannot be read ({e}).", path.display())),
     };
-    let data: Value = serde_json::from_str(&text).map_err(|e| {
+    let stamp = util::FileStamp::of(&meta);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(st) = stamp {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cp, cs, data)) = guard.as_ref() {
+                if *cp == path && *cs == st {
+                    return Ok(data.clone());
+                }
+            }
+        }
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(format!("{} cannot be read ({e}).", path.display())),
+    };
+    let data: Value = serde_json::from_slice(&bytes).map_err(|e| {
         format!(
             "{} is not valid JSON (line {}, column {}: {e}). Fix it, or move the file away to start from the defaults.",
             path.display(),
@@ -464,6 +483,11 @@ pub fn read_settings() -> Result<Map<String, Value>, String> {
         ));
     };
     crate::runtime::compaction::validate(data.get("compaction")).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(st) = stamp {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((path, st, data.clone()));
+        }
+    }
     Ok(data)
 }
 
@@ -636,18 +660,44 @@ fn connection_label(config: &Map<String, Value>) -> String {
     "Current connection".into()
 }
 
+enum BaseMatch {
+    Exact(String),
+    Pattern(Regex),
+}
+
 pub(crate) fn service_of(name: &str, base: &str) -> Option<&'static Service> {
+    static MATCHERS: OnceLock<Vec<(&'static Service, BaseMatch)>> = OnceLock::new();
+    let matchers = MATCHERS.get_or_init(|| {
+        services()
+            .iter()
+            .map(|s| {
+                let own = s.api_base.unwrap_or(providers::defaults(s.provider).0).trim_end_matches('/');
+                let has_place = ["{region}", "{resource}", "{project}"].iter().any(|p| own.contains(p));
+                let matcher = if has_place {
+                    let mut pattern = regex::escape(own);
+                    for place in ["region", "resource", "project"] {
+                        let (rule, _) = place_rule(place).unwrap();
+                        let inner = rule.as_str().trim_start_matches('^').trim_end_matches('$');
+                        pattern = pattern.replace(&regex::escape(&format!("{{{place}}}")), inner);
+                    }
+                    BaseMatch::Pattern(Regex::new(&format!("^{pattern}$")).expect("valid service regex"))
+                } else {
+                    BaseMatch::Exact(own.to_string())
+                };
+                (s, matcher)
+            })
+            .collect()
+    });
     let base = base.trim_end_matches('/');
-    services().iter().find(|s| {
-        let own = s.api_base.unwrap_or(providers::defaults(s.provider).0).trim_end_matches('/');
-        let mut pattern = regex::escape(own);
-        for place in ["region", "resource", "project"] {
-            let (rule, _) = place_rule(place).unwrap();
-            let inner = rule.as_str().trim_start_matches('^').trim_end_matches('$');
-            pattern = pattern.replace(&regex::escape(&format!("{{{place}}}")), inner);
+    matchers.iter().find_map(|(s, m)| {
+        if s.provider != name {
+            return None;
         }
-        let same_base = Regex::new(&format!("^{pattern}$")).map(|r| r.is_match(base)).unwrap_or(false);
-        s.provider == name && same_base
+        let ok = match m {
+            BaseMatch::Exact(exact) => base == exact,
+            BaseMatch::Pattern(re) => re.is_match(base),
+        };
+        ok.then_some(*s)
     })
 }
 
@@ -790,7 +840,35 @@ Anthropic API key and use Claude models"
 }
 
 pub fn models_cache() -> Map<String, Value> {
-    util::read_json(&auth::home().join("models.json")).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default()
+    use std::sync::Mutex;
+    type JsonCache = Option<(PathBuf, util::FileStamp, Map<String, Value>)>;
+    static CACHE: OnceLock<Mutex<JsonCache>> = OnceLock::new();
+    let path = auth::home().join("models.json");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Map::new();
+    };
+    let stamp = util::FileStamp::of(&meta);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(st) = stamp {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cp, cs, data)) = guard.as_ref() {
+                if *cp == path && *cs == st {
+                    return data.clone();
+                }
+            }
+        }
+    }
+    let data = util::read_json(&path).ok().and_then(|v| match v {
+        Value::Object(m) => Some(m),
+        _ => None,
+    });
+    let data = data.unwrap_or_default();
+    if let Some(st) = stamp {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((path, st, data.clone()));
+        }
+    }
+    data
 }
 
 pub(crate) fn models_stale() -> bool {
@@ -902,8 +980,8 @@ fn window_with(model: &str, cache: Option<&Value>) -> Option<i64> {
         .or_else(|| known_context_window(model))
         .or_else(|| known_context_window(&bm))
         .or_else(|| known_context_window(&bm.to_lowercase()))
-        .or_else(|| crate::modelmetadata::lookup(model).get("context_window")?.as_i64())
-        .or_else(|| crate::modelmetadata::lookup(&bm).get("context_window")?.as_i64())
+        .or_else(|| crate::modelmetadata::bundled_context_window(model).map(|w| w as i64))
+        .or_else(|| crate::modelmetadata::bundled_context_window(&bm).map(|w| w as i64))
 }
 
 pub fn model_metadata(model: &str, known: Option<&Value>) -> Map<String, Value> {
@@ -924,13 +1002,24 @@ pub fn model_metadata(model: &str, known: Option<&Value>) -> Map<String, Value> 
 
 /// Only explicitly configured per-model options override connection defaults.
 pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value> {
+    model_changes_with_cache(config, model, &models_cache())
+}
+
+fn model_changes_with_cache(
+    config: &Map<String, Value>,
+    model: &str,
+    cache: &Map<String, Value>,
+) -> Map<String, Value> {
     let options = config.get("model_options").and_then(Value::as_object).filter(|o| !o.is_empty());
     let defaults = config.get("model_defaults").and_then(Value::as_object).cloned().unwrap_or_default();
     let mut changed = Map::new();
     match options {
         None => {
             let window = defaults.get("context_window").filter(|w| truthy(Some(w))).cloned();
-            changed.insert("context_window".into(), window.unwrap_or_else(|| json!(context_window(model))));
+            changed.insert(
+                "context_window".into(),
+                window.unwrap_or_else(|| json!(window_with(model, cache.get("models")))),
+            );
         }
         Some(options) => {
             for k in ["context_window", "max_output_tokens", "request_extra", "service_tier"] {
@@ -938,10 +1027,7 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
             }
             changed.insert(
                 "reasoning_effort".into(),
-                defaults
-                    .get("reasoning_effort")
-                    .cloned()
-                    .unwrap_or_else(|| default_config()["reasoning_effort"].clone()),
+                defaults.get("reasoning_effort").cloned().unwrap_or_else(|| Value::String("high".into())),
             );
             if let Some(Value::Object(o)) = options.get(model) {
                 for (k, v) in o {
@@ -951,14 +1037,14 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
                 }
             }
             if !truthy(changed.get("context_window")) {
-                changed.insert("context_window".into(), json!(context_window(model)));
+                changed.insert("context_window".into(), json!(window_with(model, cache.get("models"))));
             }
         }
     }
     let mut effective = config.clone();
     effective.extend(changed.clone());
     let effort = effective.get("reasoning_effort").unwrap_or(&Value::Null);
-    let fitted = crate::modelmetadata::fit_effort(effort, &model_efforts(&effective, Some(model)));
+    let fitted = crate::modelmetadata::fit_effort(effort, &efforts_with_cache(&effective, model, cache));
     if &fitted != effort {
         changed.insert("reasoning_effort".into(), fitted);
     }
@@ -1020,7 +1106,7 @@ pub(crate) fn config_from_settings(
     let mut config = Map::new();
     config.insert("provider".into(), json!(name));
     config.insert("model".into(), default_model(&name));
-    config.insert("reasoning_effort".into(), default_config()["reasoning_effort"].clone());
+    config.insert("reasoning_effort".into(), Value::String("high".into()));
     config.insert("workdir".into(), json!(cwd.to_string_lossy()));
     config.insert("auth".into(), json!("auto"));
     config.insert("api_key_env".into(), Value::Null);
@@ -1057,16 +1143,18 @@ pub(crate) fn config_from_settings(
         defaults.insert(k.into(), overrides.get(k).or_else(|| config.get(k)).cloned().unwrap_or(Value::Null));
     }
     config.insert("model_defaults".into(), Value::Object(defaults));
+    let cache = models_cache();
     let model = pick(Some(overrides), "model").or_else(|| pick(Some(&config), "model")).unwrap_or_default();
-    let changes = model_changes(&config, &model);
+    let changes = model_changes_with_cache(&config, &model, &cache);
     config.extend(changes);
     config.extend(overrides.clone());
     if !config.contains_key("context_window") {
-        let w = pick(Some(&config), "model").and_then(|m| context_window(&m));
+        let w = pick(Some(&config), "model").and_then(|m| window_with(&m, cache.get("models")));
         config.insert("context_window".into(), json!(w));
     }
     let effort = config.get("reasoning_effort").unwrap_or(&Value::Null);
-    let fitted = crate::modelmetadata::fit_effort(effort, &model_efforts(&config, None));
+    let eff_model = config.get("model").and_then(Value::as_str).unwrap_or("");
+    let fitted = crate::modelmetadata::fit_effort(effort, &efforts_with_cache(&config, eff_model, &cache));
     config.insert("reasoning_effort".into(), fitted);
     // Last, once the address is settled: the provider's own key only goes to the provider's own address.
     let name = pick(Some(&config), "provider").unwrap_or_else(|| RESPONSES.to_string());
@@ -1179,23 +1267,24 @@ fn mtime(p: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn info(d: &Path) -> Option<Info> {
-    let data = util::read_json(&d.join("session.json")).ok()?.as_object()?.clone();
+fn info_with_data(d: &Path, data: Map<String, Value>) -> Info {
     let meta_path = d.join(".state").join("meta.json");
-    let meta = util::read_json(&meta_path).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let meta = util::read_json(&meta_path)
+        .ok()
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default();
     let updated = if meta.is_empty() { mtime(&d.join("session.json")) } else { mtime(&meta_path) };
-    let records = util::read_json(&d.join("messages.json")).ok().and_then(|v| v.as_array().cloned());
-    let (asked, has_messages) = match records {
-        Some(r) if !r.is_empty() => (r.last().and_then(|x| x.get("time")).and_then(Value::as_f64).unwrap_or(0.0), true),
-        _ => (0.0, false),
-    };
+    let (asked, has_messages) = messages_summary(&d.join("messages.json"));
     let title = data
         .get("title")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| first_user_text(d));
-    Some(Info {
+    Info {
         turns: meta.get("turn").and_then(Value::as_i64).unwrap_or(0),
         asked: if asked != 0.0 { asked } else { updated },
         updated,
@@ -1204,34 +1293,156 @@ pub fn info(d: &Path) -> Option<Info> {
         data,
         meta,
         path: d.to_path_buf(),
-    })
+    }
+}
+
+fn messages_summary(path: &Path) -> (f64, bool) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return (0.0, false);
+    };
+    if bytes.len() <= 3 {
+        return (0.0, false);
+    }
+    let Ok(Value::Array(r)) = serde_json::from_slice::<Value>(&bytes) else {
+        return (0.0, false);
+    };
+    if r.is_empty() {
+        (0.0, false)
+    } else {
+        (r.last().and_then(|x| x.get("time")).and_then(Value::as_f64).unwrap_or(0.0), true)
+    }
+}
+
+pub fn info(d: &Path) -> Option<Info> {
+    let Value::Object(data) = util::read_json(&d.join("session.json")).ok()? else {
+        return None;
+    };
+    Some(info_with_data(d, data))
 }
 
 /// transcript.json whether wrapped in {"items": [...]} or edited as a bare list.
 pub fn transcript_items(d: &Path) -> Vec<Value> {
     let Ok(data) = util::read_json(&d.join("transcript.json")) else { return vec![] };
-    let items = match &data {
-        Value::Object(m) => m.get("items").cloned().unwrap_or(Value::Null),
-        other => other.clone(),
+    let items = match data {
+        Value::Object(mut m) => m.remove("items").unwrap_or(Value::Null),
+        other => other,
     };
-    items.as_array().map(|a| a.iter().filter(|i| i.is_object()).cloned().collect()).unwrap_or_default()
+    match items {
+        Value::Array(a) => a.into_iter().filter(Value::is_object).collect(),
+        _ => vec![],
+    }
+}
+
+fn user_text_from_item(it: &Value) -> Option<String> {
+    if it.get("role").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let text = match it.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(a)) => a.iter().filter_map(|c| c.get("text").and_then(Value::as_str)).collect(),
+        _ => String::new(),
+    };
+    let text = text.rsplit("</context>").next().unwrap_or("").trim();
+    Some(if text.is_empty() { String::new() } else { clip_title(util::splitlines(text).next().unwrap_or(""), 80) })
+}
+
+/// Extract the first user item from a large `transcript.json` without parsing the whole file.
+/// Returns `None` if the prefix cannot be cleanly sliced so callers fall back to `transcript_items`.
+fn first_user_from_prefix(buf: &[u8]) -> Option<Option<String>> {
+    let mut i = 0usize;
+    let skip_ws = |b: &[u8], mut p: usize| -> usize {
+        while p < b.len() && matches!(b[p], b' ' | b'\n' | b'\r' | b'\t') {
+            p += 1;
+        }
+        p
+    };
+    i = skip_ws(buf, i);
+    if i >= buf.len() {
+        return None;
+    }
+    // Advance to the `[` opening the items array (either bare `[` or `{"items": [`).
+    if buf[i] == b'{' {
+        let needle = b"\"items\"";
+        let pos = buf[i..].windows(needle.len()).position(|w| w == needle)?;
+        i += pos + needle.len();
+        i = skip_ws(buf, i);
+        if buf.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(buf, i + 1);
+    }
+    if buf.get(i) != Some(&b'[') {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = skip_ws(buf, i);
+        match buf.get(i) {
+            Some(b']') => return Some(Some(String::new())),
+            Some(b',') => {
+                i += 1;
+                continue;
+            }
+            Some(b'{') => {
+                let start = i;
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut esc = false;
+                while i < buf.len() {
+                    let c = buf[i];
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if c == b'\\' {
+                            esc = true;
+                        } else if c == b'"' {
+                            in_str = false;
+                        }
+                    } else if c == b'"' {
+                        in_str = true;
+                    } else if c == b'{' {
+                        depth += 1;
+                    } else if c == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            let val: Value = serde_json::from_slice(&buf[start..=i]).ok()?;
+                            if let Some(found) = user_text_from_item(&val) {
+                                return Some(Some(found));
+                            }
+                            i += 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// The person's first words in the session, without the context block that precedes them.
 pub fn first_user_text(d: &Path) -> String {
+    let path = d.join("transcript.json");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 64 * 1024 {
+            use std::io::Read;
+            if let Ok(f) = std::fs::File::open(&path) {
+                let mut buf = Vec::with_capacity(128 * 1024);
+                if f.take(128 * 1024).read_to_end(&mut buf).is_ok() {
+                    if let Some(Some(text)) = first_user_from_prefix(&buf) {
+                        return text;
+                    }
+                }
+            }
+        }
+    }
     for it in transcript_items(d) {
-        if it.get("role").and_then(Value::as_str) == Some("user") {
-            let text = match it.get("content") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(a)) => a.iter().filter_map(|c| c.get("text").and_then(Value::as_str)).collect(),
-                _ => String::new(),
-            };
-            let text = text.rsplit("</context>").next().unwrap_or("").trim().to_string();
-            return if text.is_empty() {
-                String::new()
-            } else {
-                clip_title(util::splitlines(&text).next().unwrap_or(""), 80)
-            };
+        if let Some(text) = user_text_from_item(&it) {
+            return text;
         }
     }
     String::new()
@@ -1239,11 +1450,16 @@ pub fn first_user_text(d: &Path) -> String {
 
 /// A first line too long to be a title, ended at a word with an ellipsis.
 pub fn clip_title(line: &str, limit: usize) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= limit {
+    if line.len() <= limit {
         return line.to_string();
     }
-    let mut cut: String = chars[..limit - 1].iter().collect();
+    let Some((cut_at, _)) = line.char_indices().nth(limit - 1) else {
+        return line.to_string();
+    };
+    if line.char_indices().nth(limit).is_none() {
+        return line.to_string();
+    }
+    let mut cut = line[..cut_at].to_string();
     if let Some(space) = cut.rfind(' ') {
         if cut[..space].chars().count() > limit / 2 {
             cut.truncate(space);
@@ -1252,9 +1468,18 @@ pub fn clip_title(line: &str, limit: usize) -> String {
     format!("{}…", cut.trim_end_matches([' ', ',', ';', ':', '-']))
 }
 
+fn is_dir_entry(entry: &std::fs::DirEntry) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_dir() => true,
+        Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+        Ok(_) => false,
+        Err(_) => entry.path().is_dir(),
+    }
+}
+
 fn session_dirs() -> Vec<PathBuf> {
     std::fs::read_dir(sessions_dir())
-        .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()).collect())
+        .map(|rd| rd.filter_map(Result::ok).filter(is_dir_entry).map(|e| e.path()).collect())
         .unwrap_or_default()
 }
 
@@ -1285,15 +1510,18 @@ pub fn all_sessions() -> Vec<Info> {
 }
 
 pub fn find(prefix: &str) -> Option<PathBuf> {
-    let matches: Vec<PathBuf> = session_dirs()
-        .into_iter()
-        .filter(|d| d.file_name().map(|n| n.to_string_lossy().starts_with(prefix)).unwrap_or(false))
-        .collect();
-    if matches.len() == 1 {
-        matches.into_iter().next()
-    } else {
-        None
+    let rd = std::fs::read_dir(sessions_dir()).ok()?;
+    let mut found: Option<PathBuf> = None;
+    for entry in rd.filter_map(Result::ok) {
+        if !entry.file_name().to_string_lossy().starts_with(prefix) || !is_dir_entry(&entry) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(entry.path());
     }
+    found
 }
 
 /// Sessions started in *cwd* (the interactive ones, unless told otherwise), most recently used first.
@@ -1301,11 +1529,18 @@ pub fn for_cwd(cwd: &Path, interactive_only: bool) -> Vec<Info> {
     let want = cwd.to_string_lossy();
     let mut found: Vec<Info> = session_dirs()
         .iter()
-        .filter_map(|d| info(d))
-        .filter(|s| {
-            s.cwd().as_deref() == Some(&want)
-                && (s.turns != 0 || s.has_messages)
-                && (s.interactive() || !interactive_only)
+        .filter_map(|d| {
+            let Value::Object(data) = util::read_json(&d.join("session.json")).ok()? else {
+                return None;
+            };
+            if data.get("cwd").and_then(Value::as_str) != Some(want.as_ref()) {
+                return None;
+            }
+            if interactive_only && !data.get("interactive").and_then(Value::as_bool).unwrap_or(true) {
+                return None;
+            }
+            let s = info_with_data(d, data);
+            (s.turns != 0 || s.has_messages).then_some(s)
         })
         .collect();
     found.sort_by(|a, b| b.asked.partial_cmp(&a.asked).unwrap_or(std::cmp::Ordering::Equal));
@@ -1611,9 +1846,84 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
 
 // ---- context for the first message ---------------------------------------------------------------------------- //
 
+/// Fast check for whether `cwd` could possibly be inside a Git worktree before spawning `git`.
+pub(crate) fn may_be_git_repo(cwd: &Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
+        return true;
+    }
+    cwd.ancestors().any(|dir| dir.join(".git").exists())
+}
+
+fn is_bare_git_config(dot_git: &Path) -> bool {
+    let Ok(cfg) = std::fs::read_to_string(dot_git.join("config")) else { return false };
+    for line in cfg.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("bare") && v.trim().eq_ignore_ascii_case("true") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn fast_git_root_no_env(cwd: &Path) -> Option<Option<PathBuf>> {
+    let resolved = cwd.canonicalize().ok()?;
+    if resolved.components().any(|c| matches!(c, std::path::Component::Normal(name) if name == ".git")) {
+        return None;
+    }
+    for dir in resolved.ancestors() {
+        let dot = dir.join(".git");
+        let Ok(meta) = std::fs::metadata(&dot) else {
+            if std::fs::symlink_metadata(&dot).is_ok() {
+                return None;
+            }
+            continue;
+        };
+        if meta.is_dir() {
+            if dot.join("HEAD").is_file() && dot.join("objects").is_dir() && !is_bare_git_config(&dot) {
+                return Some(Some(dir.to_path_buf()));
+            }
+            return None;
+        }
+        if meta.is_file() {
+            let text = std::fs::read_to_string(&dot).ok()?;
+            let gitdir = text.trim().strip_prefix("gitdir:")?.trim();
+            if gitdir.is_empty() {
+                return None;
+            }
+            let target = if Path::new(gitdir).is_absolute() { PathBuf::from(gitdir) } else { dir.join(gitdir) };
+            if target.join("HEAD").is_file() {
+                return Some(Some(dir.to_path_buf()));
+            }
+            return None;
+        }
+        return None;
+    }
+    Some(None)
+}
+
+/// Fast in-process equivalent of `git rev-parse --show-toplevel` for standard repositories and worktrees.
+/// Returns `Some(result)` when conclusive, or `None` to fall back to spawning `git` for unusual setups.
+fn fast_git_root(cwd: &Path) -> Option<Option<PathBuf>> {
+    if std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some()
+        || std::env::var_os("GIT_CEILING_DIRECTORIES").is_some()
+    {
+        return None;
+    }
+    fast_git_root_no_env(cwd)
+}
+
 /// Git run by Freehand itself in a folder nobody has looked at yet: a repository's own .git/config can name a command
 /// (core.fsmonitor) that git would run, so opening a folder would run code from it.
 pub fn git_root(cwd: &Path) -> Option<PathBuf> {
+    if let Some(found) = fast_git_root(cwd) {
+        return found;
+    }
+    if !may_be_git_repo(cwd) {
+        return None;
+    }
     let out = Command::new("git")
         .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
         .current_dir(cwd)
@@ -1658,22 +1968,29 @@ pub fn set_trust(cwd: &Path, trusted: bool) -> Result<(), String> {
     write_settings(&data).map_err(|e| e.to_string())
 }
 
-/// AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first.
-pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
+fn project_files_in(cwd: &Path, repo_root: Option<&Path>) -> Vec<PathBuf> {
     let cwd = resolve(cwd);
-    let root = git_root(&cwd).map(|r| resolve(&r)).unwrap_or_else(|| cwd.clone());
+    let root = repo_root.map(resolve).unwrap_or_else(|| cwd.clone());
     let mut dirs: Vec<PathBuf> = vec![cwd.clone()];
     dirs.extend(cwd.ancestors().skip(1).filter(|p| p.starts_with(&root)).map(Path::to_path_buf));
     let mut found = vec![];
     for d in dirs.iter().rev() {
         for name in PROJECT_FILES {
-            if d.join(name).is_file() {
-                found.push(d.join(name));
+            let candidate = d.join(name);
+            if candidate.is_file() {
+                found.push(candidate);
                 break;
             }
         }
     }
     found
+}
+
+/// AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first.
+pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
+    let resolved = resolve(cwd);
+    let root = git_root(&resolved);
+    project_files_in(&resolved, root.as_deref())
 }
 
 fn uname() -> (String, String, String) {
@@ -1682,30 +1999,57 @@ fn uname() -> (String, String, String) {
     (text(u.sysname()), text(u.release()), text(u.machine()))
 }
 
-pub fn environment(cwd: &Path) -> String {
-    let (system, release, machine) = uname();
-    let os_name = if system == "Darwin" {
-        let v = Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        format!("macOS {v}")
-    } else {
-        format!("{system} {release}")
-    };
+fn macos_product_version() -> String {
+    if let Ok(plist) = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist") {
+        if let Some(after) = plist.split_once("<key>ProductVersion</key>").map(|(_, r)| r) {
+            if let Some(rest) = after.split_once("<string>").map(|(_, r)| r) {
+                if let Some((ver, _)) = rest.split_once("</string>") {
+                    let ver = ver.trim();
+                    if !ver.is_empty() {
+                        return ver.to_string();
+                    }
+                }
+            }
+        }
+    }
+    Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn os_label() -> &'static str {
+    static OS_LABEL: OnceLock<String> = OnceLock::new();
+    OS_LABEL.get_or_init(|| {
+        let (system, release, machine) = uname();
+        let os_name = if system == "Darwin" {
+            format!("macOS {}", macos_product_version())
+        } else {
+            format!("{system} {release}")
+        };
+        format!("{os_name} ({machine})")
+    })
+}
+
+fn environment_in(cwd: &Path, repo_root: Option<&Path>) -> String {
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "sh".into());
     let shell = Path::new(&shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(shell);
     let mut lines = vec![
         format!("cwd: {}", cwd.display()),
-        format!("os: {os_name} ({machine})"),
+        format!("os: {}", os_label()),
         format!("shell: {shell} (commands run in bash -lc)"),
         format!("date: {}", util::strftime_local("%Y-%m-%d")),
     ];
-    if let Some(root) = git_root(cwd) {
+    if let Some(root) = repo_root {
         lines.push(format!("git repository: {}", root.display()));
     }
     lines.join("\n")
+}
+
+pub fn environment(cwd: &Path) -> String {
+    let root = git_root(cwd);
+    environment_in(cwd, root.as_deref())
 }
 
 /// The person's own instructions for every session: AGENTS.md in $FREEHAND_HOME.
@@ -1716,13 +2060,13 @@ pub fn user_file() -> Option<PathBuf> {
 
 /// The `key: value` lines between the two `---` lines that open a SKILL.md.
 pub fn front_matter(text: &str) -> Map<String, Value> {
-    let lines: Vec<&str> = util::splitlines(text).collect();
+    let mut lines = util::splitlines(text);
     let mut out = Map::new();
-    if lines.first().map(|l| l.trim() != "---").unwrap_or(true) {
+    if lines.next().map(|l| l.trim() != "---").unwrap_or(true) {
         return out;
     }
     let mut key: Option<String> = None;
-    for line in &lines[1..] {
+    for line in lines {
         if line.trim() == "---" {
             break;
         }
@@ -1746,21 +2090,40 @@ pub fn front_matter(text: &str) -> Map<String, Value> {
     out
 }
 
+fn project_skill_dirs_in(cwd: &Path, repo_root: Option<&Path>) -> Vec<PathBuf> {
+    let cwd = resolve(cwd);
+    let mut bases = vec![repo_root.map(Path::to_path_buf).unwrap_or_else(|| cwd.clone())];
+    if !bases.contains(&cwd) {
+        bases.push(cwd);
+    }
+    let mut dirs = Vec::with_capacity(bases.len() * 2);
+    for base in bases {
+        dirs.push(base.join(".agents/skills"));
+        dirs.push(base.join(".freehand/skills"));
+    }
+    dirs
+}
+
 /// Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's.
 pub fn skill_dirs(cwd: &Path, project: bool) -> Vec<PathBuf> {
     let mut dirs = vec![auth::home().join("skills")];
     if project {
-        let cwd = resolve(cwd);
-        let mut bases = vec![git_root(&cwd).unwrap_or_else(|| cwd.clone())];
-        if !bases.contains(&cwd) {
-            bases.push(cwd);
-        }
-        for base in bases {
-            dirs.push(base.join(".agents/skills"));
-            dirs.push(base.join(".freehand/skills"));
-        }
+        let resolved = resolve(cwd);
+        let root = git_root(&resolved);
+        dirs.extend(project_skill_dirs_in(&resolved, root.as_deref()));
     }
     dirs
+}
+
+/// True when `cwd` (or its repository root) holds at least one project skill file.
+pub(crate) fn has_project_skills(cwd: &Path) -> bool {
+    let resolved = resolve(cwd);
+    let root = git_root(&resolved);
+    project_skill_dirs_in(&resolved, root.as_deref()).into_iter().any(|dir| {
+        std::fs::read_dir(dir)
+            .map(|rd| rd.filter_map(Result::ok).any(|e| e.path().join("SKILL.md").is_file()))
+            .unwrap_or(false)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1771,28 +2134,31 @@ pub struct Skill {
     pub model_invocation: bool,
 }
 
-/// Skills as the Agent Skills format has them: a directory with a SKILL.md that opens with a name and a description.
-/// One entry per name; a later directory (the project's) replaces an earlier one (the person's).
-pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
+fn skills_from_dirs(dirs: Vec<PathBuf>) -> Vec<Skill> {
+    use std::io::Read;
     let mut found: Vec<Skill> = vec![];
-    for root in skill_dirs(cwd, project) {
+    let mut buf = Vec::new();
+    for root in dirs {
         let mut files: Vec<PathBuf> = std::fs::read_dir(&root)
             .map(|rd| rd.filter_map(Result::ok).map(|e| e.path().join("SKILL.md")).filter(|p| p.is_file()).collect())
             .unwrap_or_default();
         files.sort();
         for f in files {
-            let Ok(bytes) = std::fs::read(&f) else { continue };
-            let text: String = String::from_utf8_lossy(&bytes).chars().take(8000).collect();
+            let Ok(file) = std::fs::File::open(&f) else { continue };
+            buf.clear();
+            if file.take(32 * 1024).read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            let text = util::clip(&String::from_utf8_lossy(&buf), 8000);
             let meta = front_matter(&text);
             let get = |k: &str| meta.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             let name = Some(get("name"))
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| f.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned());
-            let description: String =
-                get("description").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(500).collect();
+            let description = util::clip(&get("description").split_whitespace().collect::<Vec<_>>().join(" "), 500);
             let invocation =
                 !["true", "yes", "1"].contains(&get("disable-model-invocation").trim().to_lowercase().as_str());
-            let skill = Skill { name: name.clone(), description, path: f.clone(), model_invocation: invocation };
+            let skill = Skill { name: name.clone(), description, path: f, model_invocation: invocation };
             match found.iter_mut().find(|s| s.name == name) {
                 Some(s) => *s = skill,
                 None => found.push(skill),
@@ -1800,6 +2166,12 @@ pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
         }
     }
     found
+}
+
+/// Skills as the Agent Skills format has them: a directory with a SKILL.md that opens with a name and a description.
+/// One entry per name; a later directory (the project's) replaces an earlier one (the person's).
+pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
+    skills_from_dirs(skill_dirs(cwd, project))
 }
 
 /// Environment and instructions, sent once at the start of a session as part of the first message: the person's own
@@ -1811,33 +2183,60 @@ pub fn context_block(cwd: &Path, max_chars: usize, project: bool) -> String {
 
 /// A source checkout may share PATH with an installed Python CLI. A model command must reach this binary.
 pub fn own_command() -> String {
-    let Ok(exe) = std::env::current_exe() else { return "freehand".into() };
-    if util::which("freehand").and_then(|p| p.canonicalize().ok()).as_ref() == Some(&exe) {
-        return "freehand".into();
+    use std::sync::Mutex;
+    type CmdCache = Option<(Option<std::ffi::OsString>, String)>;
+    static CACHE: OnceLock<Mutex<CmdCache>> = OnceLock::new();
+    let path_env = std::env::var_os("PATH");
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_path, cmd)) = guard.as_ref() {
+            if *cached_path == path_env {
+                return cmd.clone();
+            }
+        }
     }
-    let path = exe.to_string_lossy();
-    if path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b)) {
-        return path.into_owned();
+    let result = match std::env::current_exe() {
+        Err(_) => "freehand".into(),
+        Ok(exe) => {
+            if util::which("freehand").and_then(|p| p.canonicalize().ok()).as_ref() == Some(&exe) {
+                "freehand".into()
+            } else {
+                let path = exe.to_string_lossy();
+                if path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b)) {
+                    path.into_owned()
+                } else {
+                    format!("'{}'", path.replace('\'', "'\"'\"'"))
+                }
+            }
+        }
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((path_env, result.clone()));
     }
-    format!("'{}'", path.replace('\'', "'\"'\"'"))
+    result
 }
 
 pub fn context_with_servers(cwd: &Path, max_chars: usize, project: bool, names: &[String]) -> String {
-    let mut parts = vec![format!("<environment>\n{}\n</environment>", environment(cwd))];
+    let repo_root = git_root(cwd);
+    let mut parts = vec![format!("<environment>\n{}\n</environment>", environment_in(cwd, repo_root.as_deref()))];
     let mut files: Vec<(PathBuf, &str)> = user_file().map(|f| vec![(f, "user_instructions")]).unwrap_or_default();
     if project {
-        files.extend(project_files(cwd).into_iter().map(|f| (f, "project_instructions")));
+        files.extend(project_files_in(cwd, repo_root.as_deref()).into_iter().map(|f| (f, "project_instructions")));
     }
     for (f, tag) in files {
         let raw = std::fs::read(&f).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        let text = if raw.chars().count() > max_chars {
-            format!("{}\n…[truncated; full file: {}]", raw.chars().take(max_chars).collect::<String>(), f.display())
+        let text = if raw.len() > max_chars && raw.chars().count() > max_chars {
+            format!("{}\n…[truncated; full file: {}]", util::clip(&raw, max_chars), f.display())
         } else {
             raw
         };
         parts.push(format!("<{tag} path=\"{}\">\n{}\n</{tag}>", f.display(), text.trim()));
     }
-    let listed: Vec<Skill> = skills(cwd, project).into_iter().filter(|s| s.model_invocation).collect();
+    let mut sdirs = vec![auth::home().join("skills")];
+    if project {
+        sdirs.extend(project_skill_dirs_in(cwd, repo_root.as_deref()));
+    }
+    let listed: Vec<Skill> = skills_from_dirs(sdirs).into_iter().filter(|s| s.model_invocation).collect();
     if !listed.is_empty() {
         let rows: Vec<String> =
             listed.iter().map(|s| format!("- {}: {} ({})", s.name, s.description, s.path.display())).collect();
@@ -2038,7 +2437,7 @@ mod tests {
                 assert!(!plan_signs(&cfg));
                 assert!(credentials_problem(&cfg).unwrap().contains(p.id()));
             }
-            assert_eq!(load_settings()["connections"].as_object().unwrap().len(), 4);
+            assert_eq!(load_settings()["connections"].as_object().unwrap().len(), 2 + OAuth::ALL.len());
         });
     }
 
@@ -2099,5 +2498,35 @@ mod tests {
                     None · started None\n\n## You\n\nhello\n\n````console\n$ printf demo\n";
         assert_eq!(export_markdown(&d, 2), format!("{head}one\n… 2 lines …\nfour\n[exit 0, 0.1s]\n````\n"));
         assert_eq!(export_markdown(&d, 60), format!("{head}one\ntwo\nthree\nfour\n[exit 0, 0.1s]\n````\n"));
+    }
+
+    #[test]
+    fn fast_git_root_matches_git_across_repo_sub_worktree_and_plain_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        assert_eq!(git_root(&root), None);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("sub/dir")).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        assert_eq!(git_root(&repo), Some(repo.clone()));
+        assert_eq!(git_root(&repo.join("sub/dir")), Some(repo.clone()));
+        assert_eq!(git_root(&repo.join(".git")), None);
+        // Linked worktree (.git file with gitdir:)
+        std::fs::write(repo.join("a.txt"), "hi\n").unwrap();
+        assert!(Command::new("git").args(["add", "a.txt"]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let wt = root.join("wt");
+        assert!(Command::new("git")
+            .args(["worktree", "add", "-q", "-b", "branch-wt", wt.to_str().unwrap()])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(git_root(&wt), Some(wt));
     }
 }

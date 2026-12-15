@@ -1,11 +1,29 @@
 //! Short-lived helpers (Git, clipboard tools, hooks). Drain both pipes while the child is running and bound the
 //! wait even if a descendant inherits a pipe. Never hand the interactive terminal to one of these commands.
 
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+fn drain_pipe(pipe: &mut impl Read, buf: &mut Vec<u8>, limit: usize, scratch: &mut [u8]) -> io::Result<bool> {
+    loop {
+        match pipe.read(scratch) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if buf.len() < limit {
+                    let take = n.min(limit - buf.len());
+                    buf.extend_from_slice(&scratch[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 pub fn capture(cmd: &mut Command, input: &[u8], timeout: Duration, limit: usize) -> io::Result<Output> {
     let mut child = cmd
@@ -14,45 +32,129 @@ pub fn capture(cmd: &mut Command, input: &[u8], timeout: Duration, limit: usize)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    fn reader(mut stream: impl Read + Send + 'static, limit: usize) -> mpsc::Receiver<io::Result<Vec<u8>>> {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let read = stream.by_ref().take(limit as u64).read_to_end(&mut buf);
-            // Continue draining instead of blocking the process once we have all the output we will use.
-            if buf.len() == limit {
-                let _ = io::copy(&mut stream, &mut io::sink());
-            }
-            let _ = tx.send(read.map(|_| buf));
-        });
-        rx
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    if let Some(p) = &stdin {
+        crate::platform::nonblocking(p)?;
     }
-    let stdout = reader(child.stdout.take().unwrap(), limit);
-    let stderr = reader(child.stderr.take().unwrap(), limit.min(1024 * 1024));
-    if let Some(mut pipe) = child.stdin.take() {
-        let bytes = input.to_vec();
-        std::thread::spawn(move || {
-            let _ = pipe.write_all(&bytes);
-        });
+    if let Some(p) = &stdout {
+        crate::platform::nonblocking(p)?;
     }
+    if let Some(p) = &stderr {
+        crate::platform::nonblocking(p)?;
+    }
+
     let end = Instant::now() + timeout;
     let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "command timed out");
+    let kill_and_reap = |child: &mut std::process::Child| {
+        // The child is a new process group leader and has not been reaped.
+        crate::platform::signal_group(child, rustix::process::Signal::KILL);
+        let _ = child.wait();
+    };
+
+    let mut in_pos = 0usize;
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let err_limit = limit.min(1024 * 1024);
+    let mut scratch = [0u8; 8192];
+
+    while stdin.is_some() || stdout.is_some() || stderr.is_some() {
+        let now = Instant::now();
+        if now >= end {
+            kill_and_reap(&mut child);
+            return Err(timed_out());
+        }
+        let rem_ms = (end - now).as_millis().clamp(1, u16::MAX as u128) as u16;
+        let (mut in_ready, mut out_ready, mut err_ready) = (false, false, false);
+        {
+            let mut fds = Vec::with_capacity(3);
+            let mut tags = [0u8; 3];
+            if let Some(p) = &stdin {
+                tags[fds.len()] = 0;
+                fds.push(PollFd::new(p.as_fd(), PollFlags::POLLOUT));
+            }
+            if let Some(p) = &stdout {
+                tags[fds.len()] = 1;
+                fds.push(PollFd::new(p.as_fd(), PollFlags::POLLIN));
+            }
+            if let Some(p) = &stderr {
+                tags[fds.len()] = 2;
+                fds.push(PollFd::new(p.as_fd(), PollFlags::POLLIN));
+            }
+            match poll(&mut fds, PollTimeout::from(rem_ms)) {
+                Ok(0) => continue,
+                Ok(_) => {
+                    for (idx, pfd) in fds.iter().enumerate() {
+                        if pfd.revents().is_some_and(|r| !r.is_empty()) {
+                            match tags[idx] {
+                                0 => in_ready = true,
+                                1 => out_ready = true,
+                                _ => err_ready = true,
+                            }
+                        }
+                    }
+                }
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => {
+                    kill_and_reap(&mut child);
+                    return Err(e.into());
+                }
+            }
+        }
+        if in_ready {
+            if let Some(p) = stdin.as_mut() {
+                loop {
+                    if in_pos >= input.len() {
+                        stdin = None;
+                        break;
+                    }
+                    match p.write(&input[in_pos..]) {
+                        Ok(0) => {
+                            stdin = None;
+                            break;
+                        }
+                        Ok(n) => in_pos += n,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            stdin = None;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if out_ready {
+            if let Some(p) = stdout.as_mut() {
+                if drain_pipe(p, &mut out_buf, limit, &mut scratch)? {
+                    stdout = None;
+                }
+            }
+        }
+        if err_ready {
+            if let Some(p) = stderr.as_mut() {
+                if drain_pipe(p, &mut err_buf, err_limit, &mut scratch)? {
+                    stderr = None;
+                }
+            }
+        }
+    }
+
+    let mut wait = Duration::from_micros(200);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if Instant::now() >= end {
-            // The child is a new process group leader and has not been reaped.
-            crate::platform::signal_group(&child, rustix::process::Signal::KILL);
-            let _ = child.wait();
+        let now = Instant::now();
+        if now >= end {
+            kill_and_reap(&mut child);
             return Err(timed_out());
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(wait.min(end - now));
+        wait = (wait * 2).min(Duration::from_millis(5));
     };
-    let read = |rx: mpsc::Receiver<io::Result<Vec<u8>>>| {
-        rx.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| timed_out())?
-    };
-    Ok(Output { status, stdout: read(stdout)?, stderr: read(stderr)? })
+    Ok(Output { status, stdout: out_buf, stderr: err_buf })
 }
 
 #[cfg(test)]

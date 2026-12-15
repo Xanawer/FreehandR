@@ -74,6 +74,7 @@ impl Repl {
             ("Use CLIProxy for new sessions", "check the local model pool using its client key"),
             ("Continue with Codex", "OpenAI OAuth; use for new sessions"),
             ("Continue with Claude", "Anthropic OAuth; use for new sessions"),
+            ("Use Claude Code OAuth", "use the installed Claude Code and its sign-in for new sessions"),
         ]);
         let why = if missing { "Nothing to sign requests with yet. " } else { "" };
         let pick = Choices::new(if missing { "Set up FreehandR" } else { "Sign in" }, rows)
@@ -88,6 +89,7 @@ impl Repl {
             Some(5) => cli::login_proxy(true).map(|msg| self.report(&msg, "ok")),
             Some(6) => self.login_oauth(&log, OAuth::Codex),
             Some(7) => self.login_oauth(&log, OAuth::Claude),
+            Some(8) => self.login_oauth(&log, OAuth::ClaudeCode),
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -130,6 +132,16 @@ impl Repl {
 
     fn login_oauth(&self, log: &ScreenLog, p: OAuth) -> Result<(), String> {
         let remote = cli::remote_sign_in(auth::DEFAULT_PORT).is_some();
+        if p == OAuth::ClaudeCode {
+            let result = tui::wait(log, "Connecting to Claude Code", move |flag, _| {
+                auth::claude_code::login(!remote, &|| flag.load(Ordering::SeqCst))
+            });
+            let Some(result) = result else { return Ok(()) };
+            result.map_err(|e| e.to_string())?;
+            session::default_oauth(p)?;
+            self.report("New sessions use Claude Code OAuth.", "ok");
+            return Ok(());
+        }
         let login = p.begin(auth::DEFAULT_PORT, remote).map_err(|e| e.to_string())?;
         let input = if remote {
             let title =
@@ -349,7 +361,9 @@ impl Repl {
         let mut found = vec![];
         for p in OAuth::ALL {
             if store.has_oauth(p) {
-                found.push((Saved::Login(p), p.label().to_string(), "remove local sign-in".to_string()));
+                let note =
+                    if p == OAuth::ClaudeCode { "disconnect without signing out" } else { "remove local sign-in" };
+                found.push((Saved::Login(p), p.label().into(), note.into()));
             }
         }
         if store.has_login() {

@@ -137,19 +137,29 @@ function conversationTimeline(log, beforeJump) {
       }
     }
     // One turn is all in sight already: a lone mark beside it would be a stray dot, not navigation.
-    rail.hidden = turns.length < 2;
-    if (turns.length < 2) { active = -1; shape = ""; marks.replaceChildren(); hide(); return; }
-    const bounds = log.getBoundingClientRect();
-    rail.style.top = `${log.offsetTop + 8}px`;
-    rail.style.height = `${Math.max(0, bounds.height - 16)}px`;
-    // Binary search avoids measuring every message on each scroll or streamed chunk.
-    let low = 0, high = turns.length;
-    while (low < high) {
-      const mid = (low + high) >>> 1;
-      if (turns[mid].node.getBoundingClientRect().top <= bounds.top + 64) low = mid + 1;
-      else high = mid;
+    if (turns.length < 2) {
+      rail.hidden = true;
+      active = -1; shape = ""; marks.replaceChildren(); hide(); return;
     }
-    active = log.scrollHeight - log.clientHeight - log.scrollTop < 2 ? turns.length - 1 : Math.max(0, low - 1);
+    rail.hidden = false;
+    // Batch all DOM measurements before writes to avoid forced synchronous reflows.
+    const bounds = log.getBoundingClientRect();
+    const logOffsetTop = log.offsetTop;
+    const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 2;
+    let low = 0, high = turns.length;
+    if (!atBottom) {
+      // Binary search avoids measuring every message on each scroll or streamed chunk.
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (turns[mid].node.getBoundingClientRect().top <= bounds.top + 64) low = mid + 1;
+        else high = mid;
+      }
+    }
+    active = atBottom ? turns.length - 1 : Math.max(0, low - 1);
+    const nextTop = `${logOffsetTop + 8}px`;
+    const nextHeight = `${Math.max(0, bounds.height - 16)}px`;
+    if (rail.style.top !== nextTop) rail.style.top = nextTop;
+    if (rail.style.height !== nextHeight) rail.style.height = nextHeight;
     const plan = layout(turns.length, Math.min(REACH, bounds.height - 24));
     const nextShape = `${turns.length}:${plan.size}:${plan.bars}`;
     // A resize may refold the marks, but not under a pointer or focus that is using them.
@@ -157,15 +167,22 @@ function conversationTimeline(log, beforeJump) {
       shape = nextShape;
       draw(plan);
     }
+    let currentBtn = null;
     for (const button of marks.children) {
       const current = active >= Number(button.dataset.start) && active <= Number(button.dataset.end);
-      if (current) button.setAttribute("aria-current", "step"); else button.removeAttribute("aria-current");
-      button.tabIndex = current ? 0 : -1;
-      if (current && !engaged()) {
-        const top = button.offsetTop;
-        if (top < marks.scrollTop || top + button.offsetHeight > marks.scrollTop + marks.clientHeight) {
-          marks.scrollTop = top - marks.clientHeight / 2;
-        }
+      if (current) {
+        if (button.getAttribute("aria-current") !== "step") button.setAttribute("aria-current", "step");
+        if (button.tabIndex !== 0) button.tabIndex = 0;
+        currentBtn = button;
+      } else {
+        if (button.hasAttribute("aria-current")) button.removeAttribute("aria-current");
+        if (button.tabIndex !== -1) button.tabIndex = -1;
+      }
+    }
+    if (currentBtn && !engaged()) {
+      const top = currentBtn.offsetTop, height = currentBtn.offsetHeight;
+      if (top < marks.scrollTop || top + height > marks.scrollTop + marks.clientHeight) {
+        marks.scrollTop = top - marks.clientHeight / 2;
       }
     }
     placePreview();
@@ -203,10 +220,10 @@ function conversationTimeline(log, beforeJump) {
   log.addEventListener("scroll", schedule, { passive: true });
   window.addEventListener("resize", schedule);
   new ResizeObserver(schedule).observe(log);
-  new MutationObserver((changes) => {
-    if (changes.some((change) => change.target === log)) dirty = true;
+  new MutationObserver(() => {
+    dirty = true;
     schedule();
-  }).observe(log, { childList: true, subtree: true, characterData: true });
+  }).observe(log, { childList: true });
   log.addEventListener("load", schedule, true);
   log.addEventListener("toggle", schedule, true);
   schedule();

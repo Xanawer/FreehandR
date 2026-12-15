@@ -30,15 +30,24 @@ pub fn under(outer: &str, inner: &str) -> String {
 }
 
 /// The cells a character takes on the terminal, as rich counts them: control characters take none.
+#[inline]
 pub fn char_cells(c: char) -> usize {
+    if c.is_ascii() {
+        let b = c as u8;
+        return usize::from(b >= 0x20 && b != 0x7f);
+    }
     let cp = c as u32;
-    if (1..32).contains(&cp) || (0x7f..0xa0).contains(&cp) {
+    if (0x80..0xa0).contains(&cp) {
         return 0;
     }
     c.width().unwrap_or(0)
 }
 
+#[inline]
 pub fn cell_len(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.bytes().filter(|&b| b >= 0x20 && b != 0x7f).count();
+    }
     text.chars().map(char_cells).sum()
 }
 
@@ -71,21 +80,49 @@ pub fn split_lines(text: &[Seg]) -> Vec<Line> {
     lines
 }
 
+pub(crate) fn expand_tabs_str(text: &str, size: usize) -> std::borrow::Cow<'_, str> {
+    if !text.as_bytes().contains(&b'\t') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + size);
+    let mut at = 0;
+    for c in text.chars() {
+        if c == '\t' {
+            let spaces = size - at % size;
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            at += spaces;
+        } else {
+            out.push(c);
+            at += char_cells(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Tabs turned into spaces up to the next stop every *size* cells (rich's `Text.expand_tabs`).
 pub fn expand_tabs(line: &[Seg], size: usize) -> Line {
-    if !line.iter().any(|s| s.text.contains('\t')) {
+    if !line.iter().any(|s| s.text.as_bytes().contains(&b'\t')) {
         return line.to_vec();
     }
-    let mut out = vec![];
+    let mut out = Vec::with_capacity(line.len());
     let mut at = 0;
     for s in line {
-        let mut text = String::new();
+        if !s.text.as_bytes().contains(&b'\t') {
+            at += cell_len(&s.text);
+            if !s.text.is_empty() {
+                out.push(s.clone());
+            }
+            continue;
+        }
+        let mut text = String::with_capacity(s.text.len() + size);
         for c in s.text.chars() {
             if c == '\t' {
-                text.push(' ');
-                at += 1;
-                let spaces = (size - at % size) % size;
-                text.push_str(&" ".repeat(spaces));
+                let spaces = size - at % size;
+                for _ in 0..spaces {
+                    text.push(' ');
+                }
                 at += spaces;
             } else {
                 text.push(c);
@@ -95,6 +132,13 @@ pub fn expand_tabs(line: &[Seg], size: usize) -> Line {
         push(&mut out, &text, &s.style);
     }
     out
+}
+
+fn expand_tabs_owned(line: Line, size: usize) -> Line {
+    if !line.iter().any(|s| s.text.as_bytes().contains(&b'\t')) {
+        return line;
+    }
+    expand_tabs(&line, size)
 }
 
 /// Upstream's `style._words` treats a CJK character as a word, with opening punctuation attached
@@ -255,12 +299,24 @@ fn crop_chars(mut line: Line, mut n: usize) -> Line {
 
 /// Spaces at the end of *line* beyond *size* chars taken off (rich's `Text.rstrip_end`).
 fn rstrip_end(line: Line, size: usize) -> Line {
-    let text = plain(&line);
-    let len = text.chars().count();
+    let total_bytes: usize = line.iter().map(|s| s.text.len()).sum();
+    if total_bytes <= size {
+        return line;
+    }
+    let len: usize = line.iter().map(|s| s.text.chars().count()).sum();
     if len <= size {
         return line;
     }
-    let spaces = text.chars().rev().take_while(|c| c.is_whitespace()).count();
+    let mut spaces = 0;
+    'outer: for s in line.iter().rev() {
+        for c in s.text.chars().rev() {
+            if c.is_whitespace() {
+                spaces += 1;
+            } else {
+                break 'outer;
+            }
+        }
+    }
     crop_chars(line, spaces.min(len - size))
 }
 
@@ -269,9 +325,20 @@ pub fn truncate(line: Line, width: usize) -> Line {
     if line_len(&line) <= width {
         return line;
     }
-    let mut out = vec![];
+    let mut out = Vec::with_capacity(line.len());
     let mut used = 0;
     for s in line {
+        let seg_w = cell_len(&s.text);
+        if used + seg_w <= width {
+            used += seg_w;
+            if !s.text.is_empty() {
+                out.push(s);
+            }
+            if used == width {
+                break;
+            }
+            continue;
+        }
         let mut text = String::new();
         for c in s.text.chars() {
             let w = char_cells(c);
@@ -306,9 +373,26 @@ pub(crate) fn wrap_for(text: &[Seg], width: usize, tab_size: usize, marked: bool
     let width = width.max(1);
     let mut out = vec![];
     for line in split_lines(text) {
-        let line = expand_tabs(&line, tab_size);
-        let chars: Vec<char> = plain(&line).chars().collect();
+        let mut total_bytes = 0usize;
+        let mut has_tab = false;
+        for s in &line {
+            total_bytes += s.text.len();
+            if !has_tab && s.text.as_bytes().contains(&b'\t') {
+                has_tab = true;
+            }
+        }
+        // Every Unicode char uses at least as many UTF-8 bytes as cells, so total_bytes <= width fits uncut.
+        if !has_tab && total_bytes <= width {
+            out.push(line);
+            continue;
+        }
+        let line = expand_tabs_owned(line, tab_size);
+        let chars: Vec<char> = line.iter().flat_map(|s| s.text.chars()).collect();
         let at = divide_line(&chars, width, true);
+        if at.is_empty() {
+            out.push(truncate(rstrip_end(line, width), width));
+            continue;
+        }
         for (i, piece) in divide(&line, &at).into_iter().enumerate() {
             let mut piece = truncate(rstrip_end(piece, width), width);
             if marked {
@@ -335,8 +419,8 @@ pub(crate) fn cell_lines(text: &[Seg], width: usize, trim: bool) -> Vec<Line> {
     }
     let mut out = vec![];
     for line in split_lines(text) {
-        let line = expand_tabs(&line, 8);
-        let chars: Vec<_> = plain(&line).chars().collect();
+        let line = expand_tabs_owned(line, 8);
+        let chars: Vec<_> = line.iter().flat_map(|s| s.text.chars()).collect();
         for piece in divide(&line, &divide_line(&chars, width, false)) {
             let mut piece = rstrip_end(piece, if trim { 0 } else { width });
             if line_len(&piece) > width {

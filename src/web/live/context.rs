@@ -1,14 +1,20 @@
 //! Summaries for the context inspector. Keep image data and opaque reasoning out of previews.
 use super::*;
 
+fn count_image_markers(v: &Value) -> usize {
+    match v {
+        Value::String(s) => usize::from(s == "input_image" || s == "image"),
+        Value::Array(items) => items.iter().map(count_image_markers).sum(),
+        Value::Object(map) => {
+            map.iter().map(|(k, val)| usize::from(k == "input_image" || k == "image") + count_image_markers(val)).sum()
+        }
+        _ => 0,
+    }
+}
+
 fn item_summary(item: &Value) -> Value {
-    let serialized = pyjson::to_string(item, pyjson::UNICODE);
-    let chars = serialized.chars().count();
-    let images = if chars < 5_000_000 {
-        serialized.matches("\"input_image\"").count() + serialized.matches("\"image\"").count()
-    } else {
-        0
-    };
+    let chars = pyjson::char_len(item, pyjson::UNICODE);
+    let images = if chars < 5_000_000 { count_image_markers(item) } else { 0 };
     let (role, typ) = (s(item, "role"), s(item, "type"));
     let content = &item["content"];
     let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -109,5 +115,20 @@ mod tests {
         assert_eq!(item_summary(&call)["kind"], "call");
         assert_eq!(item_summary(&json!({"role":"tool","content":"hello"}))["kind"], "result");
         assert_eq!(item_summary(&json!({"content":[{"type":"redacted_thinking"}]}))["kind"], "reasoning");
+        let tricky = json!({
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "line1\nline2\t\"quoted\" \\ \"input_image\" 🦀 世界 \u{0007}"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                {"type": "image", "source": {"data": "BBBB"}},
+                {"num": -42, "float": 3.5, "ok": true, "nil": null}
+            ]
+        });
+        let raw = pyjson::to_string(&tricky, pyjson::UNICODE);
+        assert_eq!(pyjson::char_len(&tricky, pyjson::UNICODE), raw.chars().count());
+        assert_eq!(
+            count_image_markers(&tricky),
+            raw.matches("\"input_image\"").count() + raw.matches("\"image\"").count()
+        );
     }
 }

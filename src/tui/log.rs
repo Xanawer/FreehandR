@@ -32,6 +32,7 @@ struct LiveOutput {
 struct Log {
     lines: Vec<String>,
     blocks: Vec<Block>,
+    version: u64,
     width: usize,
     height: usize,
     top: usize,
@@ -41,11 +42,18 @@ struct Log {
     palette: &'static str,
     query: String,
     found: Option<Pos>,
+    search_cache: Option<(u64, String, Vec<Pos>)>,
+    view_cache: Option<(u64, usize, usize, Vec<String>)>,
     selection: Option<Selection>,
     pressed: Option<(Instant, Pos)>,
 }
 
 impl Log {
+    fn bump(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.view_cache = None;
+    }
+
     fn count(&self) -> usize {
         self.lines.len() - usize::from(self.lines.last().is_some_and(String::is_empty))
     }
@@ -57,6 +65,7 @@ impl Log {
             last.push_str(first);
         }
         self.lines.extend(parts.map(str::to_string));
+        self.bump();
     }
 
     fn push(&mut self, user: bool, source: Source) -> usize {
@@ -96,6 +105,7 @@ impl Log {
             };
             self.append(&text);
         }
+        self.bump();
         if let Some((i, within)) = anchor.filter(|(i, _)| *i >= from) {
             let end = self.blocks.get(i + 1).map_or(self.count(), |b| b.start);
             let line = self.blocks[i].start;
@@ -121,7 +131,9 @@ impl ScreenLog {
 
     pub fn clear(&self) {
         let mut log = self.lock();
+        let next_ver = log.version.wrapping_add(1);
         *log = Log {
+            version: next_ver,
             width: log.width,
             height: log.height,
             expanded: log.expanded,
@@ -156,6 +168,14 @@ impl ScreenLog {
         self.lock().lines.clone()
     }
 
+    pub fn scrollback(&self, keep: usize) -> String {
+        super::scrollback(&self.lock().lines, keep)
+    }
+
+    pub(super) fn version(&self) -> u64 {
+        self.lock().version
+    }
+
     pub(crate) fn mark(&self) -> usize {
         self.lock().blocks.len()
     }
@@ -185,6 +205,12 @@ impl ScreenLog {
 
     pub(crate) fn expanded(&self) -> bool {
         self.lock().expanded
+    }
+
+    pub(crate) fn flip_expanded(&self) -> bool {
+        let mut log = self.lock();
+        log.expanded = !log.expanded;
+        log.expanded
     }
 
     pub fn toggle_commands(&self) -> bool {
@@ -258,12 +284,18 @@ impl ScreenLog {
         log.offset = log.offset.min(count.saturating_sub(height));
         let end = count - log.offset;
         log.top = end.saturating_sub(height);
+        if let Some((ver, h, off, ref cached)) = log.view_cache {
+            if ver == log.version && h == height && off == log.offset {
+                return cached.clone();
+            }
+        }
         let mut rows: Vec<_> = (log.top..end).map(|n| log.decorate(n)).collect();
         if log.offset > 0 {
             if let Some(row) = rows.last_mut() {
                 *row = paint("2", &format!("  ↓ {} newer lines · scroll down, PgDn or End", log.offset));
             }
         }
+        log.view_cache = Some((log.version, height, log.offset, rows.clone()));
         rows
     }
 }
@@ -461,13 +493,23 @@ impl Log {
 impl ScreenLog {
     pub fn search(&self, query: &str, step: i32) -> (usize, usize) {
         let mut log = self.lock();
-        log.query = query.to_lowercase();
-        let mut all = Vec::new();
-        if !query.is_empty() {
-            for (n, line) in log.lines.iter().enumerate() {
-                all.extend(hits(&clean(&shown(line)), &log.query).into_iter().map(|(a, _)| (n, a)));
-            }
+        let lower = query.to_lowercase();
+        log.query = lower.clone();
+        log.view_cache = None;
+        if lower.is_empty() {
+            log.found = None;
+            log.search_cache = None;
+            return (0, 0);
         }
+        let cache_hit = log.search_cache.as_ref().is_some_and(|(v, q, _)| *v == log.version && *q == lower);
+        if !cache_hit {
+            let mut all = Vec::new();
+            for (n, line) in log.lines.iter().enumerate() {
+                all.extend(hits(&clean(&shown(line)), &lower).into_iter().map(|(a, _)| (n, a)));
+            }
+            log.search_cache = Some((log.version, lower, all));
+        }
+        let all = &log.search_cache.as_ref().unwrap().2;
         if all.is_empty() {
             log.found = None;
             return (0, 0);
@@ -479,21 +521,25 @@ impl ScreenLog {
             let pos = all.partition_point(|&at| at < here || step == 0 && at == here);
             pos.checked_sub(1).unwrap_or(all.len() - 1)
         };
-        log.found = Some(all[i]);
+        let found = all[i];
+        let total = all.len();
+        log.found = Some(found);
         let row = (log.height / 2).saturating_sub(1);
-        log.show(all[i].0, row);
-        (i + 1, all.len())
+        log.show(found.0, row);
+        (i + 1, total)
     }
 
     pub fn end_search(&self) {
         let mut log = self.lock();
         log.query.clear();
         log.found = None;
+        log.view_cache = None;
     }
 
     pub fn press(&self, row: usize, col: usize, now: Instant) {
         static WORD: OnceLock<Regex> = OnceLock::new();
         let mut log = self.lock();
+        log.view_cache = None;
         let n = log.top + row;
         if row >= log.height || n >= log.count() {
             log.selection = None;
@@ -522,6 +568,7 @@ impl ScreenLog {
         if log.selection.is_none() {
             return;
         }
+        log.view_cache = None;
         let last = log.height.saturating_sub(1);
         if row == 0 && log.top > 0 {
             log.offset += 1;
@@ -540,6 +587,7 @@ impl ScreenLog {
         let text = log.selected();
         if text.is_empty() {
             log.selection = None;
+            log.view_cache = None;
         }
         text
     }

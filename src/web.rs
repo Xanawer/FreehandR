@@ -22,10 +22,12 @@ use crate::{
     runtime::{agent::VERSION, auth},
 };
 use http::{Reply, Request};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -69,10 +71,13 @@ impl From<io::Error> for Error {
 struct Hub {
     cwd: PathBuf,
     port: u16,
+    host_ip: String,
+    host_local: String,
     token: String,
     tickets: Mutex<access::Tickets>,
     previews: preview::Previews,
     sessions: Mutex<HashMap<String, Arc<live::Conversation>>>,
+    file_indexes: Mutex<HashMap<PathBuf, crate::inputs::FileIndex>>,
     started: f64,
     workbench_lock: Mutex<()>,
     signin: Mutex<settings::SignIn>,
@@ -91,10 +96,13 @@ impl Hub {
         Ok(Self {
             cwd: std::env::current_dir()?.canonicalize()?,
             port,
+            host_ip: format!("127.0.0.1:{port}"),
+            host_local: format!("localhost:{port}"),
             token: access::token(),
             tickets: Mutex::default(),
             previews: preview::Previews::default(),
             sessions: Mutex::default(),
+            file_indexes: Mutex::default(),
             started: crate::util::now(),
             workbench_lock: Mutex::default(),
             signin: Mutex::default(),
@@ -118,21 +126,14 @@ impl Hub {
     fn busy(&self) -> bool {
         self.terminals.active() || self.sessions.lock().unwrap().values().any(|c| c.busy())
     }
-    fn request(&self, sock: &TcpStream) -> Result<Option<Reply>> {
-        // BSD accepts inherit O_NONBLOCK from the listener. Partial headers, bodies and SSE writes
-        // must wait for the peer up to the per-connection deadline.
-        sock.set_nonblocking(false)?;
-        sock.set_read_timeout(Some(Duration::from_secs(10)))?;
-        sock.set_write_timeout(Some(Duration::from_secs(15)))?;
-        let mut reader = BufReader::new(sock);
-        let req = Request::read(&mut reader)?;
-        if let Some(reply) = self.authorize(&req)? {
+    fn dispatch(&self, sock: &TcpStream, reader: &mut BufReader<&TcpStream>, req: &Request) -> Result<Option<Reply>> {
+        if let Some(reply) = self.authorize(req)? {
             return Ok(Some(reply));
         }
         *self.last.lock().unwrap() = Instant::now();
         let parts = req.path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>();
         if req.post {
-            let data = req.body(&mut reader)?;
+            let data = req.body(reader)?;
             return self.post(&parts, &data).map(|v| Some(Reply::json(&v)));
         }
         if let ["api", "sessions", sid, "events"] = parts.as_slice() {
@@ -151,14 +152,66 @@ impl Hub {
         }
         self.get(&parts, &req.query).map(Some)
     }
-    fn handle(&self, sock: TcpStream) {
-        match self.request(&sock) {
-            Ok(Some(reply)) => {
-                let _ = reply.send(&sock);
+    fn wait_keepalive(&self, sock: &TcpStream) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !self.closing.load(Ordering::Acquire) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { return false };
+            let ms = rem.as_millis().min(250) as u16;
+            let mut fds = [PollFd::new(sock.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, PollTimeout::from(ms)) {
+                Ok(n) if n > 0 => return true,
+                Ok(_) => continue,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => return false,
             }
-            Ok(None) => {}
-            Err(err) => {
-                let _ = Reply::json(&err.data).status(err.status).send(&sock);
+        }
+        false
+    }
+    fn handle(&self, sock: TcpStream) {
+        // BSD accepts inherit O_NONBLOCK from the listener. Partial headers, bodies and SSE writes
+        // must wait for the peer up to the per-connection deadline.
+        if sock.set_nonblocking(false).is_err()
+            || sock.set_read_timeout(Some(Duration::from_secs(10))).is_err()
+            || sock.set_write_timeout(Some(Duration::from_secs(15))).is_err()
+        {
+            return;
+        }
+        let _ = sock.set_nodelay(true);
+        let mut reader = BufReader::new(&sock);
+        let mut served = 0usize;
+        loop {
+            if served > 0 && reader.buffer().is_empty() && !self.wait_keepalive(&sock) {
+                return;
+            }
+            let req = match Request::read(&mut reader) {
+                Ok(Some(req)) => req,
+                Ok(None) if served > 0 => return,
+                Ok(None) => {
+                    let err = Error::bad("Invalid request headers.");
+                    let _ = Reply::json(&err.data).status(err.status).send(&sock);
+                    return;
+                }
+                Err(err) => {
+                    let _ = Reply::json(&err.data).status(err.status).send(&sock);
+                    return;
+                }
+            };
+            let keep = !self.closing.load(Ordering::Acquire)
+                && self.connections.load(Ordering::Acquire) < 128
+                && req.header("connection").eq_ignore_ascii_case("keep-alive");
+            match self.dispatch(&sock, &mut reader, &req) {
+                Ok(Some(reply)) => {
+                    let alive = keep && reply.status < 400;
+                    if reply.send_conn(&sock, alive).is_err() || !alive {
+                        return;
+                    }
+                    served += 1;
+                }
+                Ok(None) => return,
+                Err(err) => {
+                    let _ = Reply::json(&err.data).status(err.status).send(&sock);
+                    return;
+                }
             }
         }
     }
@@ -167,6 +220,7 @@ impl Hub {
         let idle = self.idle;
         let mut sweep = Instant::now();
         let mut fail = None;
+        let sweep_every = (idle / 4.).clamp(0.05, 30.);
         while !self.closing.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, peer)) => {
@@ -186,14 +240,23 @@ impl Hub {
                         self.connections.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(8)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let wait_ms = if self.build.is_empty() {
+                        100
+                    } else {
+                        let rem = (sweep_every - sweep.elapsed().as_secs_f64()).max(0.01);
+                        ((rem * 1000.) as u16).clamp(10, 100)
+                    };
+                    let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+                    let _ = poll(&mut fds, PollTimeout::from(wait_ms));
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     fail = Some(e);
                     break;
                 }
             }
-            if !self.build.is_empty() && sweep.elapsed().as_secs_f64() >= (idle / 4.).clamp(0.05, 30.) {
+            if !self.build.is_empty() && sweep.elapsed().as_secs_f64() >= sweep_every {
                 sweep = Instant::now();
                 let occupied = self.busy() || self.sessions.lock().unwrap().values().any(|c| c.watched());
                 let mut last = self.last.lock().unwrap();

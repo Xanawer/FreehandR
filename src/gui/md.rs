@@ -530,127 +530,205 @@ fn list(ui: &mut Ui, start: Option<u64>, items: &[Item], p: &Palette, look: Look
     }
 }
 
-/// The words a language reserves, coloured as the page's token roles (`.t-k`).
+/// The words a language reserves, coloured as the page's token roles (`.t-k`), sorted for binary search.
 const KEYWORDS: &[&str] = &[
-    "def",
-    "return",
-    "if",
-    "else",
-    "elif",
-    "for",
-    "while",
-    "in",
-    "import",
-    "from",
-    "class",
-    "fn",
-    "let",
-    "mut",
-    "pub",
-    "use",
-    "struct",
-    "enum",
-    "impl",
-    "match",
-    "const",
-    "function",
-    "var",
-    "async",
-    "await",
-    "try",
-    "except",
-    "with",
-    "as",
-    "not",
-    "and",
-    "or",
-    "is",
+    "False",
     "None",
     "True",
-    "False",
-    "null",
-    "true",
-    "false",
-    "self",
-    "type",
-    "interface",
-    "export",
-    "package",
-    "func",
-    "go",
+    "and",
+    "as",
+    "async",
+    "await",
+    "case",
+    "class",
+    "const",
+    "def",
     "defer",
-    "echo",
-    "then",
-    "fi",
     "do",
     "done",
-    "case",
+    "echo",
+    "elif",
+    "else",
+    "enum",
     "esac",
+    "except",
+    "export",
+    "false",
+    "fi",
+    "fn",
+    "for",
+    "from",
+    "func",
+    "function",
+    "go",
+    "if",
+    "impl",
+    "import",
+    "in",
+    "interface",
+    "is",
     "lambda",
+    "let",
+    "match",
+    "mut",
+    "not",
+    "null",
+    "or",
+    "package",
+    "pub",
+    "return",
+    "self",
+    "struct",
+    "then",
+    "true",
+    "try",
+    "type",
+    "use",
+    "var",
+    "while",
+    "with",
     "yield",
 ];
 
 /// A light colouring of code: strings, numbers, comments, keywords and called names.
 pub fn highlight(code: &str, p: &Palette, size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
-    let fmt = |color| TextFormat {
-        font_id: theme::mono(size),
-        color,
-        line_height: Some((size * 1.6).round()),
-        ..Default::default()
+    let font = theme::mono(size);
+    let line_height = Some((size * 1.6).round());
+    let mut run_start = 0usize;
+    let mut run_color: Option<egui::Color32> = None;
+    let flush = |job: &mut LayoutJob, start: usize, end: usize, color: egui::Color32| {
+        if start < end {
+            job.append(
+                &code[start..end],
+                0.0,
+                TextFormat { font_id: font.clone(), color, line_height, ..Default::default() },
+            );
+        }
     };
-    let chars: Vec<char> = code.chars().collect();
-    let mut i = 0;
-    let push = |job: &mut LayoutJob, s: &[char], color| job.append(&s.iter().collect::<String>(), 0.0, fmt(color));
-    while i < chars.len() {
-        let c = chars[i];
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
         let start = i;
-        if c == '#' || (c == '/' && chars.get(i + 1) == Some(&'/')) {
-            while i < chars.len() && chars[i] != '\n' {
+        let b = bytes[i];
+        let color = if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+            while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
-            push(&mut job, &chars[start..i], p.muted);
-        } else if c == '"' || c == '\'' || c == '`' {
+            p.muted
+        } else if matches!(b, b'"' | b'\'' | b'`') {
             i += 1;
-            while i < chars.len() && chars[i] != c && chars[i] != '\n' {
-                if chars[i] == '\\' {
+            while i < bytes.len() && bytes[i] != b && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' {
                     i += 1;
+                    if i < bytes.len() {
+                        // Advance one full UTF-8 char after escape.
+                        i += code[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
                 }
                 i += 1;
             }
-            i = (i + 1).min(chars.len());
-            push(&mut job, &chars[start..i], p.string);
-        } else if c.is_ascii_digit() {
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_') {
+            if i < bytes.len() {
                 i += 1;
             }
-            push(&mut job, &chars[start..i], p.number);
-        } else if c.is_alphabetic() || c == '_' {
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+            p.string
+        } else if b.is_ascii_digit() {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') {
                 i += 1;
             }
-            let word: String = chars[start..i].iter().collect();
-            let color = if KEYWORDS.contains(&word.as_str()) {
+            p.number
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &code[start..i];
+            if KEYWORDS.binary_search(&word).is_ok() {
                 p.keyword
-            } else if chars.get(i) == Some(&'(') {
+            } else if bytes.get(i) == Some(&b'(') {
                 p.function
-            } else if word.starts_with(char::is_uppercase) {
+            } else if b.is_ascii_uppercase() {
                 p.kind
             } else {
                 p.ink
-            };
-            push(&mut job, &chars[start..i], color);
+            }
+        } else if b >= 0x80 {
+            let c = code[i..].chars().next().unwrap();
+            if c.is_alphabetic() {
+                i += c.len_utf8();
+                while let Some(next) = code[i..].chars().next() {
+                    if next.is_alphanumeric() || next == '_' {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if bytes.get(i) == Some(&b'(') {
+                    p.function
+                } else if c.is_uppercase() {
+                    p.kind
+                } else {
+                    p.ink
+                }
+            } else {
+                i += c.len_utf8();
+                p.ink
+            }
         } else {
-            while i < chars.len() && !(chars[i].is_alphanumeric() || "_#\"'`/".contains(chars[i])) {
+            i += 1;
+            while i < bytes.len()
+                && bytes[i] < 0x80
+                && !bytes[i].is_ascii_alphanumeric()
+                && !matches!(bytes[i], b'_' | b'#' | b'"' | b'\'' | b'`' | b'/')
+            {
                 i += 1;
             }
-            if i == start {
-                i += 1;
+            p.ink
+        };
+        match run_color {
+            Some(prev) if prev == color => {}
+            Some(prev) => {
+                flush(&mut job, run_start, start, prev);
+                run_start = start;
+                run_color = Some(color);
             }
-            push(&mut job, &chars[start..i], p.ink);
+            None => {
+                run_start = start;
+                run_color = Some(color);
+            }
         }
     }
+    if let Some(prev) = run_color {
+        flush(&mut job, run_start, bytes.len(), prev);
+    }
     job
+}
+
+fn cached_highlight(text: &str, p: &Palette, size: f32) -> std::sync::Arc<LayoutJob> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+    thread_local! {
+        static CACHE: RefCell<HashMap<(u64, bool, u32), Arc<LayoutJob>>> = RefCell::new(HashMap::new());
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let key = (h.finish(), p.dark, size.to_bits());
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(job) = map.get(&key) {
+            return job.clone();
+        }
+        if map.len() > 256 {
+            map.clear();
+        }
+        let mut job = highlight(text, p, size);
+        job.wrap.max_width = f32::INFINITY;
+        let arc = Arc::new(job);
+        map.insert(key, arc.clone());
+        arc
+    })
 }
 
 fn code(ui: &mut Ui, lang: &str, text: &str, p: &Palette) {
@@ -675,39 +753,69 @@ fn code(ui: &mut Ui, lang: &str, text: &str, p: &Palette) {
             });
             ui.add_space(4.0);
             egui::ScrollArea::horizontal().id_salt(("code", text.len(), lang)).show(ui, |ui| {
-                let mut job = highlight(text, p, 12.5);
-                job.wrap.max_width = f32::INFINITY;
+                let job = cached_highlight(text, p, 12.5);
                 ui.add(egui::Label::new(job).selectable(true).extend());
             });
         });
 }
 
 fn table(ui: &mut Ui, head: &[Vec<Span>], rows: &[Vec<Vec<Span>>], p: &Palette) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
     let columns = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
     if columns == 0 {
         return;
     }
     let head_look = Look { size: 12.5, color: p.muted, weight: 600 };
     let cell_look = Look { size: 13.5, color: p.ink, weight: 400 };
-    let measure = |ui: &Ui, spans: &[Span], look: Look| {
-        ui.fonts_mut(|f| f.layout_job(job(spans, look, p, f32::INFINITY))).size().x
-    };
-    // each column as wide as its widest cell, the last ones narrowed when the row would not fit
-    let mut widths = vec![0.0f32; columns];
-    for (i, c) in head.iter().enumerate() {
-        widths[i] = widths[i].max(measure(ui, c, head_look));
-    }
-    for r in rows {
-        for (i, c) in r.iter().enumerate().take(columns) {
-            widths[i] = widths[i].max(measure(ui, c, cell_look));
+    let avail = ui.available_width();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (head.len(), rows.len(), columns, avail.to_bits(), p.dark).hash(&mut h);
+    for c in head {
+        for s in c {
+            s.text.hash(&mut h);
         }
     }
-    let room = ui.available_width() - 16.0 * columns as f32;
-    let total: f32 = widths.iter().sum();
-    if total > room && room > 0.0 {
-        let scale = room / total;
-        widths.iter_mut().for_each(|w| *w = (*w * scale).max(40.0));
+    for r in rows {
+        for c in r {
+            for s in c {
+                s.text.hash(&mut h);
+            }
+        }
     }
+    let key = h.finish();
+    thread_local! {
+        static WIDTHS: RefCell<HashMap<u64, Vec<f32>>> = RefCell::new(HashMap::new());
+    }
+    let widths = WIDTHS.with(|cell| cell.borrow().get(&key).cloned()).unwrap_or_else(|| {
+        let measure = |ui: &Ui, spans: &[Span], look: Look| {
+            ui.fonts_mut(|f| f.layout_job(job(spans, look, p, f32::INFINITY))).size().x
+        };
+        let mut widths = vec![0.0f32; columns];
+        for (i, c) in head.iter().enumerate() {
+            widths[i] = widths[i].max(measure(ui, c, head_look));
+        }
+        for r in rows {
+            for (i, c) in r.iter().enumerate().take(columns) {
+                widths[i] = widths[i].max(measure(ui, c, cell_look));
+            }
+        }
+        let room = avail - 16.0 * columns as f32;
+        let total: f32 = widths.iter().sum();
+        if total > room && room > 0.0 {
+            let scale = room / total;
+            widths.iter_mut().for_each(|w| *w = (*w * scale).max(40.0));
+        }
+        WIDTHS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if map.len() > 128 {
+                map.clear();
+            }
+            map.insert(key, widths.clone());
+        });
+        widths
+    });
     let table_width: f32 = widths.iter().sum::<f32>() + 16.0 * columns as f32;
     let draw_row = |ui: &mut Ui, cells: &[Vec<Span>], look: Look| {
         let r = ui.horizontal_top(|ui| {
@@ -807,6 +915,7 @@ mod tests {
 
     #[test]
     fn code_is_coloured_by_role() {
+        assert!(KEYWORDS.windows(2).all(|w| w[0] < w[1]));
         let p = theme::palette(false);
         let job = highlight("def word_count(text):\n    return len(\"a b\") # n", &p, 12.5);
         let color_of = |word: &str| {

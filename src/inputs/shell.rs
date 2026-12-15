@@ -51,11 +51,12 @@ impl Shell {
     }
 
     pub fn tail(&self) -> String {
-        self.output
-            .tail
-            .iter()
-            .collect::<String>()
-            .replace("\r\n", "\n")
+        let mut raw = String::with_capacity(self.output.tail.len());
+        raw.extend(self.output.tail.iter());
+        if !raw.contains('\r') {
+            return raw;
+        }
+        raw.replace("\r\n", "\n")
             .split('\n')
             .map(|line| line.trim_end_matches('\r').rsplit('\r').next().unwrap_or(""))
             .collect::<Vec<_>>()
@@ -69,7 +70,19 @@ impl Drop for Shell {
             // A new session was created in pre_exec. Keep the leader unreaped until both signals are
             // sent so its process group ID cannot be reused between them.
             crate::platform::signal_group(&self.child, rustix::process::Signal::TERM);
-            std::thread::sleep(Duration::from_millis(80));
+            let stop = std::time::Instant::now() + Duration::from_millis(80);
+            let mut step = Duration::from_millis(1);
+            loop {
+                if self.child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                if now >= stop {
+                    break;
+                }
+                std::thread::sleep(step.min(stop - now));
+                step = (step * 2).min(Duration::from_millis(10));
+            }
             crate::platform::signal_group(&self.child, rustix::process::Signal::KILL);
             let _ = self.child.wait();
         }

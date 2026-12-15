@@ -254,11 +254,20 @@
     [/^(\d+) files? changed$/, "$1 个文件有改动"], [/^(\d+) files?$/, "$1 个文件"],
     [/^Show (\d+) more$/, "再显示 $1 个"], [/^(\d+)m$/, "$1 分钟"], [/^(\d+)h$/, "$1 小时"],
   ];
+  const translateCache = new Map();
   const translate = (source) => {
     const key = source.trim();
+    if (!key) return null;
     if (zh[key]) return zh[key];
-    for (const [re, to] of patterns) if (re.test(key)) return key.replace(re, to);
-    return null;
+    const cached = translateCache.get(key);
+    if (cached !== undefined) return cached;
+    let out = null;
+    for (const [re, to] of patterns) {
+      if (re.test(key)) { out = key.replace(re, to); break; }
+    }
+    if (translateCache.size >= 4096) translateCache.clear();
+    translateCache.set(key, out);
+    return out;
   };
   Object.assign(zh, { "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高", "Persistent": "持续" });
@@ -523,7 +532,7 @@
       "尚未创建。写好 $1 后，模型会在每个会话开始时读取。"],
   );
   const originals = new WeakMap();
-  let language = "en", scheduled = false;
+  let language = "en", scheduled = false, observing = false;
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
   const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
@@ -531,16 +540,21 @@
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
+  const observeOpts = { childList: true, subtree: true, characterData: true };
   function update() {
     scheduled = false;
+    if (observing) observer.disconnect();
     for (const root of document.querySelectorAll(roots)) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode;
         if (node.parentElement?.closest(excluded)) continue;
         let source = originals.get(node) || node.nodeValue;
-        if (node.nodeValue !== source && node.nodeValue !== translate(source)) source = node.nodeValue;
-        const translated = translate(source);
+        let translated = translate(source);
+        if (node.nodeValue !== source && node.nodeValue !== translated) {
+          source = node.nodeValue;
+          translated = translate(source);
+        }
         if (!translated) continue;
         originals.set(node, source);
         const value = language === "zh" ? translated : source;
@@ -552,24 +566,34 @@
           const originalKey = "data-i18n-" + key;
           const now = node.getAttribute(key);
           let original = node.getAttribute(originalKey) || now;
+          let to = original === null ? null : translate(original);
           // set anew by the page since (a tooltip that says what is current): that is the original now
-          if (now !== null && now !== original && now !== translate(original)) original = now;
+          if (now !== null && now !== original && now !== to) {
+            original = now;
+            to = translate(original);
+          }
           // a tooltip with a key in it ("Hide the sidebar (⌘B)") is found by pattern, as text is
-          const to = original === null ? null : translate(original);
           if (!to) { if (node.hasAttribute(originalKey)) node.removeAttribute(originalKey); continue; }
-          node.setAttribute(originalKey, original);
-          node.setAttribute(key, language === "zh" ? to : original);
+          if (node.getAttribute(originalKey) !== original) node.setAttribute(originalKey, original);
+          const next = language === "zh" ? to : original;
+          if (now !== next) node.setAttribute(key, next);
         }
       }
     }
+    if (language === "zh") {
+      observer.observe(document.body, observeOpts);
+      observing = true;
+    } else {
+      observing = false;
+    }
   }
   const observer = new MutationObserver(() => {
-    if (!scheduled) { scheduled = true; requestAnimationFrame(update); }
+    if (language === "zh" && !scheduled) { scheduled = true; requestAnimationFrame(update); }
   });
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   window.freehandLanguage = (value) => {
+    const prev = language;
     language = value;
     document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
-    update();
+    if (value === "zh" || prev === "zh") update();
   };
 })();

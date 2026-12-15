@@ -12,10 +12,19 @@ const HINT: &str = "↑↓ move · enter select · esc cancel";
 
 pub type Rows = Vec<(String, String)>;
 
+struct RowMeta {
+    label_lower: String,
+    detail_lower: String,
+    label_width: usize,
+    detail_width: usize,
+}
+
 pub struct Choices {
     title: String,
     subtitle: String,
     rows: Rows,
+    meta: Vec<RowMeta>,
+    visible_cache: Vec<usize>,
     at: usize,
     filter: String,
     filterable: bool,
@@ -101,14 +110,24 @@ fn one_line(text: &str) -> String {
 
 impl Choices {
     pub fn new(title: &str, mut rows: Rows) -> Self {
+        let mut meta = Vec::with_capacity(rows.len());
         for (label, detail) in &mut rows {
             *label = one_line(label);
             *detail = one_line(detail);
+            meta.push(RowMeta {
+                label_lower: label.to_lowercase(),
+                detail_lower: detail.to_lowercase(),
+                label_width: width_of(label),
+                detail_width: width_of(detail),
+            });
         }
+        let visible_cache = (0..rows.len()).collect();
         Self {
             title: one_line(title),
             subtitle: String::new(),
             rows,
+            meta,
+            visible_cache,
             at: 0,
             filter: String::new(),
             filterable: true,
@@ -135,6 +154,7 @@ impl Choices {
 
     pub fn typed(mut self, label: &str, detail: &str) -> Self {
         self.typed = Some((label.into(), detail.into()));
+        self.rebuild_visible();
         self
     }
 
@@ -144,43 +164,50 @@ impl Choices {
         self
     }
 
-    fn visible(&self) -> Vec<usize> {
+    fn rebuild_visible(&mut self) {
+        self.visible_cache.clear();
         let find = self.filter.to_lowercase();
-        let mut shown: Vec<_> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (label, detail))| {
-                (find.is_empty() || label.to_lowercase().contains(&find) || detail.to_lowercase().contains(&find))
-                    .then_some(i)
-            })
-            .collect();
+        if find.is_empty() {
+            self.visible_cache.extend(0..self.rows.len());
+        } else {
+            for (i, m) in self.meta.iter().enumerate() {
+                if m.label_lower.contains(&find) || m.detail_lower.contains(&find) {
+                    self.visible_cache.push(i);
+                }
+            }
+        }
         let q = self.filter.trim();
         if self.typed.is_some() && !q.is_empty() && !self.rows.iter().any(|(label, _)| label == q) {
-            shown.push(self.rows.len());
+            self.visible_cache.push(self.rows.len());
         }
-        shown
     }
 
-    fn row(&self, i: usize) -> (String, String) {
-        if let Some(row) = self.rows.get(i) {
-            return row.clone();
+    fn row(&self, i: usize) -> (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) {
+        if let Some((label, detail)) = self.rows.get(i) {
+            return (std::borrow::Cow::Borrowed(label), std::borrow::Cow::Borrowed(detail));
         }
         let (label, detail) = self.typed.as_ref().unwrap();
-        (label.replace("{}", self.filter.trim()), detail.clone())
+        (std::borrow::Cow::Owned(label.replace("{}", self.filter.trim())), std::borrow::Cow::Borrowed(detail))
+    }
+
+    fn row_widths(&self, i: usize) -> (usize, usize) {
+        if let Some(m) = self.meta.get(i) {
+            return (m.label_width, m.detail_width);
+        }
+        let (label, detail) = self.row(i);
+        (width_of(&label), width_of(&detail))
     }
 
     fn input(&mut self, key: Key) -> Option<Choice> {
-        let shown = self.visible();
-        let pos = shown.iter().position(|i| *i == self.at).unwrap_or_default();
+        let pos = self.visible_cache.iter().position(|i| *i == self.at).unwrap_or_default();
         if self.actions.contains(&key) {
-            return Some(Choice::Action(key, shown.get(pos).copied().filter(|i| *i < self.rows.len())));
+            return Some(Choice::Action(key, self.visible_cache.get(pos).copied().filter(|i| *i < self.rows.len())));
         }
         let mut step = 0isize;
         match key {
             Key::Esc | Key::CtrlC | Key::CtrlD => return Some(Choice::Cancel),
             Key::Enter => {
-                return Some(match shown.get(pos) {
+                return Some(match self.visible_cache.get(pos) {
                     Some(i) if *i == self.rows.len() => Choice::Typed(self.filter.trim().into()),
                     Some(i) => Choice::Row(*i),
                     None => Choice::Cancel,
@@ -201,18 +228,18 @@ impl Choices {
             _ => return None,
         }
         if step == 0 {
-            let current = self.visible();
-            if !current.contains(&self.at) {
-                self.at = current.first().copied().unwrap_or(0);
+            self.rebuild_visible();
+            if !self.visible_cache.contains(&self.at) {
+                self.at = self.visible_cache.first().copied().unwrap_or(0);
             }
-        } else if !shown.is_empty() {
-            self.at = shown[pos.saturating_add_signed(step).min(shown.len() - 1)];
+        } else if !self.visible_cache.is_empty() {
+            self.at = self.visible_cache[pos.saturating_add_signed(step).min(self.visible_cache.len() - 1)];
         }
         None
     }
 
     fn frame(&self, width: usize, height: usize) -> Frame {
-        let shown = self.visible();
+        let shown = &self.visible_cache;
         let pos = shown.iter().position(|i| *i == self.at).unwrap_or(0);
         let title_width = width.saturating_sub(2).max(1);
         let mut rows = vec![paint("1", &format!(" {}", fit(&self.title, title_width)))];
@@ -235,13 +262,8 @@ impl Choices {
         if shown.is_empty() {
             rows.push(paint("2", "   nothing matches"));
         }
-        let (max_label, max_detail) = shown
-            .iter()
-            .map(|&i| {
-                let (label, detail) = self.row(i);
-                (width_of(&label), width_of(&detail))
-            })
-            .fold((0, 0), |(a, b), (x, y)| (a.max(x), b.max(y)));
+        let (max_label, max_detail) =
+            shown.iter().map(|&i| self.row_widths(i)).fold((0, 0), |(a, b), (x, y)| (a.max(x), b.max(y)));
         let short = self.rows.len() + usize::from(shown.contains(&self.rows.len())) <= SHORT;
         let room = width.saturating_sub(4).max(12);
         let stack = max_detail > 0 && short && (max_label + 2 + max_detail > room || max_label > 36);
@@ -290,7 +312,7 @@ impl Choices {
     }
 
     pub fn choose(mut self, log: &ScreenLog) -> Choice {
-        modal(log, false, |key, w, h| {
+        modal(log, false, false, |key, w, h| {
             let got = key.and_then(|k| self.input(k));
             (self.frame(w, h), got)
         })
@@ -310,30 +332,44 @@ impl Choices {
 fn modal<T>(
     log: &ScreenLog,
     cursor: bool,
+    animated: bool,
     mut render: impl FnMut(Option<Key>, usize, usize) -> (Frame, Option<T>),
 ) -> Option<T> {
     let mut screen = FullScreen::over();
     let mut key = None;
+    let mut first = true;
+    let mut last_size = (0, 0);
+    let mut last_ver = u64::MAX;
     loop {
         let (w, h) = screen.size();
-        let (mut frame, outcome) = render(key.take(), w, h.saturating_sub(2).max(4));
-        if outcome.is_some() {
-            drawn_over();
-            return outcome;
-        }
-        frame.rows.insert(0, String::new());
-        frame.cursor.0 += 1;
         log.reflow(w);
-        let mut combined = compose(log, &frame, h);
-        if !cursor {
-            combined.cursor = (0, 0);
-        }
-        if screen.draw(&combined).is_err() {
-            drawn_over();
-            return None;
+        let ver = log.version();
+        let redraw = first || animated || key.is_some() || (w, h) != last_size || ver != last_ver;
+        if redraw {
+            first = false;
+            last_size = (w, h);
+            last_ver = ver;
+            let (mut frame, outcome) = render(key.take(), w, h.saturating_sub(2).max(4));
+            if outcome.is_some() {
+                drawn_over();
+                return outcome;
+            }
+            frame.rows.insert(0, String::new());
+            frame.cursor.0 += 1;
+            let mut combined = compose(log, &frame, h);
+            if !cursor {
+                combined.cursor = (0, 0);
+            }
+            if screen.draw(&combined).is_err() {
+                drawn_over();
+                return None;
+            }
         }
         match screen.key(Some(Duration::from_millis(100))) {
-            Ok(Some(Key::Redraw)) => screen.invalidate(),
+            Ok(Some(Key::Redraw)) => {
+                screen.invalidate();
+                first = true;
+            }
             Ok(k) => key = k,
             Err(_) => {
                 drawn_over();
@@ -375,7 +411,7 @@ fn field(title: &str, subtitle: &str, input: &Input, hidden: bool, width: usize,
 pub fn ask(log: &ScreenLog, title: &str, subtitle: &str, default: &str, hidden: bool) -> Option<String> {
     let mut input = Input::new(vec![]);
     input.put(default);
-    modal(log, true, |key, w, h| {
+    modal(log, true, false, |key, w, h| {
         let mut got = None;
         match key {
             Some(Key::Enter) => {
@@ -429,7 +465,7 @@ pub fn wait<T: Send + 'static>(
     });
     let start = Instant::now();
     let mut notes = vec![];
-    let result = modal(log, false, |key, w, h| {
+    let result = modal(log, false, true, |key, w, h| {
         let got = match rx.try_recv() {
             Ok(v) => Some(Some(v)),
             Err(mpsc::TryRecvError::Disconnected) => Some(None),

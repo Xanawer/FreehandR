@@ -54,6 +54,7 @@ impl App {
     pub(super) fn poll_copilot(&mut self) {
         if let Some(result) = self.device.as_mut().and_then(DeviceLogin::poll) {
             self.device = None;
+            self.settings_cache = None;
             match result {
                 Ok(name) => {
                     self.say(format!("Signed in with GitHub Copilot as {name}."), false);
@@ -67,13 +68,9 @@ impl App {
 
     pub(super) fn copilot_row(&mut self, ui: &mut Ui, p: &Palette) {
         group_label(ui, "GitHub Copilot", p);
-        let ready = sdk::ready();
-        let status = sdk::cached_status();
-        let name = util::s(&status, "login");
-        let detail = match (ready, name.is_empty()) {
-            (true, false) => format!("Signed in as {}", util::clean(name)),
-            (true, true) => "Configured through the SDK".into(),
-            (false, _) => "Requires the official Copilot SDK".into(),
+        let (ready, detail) = {
+            let snap = self.settings_snapshot();
+            (snap.copilot_ready, snap.copilot_detail.clone())
         };
         group(ui, p, |ui| {
             detail_row(ui, "Copilot subscription", &detail, p, |ui| {

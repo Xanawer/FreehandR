@@ -4,11 +4,23 @@
 //! bundled index (assets/model-icons.json, from models.dev and the LobeHub icon set, under assets/model-icons.LICENSE).
 
 use regex::Regex;
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+include!(concat!(env!("OUT_DIR"), "/bundled_icons.rs"));
+
 const FAMILIES: &[&str] = &["claude", "gpt", "gemini", "deepseek", "qwen", "kimi", "grok", "llama", "mistral", "glm"];
+
+fn has_icon(name: &str) -> bool {
+    ICONS.binary_search(&name).is_ok()
+}
+
+fn has_head(name: &str) -> bool {
+    HEADS.binary_search(&name).is_ok()
+}
+
+fn map_get(table: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {
+    table.binary_search_by_key(&key, |&(k, _)| k).ok().map(|i| table[i].1)
+}
 
 /// Where the model's own name starts in a gateway's id: "acme-dev-anthropic-claude-opus" at "claude". The page's
 /// regular expression has a lookahead (the family is followed by "-", ".", a digit or the end), done here by hand.
@@ -97,52 +109,23 @@ pub fn label(id: &str) -> String {
     }
 }
 
-/// The bundled index of modelicons.py.
-struct Index {
-    icons: HashSet<String>,
-    sorted: Vec<String>,
-    models: HashMap<String, String>,
-    families: HashMap<String, String>,
-    family_of: HashMap<String, String>,
-    heads: HashSet<String>,
-    svg: HashMap<String, String>,
-}
-
-fn strings(v: &Value) -> HashMap<String, String> {
-    v.as_object()
-        .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
-        .unwrap_or_default()
-}
-
-fn list(v: &Value) -> Vec<String> {
-    v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
-}
-
-fn index() -> &'static Index {
-    static INDEX: OnceLock<Index> = OnceLock::new();
-    INDEX.get_or_init(|| {
-        let data: Value = serde_json::from_str(include_str!("../assets/model-icons.json")).unwrap_or(Value::Null);
-        let mut sorted = list(&data["icons"]);
-        sorted.sort();
-        Index {
-            icons: sorted.iter().cloned().collect(),
-            sorted,
-            models: strings(&data["models"]),
-            families: strings(&data["families"]),
-            family_of: strings(&data["family_of"]),
-            heads: list(&data["heads"]).into_iter().collect(),
-            svg: strings(&data["svg"]),
-        }
-    })
-}
-
 /// "Claude-Opus-4.5" and "claude_opus_4_5" are one name.
 fn norm(name: &str) -> String {
-    name.to_lowercase()
-        .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
+    let mut out = String::with_capacity(name.len());
+    let mut need_dash = false;
+    for c in name.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            if need_dash && !out.is_empty() {
+                out.push('-');
+            }
+            need_dash = false;
+            out.push(c);
+        } else {
+            need_dash = true;
+        }
+    }
+    out
 }
 
 fn strip_digits(w: &str) -> &str {
@@ -173,33 +156,56 @@ fn has_letters(w: &str, n: usize) -> bool {
 }
 
 /// The icon of a family or maker word: "qwen3" is qwen, "x-ai" xai; *loose* also takes an icon named after it.
-fn brand(word: &str, ix: &Index, loose: bool) -> String {
+fn brand(word: &str, loose: bool) -> String {
     let word = norm(word);
-    let mut tries = vec![
-        word.clone(),
-        strip_digits(&word).to_string(),
-        word.replace('-', ""),
-        word.split('-').next().unwrap_or("").to_string(),
-    ];
-    let shorter: Vec<String> =
-        tries.iter().filter(|t| t.ends_with("ai") && t.len() > 4).map(|t| t[..t.len() - 2].to_string()).collect();
-    tries.extend(shorter);
-    let mut seen = HashSet::new();
-    for t in tries.into_iter().filter(|t| !t.is_empty()) {
-        if !seen.insert(t.clone()) {
-            continue;
+    let no_dash = word.replace('-', "");
+    let base_tries = [word.as_str(), strip_digits(&word), no_dash.as_str(), word.split('-').next().unwrap_or("")];
+    let mut tries: [&str; 8] = [""; 8];
+    let mut len = 0;
+    for t in base_tries {
+        if !t.is_empty() && !tries[..len].contains(&t) {
+            tries[len] = t;
+            len += 1;
         }
-        if ix.icons.contains(&format!("{t}-color")) {
-            return format!("{t}-color");
+    }
+    let base_len = len;
+    for i in 0..base_len {
+        let t = tries[i];
+        if t.ends_with("ai") && t.len() > 4 {
+            let s = &t[..t.len() - 2];
+            if !s.is_empty() && !tries[..len].contains(&s) {
+                tries[len] = s;
+                len += 1;
+            }
         }
-        if ix.icons.contains(&t) {
-            return t;
+    }
+    let mut colored = String::with_capacity(word.len() + 6);
+    for &t in &tries[..len] {
+        colored.clear();
+        colored.push_str(t);
+        colored.push_str("-color");
+        if has_icon(&colored) {
+            return colored;
+        }
+        if has_icon(t) {
+            return t.to_string();
         }
     }
     if loose && word.len() >= 4 {
-        let stem = word.replace('-', "");
-        let starts: Vec<&String> = ix.sorted.iter().filter(|i| i.starts_with(&stem)).collect();
-        if let Some(i) = starts.iter().find(|i| i.ends_with("-color")).or(starts.first()) {
+        let start = ICONS.partition_point(|&i| i < no_dash.as_str());
+        let mut first_match: Option<&str> = None;
+        for &i in &ICONS[start..] {
+            if !i.starts_with(no_dash.as_str()) {
+                break;
+            }
+            if i.ends_with("-color") {
+                return i.to_string();
+            }
+            if first_match.is_none() {
+                first_match = Some(i);
+            }
+        }
+        if let Some(i) = first_match {
             return i.to_string();
         }
     }
@@ -208,50 +214,70 @@ fn brand(word: &str, ix: &Index, loose: bool) -> String {
 
 /// The icon's name for a model's name, or "" when neither source knows it.
 pub fn icon_for(model: &str) -> String {
-    let ix = index();
-    if ix.icons.is_empty() || model.is_empty() {
+    if ICONS.is_empty() || model.is_empty() {
         return String::new();
     }
     let parts: Vec<&str> = model.split('/').collect();
     let hints: Vec<String> = parts[..parts.len() - 1].iter().map(|p| norm(p)).collect();
     let b = base(model);
     let words: Vec<&str> = b.split('-').collect();
-    let mut found: Option<(usize, String, String)> = None;
+    let mut found: Option<(usize, &str, &str)> = None;
+    let mut key = String::with_capacity(b.len());
     for i in 0..words.len() {
-        let name = words[i..].join("-");
-        if let Some(maker) = ix.models.get(&name) {
-            found = Some((i, maker.clone(), ix.family_of.get(&name).cloned().unwrap_or_default()));
+        key.clear();
+        for (k, w) in words[i..].iter().enumerate() {
+            if k > 0 {
+                key.push('-');
+            }
+            key.push_str(w);
+        }
+        if let Some(maker) = map_get(MODELS, &key) {
+            found = Some((i, maker, map_get(FAMILY_OF, &key).unwrap_or("")));
             break;
         }
         let top = words.len().min(i + 3);
-        if let Some(fam) = (i + 1..=top).rev().map(|j| words[i..j].join("-")).find(|f| ix.families.contains_key(f)) {
-            found = Some((i, ix.families[&fam].clone(), fam));
+        for j in (i + 1..=top).rev() {
+            key.clear();
+            for (k, w) in words[i..j].iter().enumerate() {
+                if k > 0 {
+                    key.push('-');
+                }
+                key.push_str(w);
+            }
+            if let Some(maker) = map_get(FAMILIES_MAP, &key) {
+                let fam = FAMILIES_MAP[FAMILIES_MAP.binary_search_by_key(&key.as_str(), |&(k, _)| k).unwrap()].0;
+                found = Some((i, maker, fam));
+                break;
+            }
+        }
+        if found.is_some() {
             break;
         }
     }
-    let named: Vec<&str> = words.iter().copied().filter(|w| ix.heads.contains(strip_digits(w))).collect();
+    let named: Vec<&str> = words.iter().copied().filter(|w| has_head(strip_digits(w))).collect();
     let Some((at, maker, family)) = found else {
         for w in named.iter().chain(words.iter()) {
             if has_letters(w, 3) {
-                let got = brand(w, ix, false);
+                let got = brand(w, false);
                 if !got.is_empty() {
                     return got;
                 }
             }
         }
-        return hints.iter().map(|h| brand(h, ix, false)).find(|g| !g.is_empty()).unwrap_or_default();
+        return hints.iter().map(|h| brand(h, false)).find(|g| !g.is_empty()).unwrap_or_default();
     };
-    let family_head = family.split('-').next().unwrap_or("").to_string();
-    let family_maker = ix.families.get(&family).cloned().unwrap_or_default();
-    let mut tries: Vec<(String, bool)> = vec![(words[at].to_string(), false)];
-    tries.extend(named.iter().map(|w| (w.to_string(), false)));
+    let family_head = family.split('-').next().unwrap_or("");
+    let family_maker = map_get(FAMILIES_MAP, family).unwrap_or("");
+    let mut tries: Vec<(&str, bool)> = Vec::with_capacity(4 + named.len() + hints.len());
+    tries.push((words[at], false));
+    tries.extend(named.iter().map(|&w| (w, false)));
     tries.push((family_head, false));
     tries.push((family_maker, true));
     tries.push((maker, true));
-    tries.extend(hints.iter().map(|h| (h.clone(), true)));
+    tries.extend(hints.iter().map(|h| (h.as_str(), true)));
     for (word, loose) in tries {
-        if !word.is_empty() && has_letters(&word, 2) {
-            let got = brand(&word, ix, loose);
+        if !word.is_empty() && has_letters(word, 2) {
+            let got = brand(word, loose);
             if !got.is_empty() {
                 return got;
             }
@@ -262,7 +288,7 @@ pub fn icon_for(model: &str) -> String {
 
 /// The bundled SVG of an icon. A name ending in "-color" keeps its colours; the others take the text's colour.
 pub fn svg(slug: &str) -> Option<&'static str> {
-    index().svg.get(slug).map(String::as_str)
+    map_get(SVGS, slug)
 }
 
 #[cfg(test)]

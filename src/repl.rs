@@ -1229,13 +1229,15 @@ impl Live {
             screen.draw(&tui::compose(&self.log, &frame, height))?;
             // while the model works what it prints is drawn as it comes; between turns only keys and notes change
             let wait = if playing {
-                Duration::from_secs_f64(1.0 / meter::REFRESH)
+                Some(Duration::from_secs_f64(1.0 / meter::REFRESH))
             } else if self.input.busy {
-                TICK
+                Some(TICK)
+            } else if self.repl.as_ref().is_some_and(|r| r.window_refresh.is_some()) {
+                Some(self.input.next_wake(now).map_or(IDLE, |w| w.min(IDLE)))
             } else {
-                self.input.next_wake(now).map_or(IDLE, |w| w.min(IDLE))
+                self.input.next_wake(now)
             };
-            let Some(key) = screen.key(Some(wait))? else { continue };
+            let Some(key) = screen.key(wait)? else { continue };
             // The worker can finish between drawing the frame and receiving a key. Handle it with
             // the returned session and draft, especially for Ctrl-D, Esc, and between-turn commands.
             if !self.collect() {
@@ -1246,7 +1248,16 @@ impl Live {
             }
             if key == tui::Key::Expand {
                 if let Some(repl) = self.repl.as_mut().filter(|r| r.hidden_steps > 0) {
+                    // Toggle expanded before replaying all hidden steps so we render once instead of twice.
+                    let expanded = self.log.flip_expanded();
                     repl.draw_conversation(false, true, true);
+                    let msg = if expanded {
+                        "Showing every command and its output · ctrl+o to fold"
+                    } else {
+                        "Commands folded · ctrl+o to show them"
+                    };
+                    self.input.flash(msg, Duration::from_secs(4), Instant::now());
+                    continue;
                 }
             }
             if self.input.navigate(&key, &self.log, Instant::now()) {
@@ -1320,8 +1331,12 @@ impl Live {
     fn activity(&self, width: usize) -> Vec<String> {
         let Some(t) = &self.turn else { return vec![] };
         let now = crate::util::now();
-        // a panic on the worker may have left it poisoned, until `recover` clears that: the screen reads it anyway
-        let mut r = self.renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        // Keep the UI loop responsive if the worker holds the renderer mutex (e.g. during syntax highlighting).
+        let mut r = match self.renderer.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return self.input.activity.clone(),
+        };
         let doing = tui::Doing {
             doing: if t.stopping { "Stopping".into() } else { r.doing(now) },
             elapsed: now - t.t0,
@@ -1652,7 +1667,7 @@ impl Live {
             .unwrap_or_default();
         drop(screen);
         let mut out = std::io::stdout();
-        let _ = out.write_all(tui::scrollback(&self.log.lines(), tui::SCROLLBACK_LINES).as_bytes());
+        let _ = out.write_all(self.log.scrollback(tui::SCROLLBACK_LINES).as_bytes());
         let _ = writeln!(out, "\x1b[2m{}\x1b[0m", render::clean(&goodbye));
         let _ = out.flush();
         0

@@ -147,31 +147,34 @@ pub fn projects(sessions: &[Info], saved: &WebProjects, cwd: Option<&Path>) -> V
     }
     let cwd = cwd.map(|c| c.to_string_lossy().into_owned());
     let mut fresh: Vec<String> = vec![];
+    let mut fresh_set: std::collections::HashSet<&str> = Default::default();
     for p in cwd.iter().chain(saved.added.iter().rev()) {
-        if !rows.contains_key(p) && !fresh.contains(p) && Path::new(p).is_dir() {
+        if !rows.contains_key(p) && fresh_set.insert(p.as_str()) && Path::new(p).is_dir() {
             fresh.push(p.clone());
         }
     }
+    let hidden: std::collections::HashSet<&str> = saved.hidden.iter().map(String::as_str).collect();
+    let fresh_known: std::collections::HashSet<String> = fresh.iter().cloned().collect();
     let shown: Vec<String> =
-        order.into_iter().chain(fresh).filter(|p| Some(p) == cwd.as_ref() || !saved.hidden.contains(p)).collect();
+        order.into_iter().chain(fresh).filter(|p| Some(p) == cwd.as_ref() || !hidden.contains(p.as_str())).collect();
     let names: Vec<String> = shown.iter().map(|p| folder_name(p)).collect();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(names.len());
+    for n in &names {
+        *counts.entry(n.as_str()).or_insert(0) += 1;
+    }
     shown
         .iter()
         .zip(&names)
         .map(|(p, n)| {
             // two folders of one name (~/a/proj, ~/b/proj): the folder above tells them apart
-            let twice = names.iter().filter(|x| *x == n).count() > 1;
+            let twice = counts.get(n.as_str()).copied().unwrap_or(0) > 1;
             let parent = Path::new(p).parent().and_then(|x| x.file_name()).map(|x| x.to_string_lossy().into_owned());
             let name = match parent {
                 Some(par) if twice && !par.is_empty() => format!("{par}/{n}"),
                 _ => n.clone(),
             };
-            Project {
-                path: Some(PathBuf::from(p)),
-                name,
-                sessions: rows.remove(p).unwrap_or_default(),
-                missing: !Path::new(p).is_dir(),
-            }
+            let missing = !fresh_known.contains(p) && !Path::new(p).is_dir();
+            Project { path: Some(PathBuf::from(p)), name, sessions: rows.remove(p).unwrap_or_default(), missing }
         })
         .collect()
 }
@@ -220,22 +223,33 @@ pub(crate) fn search<'a>(
 
 fn line_match(dir: &Path, needle: &str) -> Option<String> {
     use crate::{export, util::s};
-    let raw = std::fs::read_to_string(dir.join("log/journal.jsonl")).ok()?;
-    if !raw.to_lowercase().contains(needle) {
+    use std::io::{BufRead, BufReader};
+    let f = std::fs::File::open(dir.join("log/journal.jsonl")).ok()?;
+    let mut reader = BufReader::with_capacity(32 * 1024, f);
+    let mut line_buf = String::with_capacity(1024);
+    let mut any_hit = false;
+    loop {
+        line_buf.clear();
+        match reader.read_line(&mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if line_buf.to_lowercase().contains(needle) {
+                    any_hit = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !any_hit {
         return None;
     }
-    export::timeline(dir)
-        .iter()
-        .filter(|e| matches!(s(e, "kind"), "user" | "assistant"))
-        .flat_map(|e| s(e, "text").lines())
-        .map(str::trim)
-        .find_map(|line| {
-            let lower = line.to_lowercase();
-            let index = lower[..lower.find(needle)?].chars().count();
-            let mut snippet = if index > 40 { "…".to_string() } else { String::new() };
-            snippet.extend(line.chars().skip(index.saturating_sub(40)).take(80 + index.min(40)));
-            Some(snippet)
-        })
+    export::active_messages(dir).iter().flat_map(|e| s(e, "text").lines()).map(str::trim).find_map(|line| {
+        let lower = line.to_lowercase();
+        let index = lower[..lower.find(needle)?].chars().count();
+        let mut snippet = if index > 40 { "…".to_string() } else { String::new() };
+        snippet.extend(line.chars().skip(index.saturating_sub(40)).take(80 + index.min(40)));
+        Some(snippet)
+    })
 }
 
 /// Lift running rows before applying the per-project limit or folds. Leave pins and idle rows in their usual order.

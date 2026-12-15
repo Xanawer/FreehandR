@@ -5,7 +5,11 @@ use super::*;
 use crate::{mcp, process};
 pub(in crate::web) use flow::{new_worktree, summary, PullRequests};
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static SSH_REMOTE_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"^[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+:[A-Za-z0-9_./-]+$").unwrap());
 
 fn run(root: &Path, program: &str, args: &[&str], timeout: u64) -> Result<String> {
     let mut cmd = Command::new(program);
@@ -45,6 +49,12 @@ fn query(root: &Path, args: &[&str]) -> String {
 }
 
 fn root(cwd: &Path) -> Result<PathBuf> {
+    if let Some(found) = session::fast_git_root_no_env(cwd) {
+        return match found {
+            Some(path) if cwd.starts_with(&path) => Ok(path),
+            _ => Err(problem(409, "This folder is not a Git repository.")),
+        };
+    }
     let dir = git(cwd, &["rev-parse", "--show-toplevel"])?;
     let path = Path::new(dir.trim_end_matches('\n')).canonicalize()?;
     if !cwd.starts_with(&path) {
@@ -75,18 +85,85 @@ fn relative(root: &Path, raw: &str) -> Result<String> {
     Ok(if clean.as_os_str().is_empty() { ".".into() } else { clean.to_string_lossy().into_owned() })
 }
 
-fn porcelain(root: &Path) -> Result<Vec<Value>> {
-    let text = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=normal"])?;
-    let mut fields = text.split_terminator('\0');
-    let mut rows = vec![];
-    while let Some(row) = fields.next() {
-        let (Some(x), Some(y), Some(path)) = (row.get(..1), row.get(1..2), row.get(3..)) else {
-            continue;
-        };
-        let old = if matches!(x, "R" | "C") || matches!(y, "R" | "C") { fields.next() } else { None };
-        rows.push(json!({"index":x,"worktree":y,"path":path,"from":old}));
+struct StatusV2 {
+    files: Vec<Value>,
+    branch: String,
+    upstream: String,
+    ahead: u64,
+    behind: u64,
+    initial: bool,
+}
+
+fn porcelain_code(ch: u8) -> &'static str {
+    match ch {
+        b'.' => " ",
+        b'M' => "M",
+        b'T' => "T",
+        b'A' => "A",
+        b'D' => "D",
+        b'R' => "R",
+        b'C' => "C",
+        b'U' => "U",
+        _ => "?",
     }
-    Ok(rows)
+}
+
+fn status_v2(root: &Path) -> Result<StatusV2> {
+    let text = git(root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"])?;
+    let mut fields = text.split_terminator('\0');
+    let mut out = StatusV2 {
+        files: Vec::new(),
+        branch: String::new(),
+        upstream: String::new(),
+        ahead: 0,
+        behind: 0,
+        initial: false,
+    };
+    while let Some(row) = fields.next() {
+        if let Some(rest) = row.strip_prefix("# ") {
+            if rest == "branch.oid (initial)" {
+                out.initial = true;
+            } else if let Some(head) = rest.strip_prefix("branch.head ") {
+                if head != "(detached)" {
+                    out.branch = head.to_owned();
+                }
+            } else if let Some(up) = rest.strip_prefix("branch.upstream ") {
+                out.upstream = up.to_owned();
+            } else if let Some(ab) = rest.strip_prefix("branch.ab ") {
+                let mut parts = ab.split_whitespace();
+                out.ahead = parts.next().and_then(|s| s.strip_prefix('+')).and_then(|s| s.parse().ok()).unwrap_or(0);
+                out.behind = parts.next().and_then(|s| s.strip_prefix('-')).and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
+        } else if let Some(path) = row.strip_prefix("? ") {
+            out.files.push(json!({"index":"?","worktree":"?","path":path,"from":Value::Null}));
+        } else if row.starts_with("1 ") {
+            let mut parts = row.splitn(9, ' ');
+            let _ = parts.next();
+            let xy = parts.next().unwrap_or("..").as_bytes();
+            let Some(path) = parts.nth(6) else { continue };
+            let x = porcelain_code(*xy.first().unwrap_or(&b'.'));
+            let y = porcelain_code(*xy.get(1).unwrap_or(&b'.'));
+            out.files.push(json!({"index":x,"worktree":y,"path":path,"from":Value::Null}));
+        } else if row.starts_with("2 ") {
+            let mut parts = row.splitn(10, ' ');
+            let _ = parts.next();
+            let xy = parts.next().unwrap_or("..").as_bytes();
+            let Some(path) = parts.nth(7) else { continue };
+            let old = fields.next();
+            let x = porcelain_code(*xy.first().unwrap_or(&b'.'));
+            let y = porcelain_code(*xy.get(1).unwrap_or(&b'.'));
+            out.files.push(json!({"index":x,"worktree":y,"path":path,"from":old}));
+        } else if row.starts_with("u ") {
+            let mut parts = row.splitn(11, ' ');
+            let _ = parts.next();
+            let xy = parts.next().unwrap_or("..").as_bytes();
+            let Some(path) = parts.nth(8) else { continue };
+            let x = porcelain_code(*xy.first().unwrap_or(&b'.'));
+            let y = porcelain_code(*xy.get(1).unwrap_or(&b'.'));
+            out.files.push(json!({"index":x,"worktree":y,"path":path,"from":Value::Null}));
+        }
+    }
+    Ok(out)
 }
 
 fn worktrees(root: &Path) -> Result<Vec<Value>> {
@@ -105,30 +182,19 @@ fn worktrees(root: &Path) -> Result<Vec<Value>> {
     Ok(trees)
 }
 
-fn counts(root: &Path) -> (String, u64, u64) {
-    let upstream = query(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
-    if upstream.is_empty() {
-        return (upstream, 0, 0);
-    }
-    let out = query(root, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]);
-    let mut counts = out.split_whitespace().map(|s| s.parse().unwrap_or(0));
-    (upstream, counts.next().unwrap_or_default(), counts.next().unwrap_or_default())
-}
-
 fn status(root: &Path) -> Result<Value> {
-    let files = porcelain(root)?;
+    let st = status_v2(root)?;
     let branches = git(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
     let log = if branches.is_empty() {
         String::new()
     } else {
         git(root, &["log", "-30", "--format=%h%x09%an%x09%ar%x09%s"])?
     };
-    let (upstream, ahead, behind) = counts(root);
     let remotes = git(root, &["remote"])?;
     let stashes = git(root, &["stash", "list"])?;
-    Ok(json!({"root":root,"branch":query(root,&["branch","--show-current"]),
-        "branches":branches.lines().collect::<Vec<_>>(),"log":log,"files":files,
-        "upstream":upstream,"ahead":ahead,"behind":behind,"worktrees":worktrees(root)?,
+    Ok(json!({"root":root,"branch":st.branch,
+        "branches":branches.lines().collect::<Vec<_>>(),"log":log,"files":st.files,
+        "upstream":st.upstream,"ahead":st.ahead,"behind":st.behind,"worktrees":worktrees(root)?,
         "remotes":remotes.lines().collect::<Vec<_>>(),"stashes":stashes.lines().collect::<Vec<_>>()}))
 }
 
@@ -239,7 +305,7 @@ fn remote(root: &Path, d: &Value, add: bool) -> Result<String> {
     let url = s(d, "url");
     if url.starts_with("https://") {
         endpoint(url)?;
-    } else if !regex::Regex::new(r"^[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+:[A-Za-z0-9_./-]+$").unwrap().is_match(url) {
+    } else if !SSH_REMOTE_RE.is_match(url) {
         return Err(problem(400, "Use an HTTPS or user@host:repository Git URL."));
     }
     git(root, &["remote", "add", name, url])

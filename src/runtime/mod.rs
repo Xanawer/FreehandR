@@ -12,5 +12,8 @@ mod persistent;
 pub mod pricing;
 pub mod progress;
 pub mod providers;
+mod rtk;
 pub mod shellenv;
+pub(crate) mod telemetry;
+pub(crate) mod tuning;
 mod wsclient;

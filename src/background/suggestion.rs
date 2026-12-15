@@ -95,7 +95,7 @@ pub(crate) fn launch(
     publish: impl FnOnce(&Arc<Shared>, Option<String>) + Send + 'static,
 ) -> io::Result<()> {
     let size = journal_size(dir);
-    let text = context(&control::history(dir));
+    let text = context(&crate::export::active_messages(dir));
     if size != journal_size(dir) || turn_id(dir) != turn || !enabled(dir) {
         return Err(io::Error::other("The conversation changed."));
     }

@@ -136,15 +136,52 @@ pub(crate) fn expand_except(cwd: &Path, text: &str, project: bool, reserved: Opt
     if !name_ok(&name) {
         return None;
     }
-    let args = rest.trim();
-    let command = available_except(cwd, project, reserved).into_iter().find(|c| c.name == name)?;
-    let template = match command.kind {
-        "builtin" => BUILTIN.iter().find(|c| c.0 == name)?.2.to_string(),
-        "skill" => {
-            format!("Use the \x60{name}\x60 skill: read {} first and follow it.\n\n$ARGUMENTS", command.path.display())
-        }
-        _ => body(&read(&command.path, u64::MAX)?),
+    let is_reserved = match reserved {
+        Some(names) => names.contains(&name.as_str()),
+        None => crate::repl::HELP.iter().any(|(n, _)| n.trim_start_matches('/') == name),
     };
+    if is_reserved {
+        return None;
+    }
+    let args = rest.trim();
+    // Precedence (highest first): file commands (later dir wins) > skills > builtins.
+    let mut template: Option<String> = None;
+    for root in command_dirs(&auth::home(), cwd, project).into_iter().rev() {
+        let exact = root.join(format!("{name}.md"));
+        if let Some(text) = read(&exact, u64::MAX) {
+            template = Some(body(&text));
+            break;
+        }
+        // Fallback for case-differing filenames on case-sensitive filesystems.
+        if let Ok(dir) = fs::read_dir(&root) {
+            let mut matched: Vec<PathBuf> = dir
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension().is_some_and(|x| x == "md")
+                        && p.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&name))
+                })
+                .collect();
+            matched.sort();
+            if let Some(path) = matched.last() {
+                if let Some(text) = read(path, u64::MAX) {
+                    template = Some(body(&text));
+                    break;
+                }
+            }
+        }
+    }
+    if template.is_none() {
+        if let Some(skill) =
+            session::skills(cwd, project).into_iter().rev().find(|s| s.name.eq_ignore_ascii_case(&name))
+        {
+            template = Some(format!(
+                "Use the \x60{name}\x60 skill: read {} first and follow it.\n\n$ARGUMENTS",
+                skill.path.display()
+            ));
+        }
+    }
+    let template = template.or_else(|| BUILTIN.iter().find(|c| c.0 == name).map(|c| c.2.to_string()))?;
     let expanded = if template.contains("$ARGUMENTS") {
         template.replace("$ARGUMENTS", args)
     } else if !args.is_empty() {

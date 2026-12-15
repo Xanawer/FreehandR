@@ -26,14 +26,20 @@ pub(super) fn listing(root: &Path, raw: &str) -> Result<Value> {
     }
     let mut rows = vec![];
     for entry in fs::read_dir(&dir)?.flatten() {
-        let path = entry.path();
-        if entry.file_name() == ".git" || !path.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
+        let name = entry.file_name();
+        if name == ".git" {
             continue;
         }
-        let Ok(m) = path.metadata() else { continue };
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        let symlink = ft.is_symlink();
+        if symlink && !path.canonicalize().is_ok_and(|p| p.starts_with(&root)) {
+            continue;
+        }
+        let Ok(m) = (if symlink { path.metadata() } else { entry.metadata() }) else { continue };
         let modified = m.modified().unwrap_or(UNIX_EPOCH).duration_since(UNIX_EPOCH).unwrap_or_default();
-        rows.push(json!({"name":entry.file_name().to_string_lossy(),"path":path,"directory":m.is_dir(),
-            "bytes":m.len(),"modified":util::float(modified.as_secs_f64()),"symlink":path.is_symlink()}));
+        rows.push(json!({"name":name.to_string_lossy(),"path":path,"directory":m.is_dir(),
+            "bytes":m.len(),"modified":util::float(modified.as_secs_f64()),"symlink":symlink}));
     }
     rows.sort_by_cached_key(|v| (v["directory"] != true, s(v, "name").to_lowercase()));
     rows.truncate(2000);

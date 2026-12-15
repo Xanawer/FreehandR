@@ -21,7 +21,7 @@ pub(super) struct Output {
 impl Output {
     pub(super) fn send(&self, msg: &Value) {
         if !self.gone.load(Ordering::Acquire) {
-            let _ = self.messages.send(pyjson::to_string(msg, pyjson::UNICODE) + "\n");
+            let _ = self.messages.send(pyjson::to_string_with_newline(msg, pyjson::UNICODE));
         }
     }
 }
@@ -37,13 +37,13 @@ fn write_all(messages: mpsc::Receiver<String>, gone: &AtomicBool) -> io::Result<
             if Instant::now() >= deadline || gone.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            if !ready(&stdout, PollFlags::POLLOUT)? {
-                continue;
-            }
             match rustix::io::write(&stdout, bytes) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => bytes = &bytes[n..],
-                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::AGAIN) => {
+                    let _ = ready(&stdout, PollFlags::POLLOUT)?;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -74,10 +74,14 @@ fn read(server: &mut Server, gone: &AtomicBool) {
                 server.error(-32600, "ACP message exceeds 16 MiB.");
                 return;
             }
-            frame.extend_from_slice(body);
-            if body.len() < part.len() {
-                server.receive(&frame);
-                frame.clear();
+            if frame.is_empty() && body.len() < part.len() {
+                server.receive(body);
+            } else {
+                frame.extend_from_slice(body);
+                if body.len() < part.len() {
+                    server.receive(&frame);
+                    frame.clear();
+                }
             }
         }
     }

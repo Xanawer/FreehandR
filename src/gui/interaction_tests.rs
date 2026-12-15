@@ -185,6 +185,42 @@ fn settings_grows_after_rename_and_when_the_window_grows() {
 }
 
 #[test]
+fn token_savings_switches_save_only_the_clicked_choice() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    app.tuning = tuning::Tuning::load().unwrap();
+    app.dialog = Some(Dialog::Settings);
+    let mut draw = |ui: &mut Ui| app.dialogs(ui, &theme::palette(true));
+    for _ in 0..3 {
+        frame(&ctx, 1200., vec![], &mut draw);
+    }
+    for (label, choice, expected) in [
+        ("RTK", "On", (true, false, true)),
+        ("PXPipe", "On", (true, true, true)),
+        ("Local telemetry", "Off", (true, true, false)),
+        ("RTK", "Off", (false, true, false)),
+        ("PXPipe", "Off", (false, false, false)),
+        ("Local telemetry", "On", (false, false, true)),
+    ] {
+        let out = frame(&ctx, 1200., vec![], &mut draw);
+        let row = text(&out, label).center();
+        let target = out
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else { return None };
+                let center = t.visual_bounding_rect().center();
+                (t.galley.text() == choice && (center.y - row.y).abs() < 20.).then_some(center)
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            frame(&ctx, 1200., pointer(target, pressed), &mut draw);
+        }
+        let saved = tuning::Tuning::load().unwrap();
+        assert_eq!((saved.rtk, saved.pxpipe, saved.telemetry), expected, "{label} {choice}");
+    }
+}
+
+#[test]
 fn controls_with_the_same_choices_receive_independent_clicks() {
     let ctx = context();
     let mut values = [String::from("off"), String::from("off")];
@@ -649,4 +685,51 @@ fn a_desktop_chat_cannot_set_a_default_for_a_different_connection() {
     assert_eq!(session::load_settings(), current);
     app.new_conversation(None, &ctx);
     assert!(app.model_preferences.picker(&app.model_source(), &app.chat().cfg).can_set_default);
+}
+
+#[test]
+fn token_savings_proof_is_private_until_clicked() {
+    use crate::runtime::calltrace::{self, Trace};
+    use crate::runtime::telemetry::{proof::Anchor, Outcome, Sample, Savings};
+    use serde_json::json;
+    let Some((ctx, _app)) = test_app() else { return };
+    let dir = auth::home().join("sessions/fixture");
+    let log = dir.join("log/outputs/t001_c1.txt");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let original = "fixture contents";
+    std::fs::write(&log, format!("$ find fixture\n{original}\n")).unwrap();
+    let shown = format!("fixture\n[RTK · full output: {}]", log.display());
+    let request = json!({"input":[{"type":"function_call_output","output":format!("{shown}\n[exit 0, 0.0s]")}]});
+    Trace::new(&calltrace::trace_dir(&dir)).request(request.as_object().unwrap(), "input", 1, &[]);
+    let mut sample = Sample::new(&dir, "rtk");
+    sample.anchor = Anchor::result(&log, 40000, &format!("{original}\n"), &shown);
+    let mut counts = Savings::default();
+    counts.measure(original, &shown);
+    sample.record(Outcome::Compressed(counts));
+    let mut panel = tuning_stats::Panel::default();
+    let mut draw = |events| frame(&ctx, 950., events, |ui| panel.show(ui, Some(&dir), &theme::palette(true)));
+    let visible = |out: &FullOutput, label: &str| {
+        out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()==label))
+    };
+    let mut out = draw(vec![]);
+    for (click, next, private) in [
+        ("Verify this chat", "View proof", false),
+        ("View proof", "Hide proof", true),
+        ("Hide proof", "View proof", false),
+    ] {
+        let pos = text(&out, click).center();
+        for pressed in [true, false] {
+            draw(pointer(pos, pressed));
+        }
+        let start = std::time::Instant::now();
+        loop {
+            out = draw(vec![]);
+            if visible(&out, next) {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 5, "missing {next}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(visible(&out, original), private);
+    }
 }

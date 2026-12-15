@@ -1,7 +1,7 @@
 //! Project file completion and the contents behind the input box's paste and image placeholders.
 
 use crate::process::capture;
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -9,10 +9,28 @@ use std::time::{Duration, Instant};
 const MAX_FILES: usize = 20_000;
 const SKIP: &[&str] = &["node_modules", "venv", "__pycache__", "dist", "build", "target"];
 
+struct Entry {
+    path: String,
+    lower: String,
+    base_start: usize,
+    char_len: usize,
+    is_dir: bool,
+}
+
+impl Entry {
+    fn new(path: String) -> Self {
+        let is_dir = path.ends_with('/');
+        let char_len = if path.is_ascii() { path.len() } else { path.chars().count() };
+        let lower = path.trim_end_matches('/').to_lowercase();
+        let base_start = lower.rfind('/').map_or(0, |i| i + 1);
+        Self { path, lower, base_start, char_len, is_dir }
+    }
+}
+
 pub struct FileIndex {
     root: PathBuf,
     loaded: Option<Instant>,
-    paths: Vec<String>,
+    entries: Vec<Entry>,
 }
 
 fn generated(path: &str) -> bool {
@@ -26,7 +44,7 @@ fn generated(path: &str) -> bool {
 
 impl FileIndex {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.to_owned(), loaded: None, paths: Vec::new() }
+        Self { root: root.to_owned(), loaded: None, entries: Vec::new() }
     }
 
     pub(crate) fn scan(&self) -> Vec<String> {
@@ -71,22 +89,59 @@ impl FileIndex {
         files
     }
 
-    /// File and directory paths ranked by path prefix, basename prefix, basename, path and finally subsequence.
-    pub fn matches(&mut self, query: &str) -> Vec<(String, String)> {
-        if self.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
-            self.paths = self.scan();
-            let dirs: BTreeSet<_> =
-                self.paths.iter().flat_map(|p| p.match_indices('/').map(|(i, _)| p[..=i].to_owned())).collect();
-            self.paths.extend(dirs);
+    /// File paths only for web `@` completion, ranked by basename match, basename prefix, and length.
+    pub(crate) fn web_matches(&mut self, query: &str) -> Vec<String> {
+        if self.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+            let files = self.scan();
+            self.entries = files.into_iter().map(Entry::new).collect();
             self.loaded = Some(Instant::now());
         }
         let q = query.to_lowercase();
-        let mut scored: Vec<_> = self
-            .paths
+        let mut hits: Vec<(bool, bool, usize, usize)> = self
+            .entries
             .iter()
-            .filter_map(|path| {
-                let p = path.trim_end_matches('/').to_lowercase();
-                let base = p.rsplit('/').next().unwrap_or_default();
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                if e.is_dir || !e.lower.contains(&q) {
+                    return None;
+                }
+                let base = &e.lower[e.base_start..];
+                Some((!base.contains(&q), !base.starts_with(&q), e.char_len, idx))
+            })
+            .collect();
+        let keep = hits.len().min(30);
+        if hits.len() > 30 {
+            hits.select_nth_unstable(30);
+            hits.truncate(30);
+        }
+        hits[..keep].sort_unstable();
+        hits.into_iter().map(|(_, _, _, idx)| self.entries[idx].path.clone()).collect()
+    }
+
+    /// File and directory paths ranked by path prefix, basename prefix, basename, path and finally subsequence.
+    pub fn matches(&mut self, query: &str) -> Vec<(String, String)> {
+        if self.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+            let files = self.scan();
+            let mut dirs_seen: HashSet<&str> = HashSet::new();
+            for p in &files {
+                for (i, _) in p.match_indices('/') {
+                    dirs_seen.insert(&p[..=i]);
+                }
+            }
+            let dir_strings: Vec<String> = dirs_seen.into_iter().map(str::to_owned).collect();
+            let mut entries = Vec::with_capacity(files.len() + dir_strings.len());
+            entries.extend(files.into_iter().map(Entry::new));
+            entries.extend(dir_strings.into_iter().map(Entry::new));
+            self.entries = entries;
+            self.loaded = Some(Instant::now());
+        }
+        let q = query.to_lowercase();
+        let mut scored: Vec<(u8, usize, &str, bool)> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let p = e.lower.as_str();
+                let base = &p[e.base_start..];
                 let rank = if p.starts_with(&q) {
                     0
                 } else if base.starts_with(&q) {
@@ -102,18 +157,15 @@ impl FileIndex {
                     }
                     4
                 };
-                Some((rank, path.chars().count(), path))
+                Some((rank, e.char_len, e.path.as_str(), e.is_dir))
             })
             .collect();
-        scored.sort_unstable();
-        scored
-            .into_iter()
-            .take(30)
-            .map(|(_, _, p)| {
-                let about = if p.ends_with('/') { "folder" } else { "" };
-                (p.clone(), about.into())
-            })
-            .collect()
+        if scored.len() > 30 {
+            scored.select_nth_unstable_by(30, |a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+            scored.truncate(30);
+        }
+        scored.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        scored.into_iter().map(|(_, _, p, is_dir)| (p.to_owned(), if is_dir { "folder" } else { "" }.into())).collect()
     }
 }
 

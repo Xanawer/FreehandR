@@ -168,9 +168,15 @@ pub fn install_fonts(ctx: &egui::Context) {
         Arc::new(data)
     };
     let mut defs = FontDefinitions::default();
-    let proportional = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let monospace = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    let mut proportional = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut monospace = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     let sans = read("/System/Library/Fonts/SFNS.ttf");
+    if sans.is_some() {
+        // SF Pro covers Latin/UI text; drop bundled Ubuntu-Light to save startup parse and memory.
+        proportional.retain(|n| n != "Ubuntu-Light");
+        monospace.retain(|n| n != "Ubuntu-Light");
+        defs.font_data.remove("Ubuntu-Light");
+    }
     for (name, family, w) in
         [("sf-400", FontFamily::Proportional, 400.0), ("sf-500", medium(), 500.0), ("sf-600", semibold(), 600.0)]
     {
@@ -182,6 +188,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         defs.families.insert(family, list);
     }
     if let Some(bytes) = read("/System/Library/Fonts/SFNSMono.ttf") {
+        monospace.retain(|n| n != "Hack");
+        for list in defs.families.values_mut() {
+            list.retain(|n| n != "Hack");
+        }
+        defs.font_data.remove("Hack");
         defs.font_data.insert("sf-mono".into(), weight(&bytes, 400.0, false));
         defs.families.insert(FontFamily::Monospace, [vec!["sf-mono".to_string()], monospace].concat());
     }

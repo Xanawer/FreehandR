@@ -5,16 +5,21 @@ use crate::{pyjson, runtime::auth};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const KEYS: &[&str] = &["folded", "next", "theme", "sidebar", "drawer", "codeWrap", "wide", "noside"];
+
+type CachedDb = (PathBuf, u64, Connection);
+static DB: OnceLock<Mutex<Option<CachedDb>>> = OnceLock::new();
 
 fn db_error(_: rusqlite::Error) -> Error {
     Error::new(500, "Could not access Freehand's saved UI state.")
 }
 
-fn connect() -> Result<Connection> {
+fn open_db() -> Result<(PathBuf, u64, Connection)> {
     let root = auth::home();
     fs::DirBuilder::new().mode(0o700).recursive(true).create(&root)?;
     let path = root.join("workbench.sqlite3");
@@ -26,26 +31,45 @@ fn connect() -> Result<Connection> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let ino = file.metadata()?.ino();
     let db = Connection::open(&path).map_err(db_error)?;
     db.busy_timeout(Duration::from_secs(10)).map_err(db_error)?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS ui (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        "PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=NORMAL;
+        PRAGMA temp_store=MEMORY;
+        CREATE TABLE IF NOT EXISTS ui (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS revisions (key TEXT, client TEXT, seq INTEGER, PRIMARY KEY (key, client));",
     )
     .map_err(db_error)?;
-    Ok(db)
+    Ok((path, ino, db))
+}
+
+fn with_db<T>(f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    let lock = DB.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = auth::home().join("workbench.sqlite3");
+    let same = guard
+        .as_ref()
+        .is_some_and(|(p, ino, _)| p == &path && fs::symlink_metadata(&path).is_ok_and(|m| m.ino() == *ino));
+    if !same {
+        *guard = Some(open_db()?);
+    }
+    f(&mut guard.as_mut().unwrap().2)
 }
 
 pub(super) fn read() -> Result<Value> {
-    let db = connect()?;
-    let mut statement = db.prepare("SELECT key,value FROM ui").map_err(db_error)?;
-    let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(db_error)?;
-    let mut out = json!({});
-    for entry in rows {
-        let (key, value) = entry.map_err(db_error)?;
-        out[key] = Value::String(value);
-    }
-    Ok(out)
+    with_db(|db| {
+        let mut statement = db.prepare_cached("SELECT key,value FROM ui").map_err(db_error)?;
+        let rows =
+            statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(db_error)?;
+        let mut out = json!({});
+        for entry in rows {
+            let (key, value) = entry.map_err(db_error)?;
+            out[key] = Value::String(value);
+        }
+        Ok(out)
+    })
 }
 
 fn newer(db: &Transaction<'_>, key: &str, client: &str, seq: i64) -> Result<bool> {
@@ -77,52 +101,55 @@ pub(super) fn patch(data: &Value) -> Result<Value> {
     if client.chars().count() > 80 || seq < 0 {
         return Err(invalid());
     }
-    let mut db = connect()?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-    for (key, value) in changes {
-        if key.chars().count() > 200 || !(key.starts_with("freehand.") || KEYS.contains(&key.as_str())) {
-            return Err(Error::bad("Unknown UI state key."));
-        }
-        let invalid = || Error::bad("UI state is too large or invalid.");
-        let saved = if let Some(map) = value.as_object() {
-            let current: Option<String> =
-                tx.query_row("SELECT value FROM ui WHERE key=?", [key], |r| r.get(0)).optional().map_err(db_error)?;
-            let mut merged = current
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .filter(Value::is_object)
-                .unwrap_or_else(|| json!({}));
-            for (name, item) in map {
-                if !newer(&tx, &format!("{key}\x1f{name}"), client, seq)? {
-                    continue;
-                }
-                if item.is_null() {
-                    merged.as_object_mut().unwrap().remove(name);
-                } else {
-                    merged[name] = item.clone();
-                }
+    with_db(|db| {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        for (key, value) in changes {
+            if key.chars().count() > 200 || !(key.starts_with("freehand.") || KEYS.contains(&key.as_str())) {
+                return Err(Error::bad("Unknown UI state key."));
             }
-            pyjson::to_string(&merged, pyjson::UNICODE)
-        } else if !newer(&tx, key, client, seq)? {
-            continue;
-        } else if value.is_null() {
-            tx.execute("DELETE FROM ui WHERE key=?", [key]).map_err(db_error)?;
-            continue;
-        } else {
-            value.as_str().ok_or_else(invalid)?.to_owned()
-        };
-        if saved.len() > 48_000_000 {
-            return Err(invalid());
+            let invalid = || Error::bad("UI state is too large or invalid.");
+            let saved = if let Some(map) = value.as_object() {
+                let current: Option<String> = tx
+                    .query_row("SELECT value FROM ui WHERE key=?", [key], |r| r.get(0))
+                    .optional()
+                    .map_err(db_error)?;
+                let mut merged = current
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                for (name, item) in map {
+                    if !newer(&tx, &format!("{key}\x1f{name}"), client, seq)? {
+                        continue;
+                    }
+                    if item.is_null() {
+                        merged.as_object_mut().unwrap().remove(name);
+                    } else {
+                        merged[name] = item.clone();
+                    }
+                }
+                pyjson::to_string(&merged, pyjson::UNICODE)
+            } else if !newer(&tx, key, client, seq)? {
+                continue;
+            } else if value.is_null() {
+                tx.execute("DELETE FROM ui WHERE key=?", [key]).map_err(db_error)?;
+                continue;
+            } else {
+                value.as_str().ok_or_else(invalid)?.to_owned()
+            };
+            if saved.len() > 48_000_000 {
+                return Err(invalid());
+            }
+            tx.execute("INSERT OR REPLACE INTO ui VALUES(?,?)", params![key, saved]).map_err(db_error)?;
         }
-        tx.execute("INSERT OR REPLACE INTO ui VALUES(?,?)", params![key, saved]).map_err(db_error)?;
-    }
-    let size: i64 = tx
-        .query_row("SELECT COALESCE(SUM(length(CAST(value AS BLOB))),0) FROM ui", [], |r| r.get(0))
-        .map_err(db_error)?;
-    if size > 96_000_000 {
-        return Err(Error::bad("Saved drafts exceed 96 MB. Remove some attachments before saving more."));
-    }
-    tx.commit().map_err(db_error)?;
-    Ok(json!({"ok":true}))
+        let size: i64 = tx
+            .query_row("SELECT COALESCE(SUM(length(CAST(value AS BLOB))),0) FROM ui", [], |r| r.get(0))
+            .map_err(db_error)?;
+        if size > 96_000_000 {
+            return Err(Error::bad("Saved drafts exceed 96 MB. Remove some attachments before saving more."));
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(json!({"ok":true}))
+    })
 }
 
 /// Activity shares the browser's review times. Reading just this key avoids loading all the saved drafts.
@@ -135,15 +162,14 @@ fn seen(db: &Connection) -> Result<serde_json::Map<String, Value>> {
 }
 
 pub(super) fn read_seen() -> Result<serde_json::Map<String, Value>> {
-    seen(&connect()?)
+    with_db(|db| seen(db))
 }
 
 #[cfg(feature = "gui")]
 pub(crate) fn update_seen(
     update: impl FnOnce(&mut serde_json::Map<String, Value>),
 ) -> std::result::Result<serde_json::Map<String, Value>, String> {
-    let run = || -> Result<_> { update_seen_in(&mut connect()?, update) };
-    run().map_err(|_| "Could not save conversation review times.".into())
+    with_db(|db| update_seen_in(db, update)).map_err(|_| "Could not save conversation review times.".into())
 }
 
 #[cfg(feature = "gui")]

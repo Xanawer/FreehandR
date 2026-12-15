@@ -36,11 +36,10 @@ impl Hub {
         if !mcp::valid_name(sid) || self.closing.load(Ordering::Acquire) {
             return Err(Error::missing());
         }
-        let dir = session::sessions_dir().join(sid);
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(c) = sessions.get(sid) {
+        if let Some(c) = self.sessions.lock().unwrap().get(sid) {
             return Ok(c.clone());
         }
+        let dir = session::sessions_dir().join(sid);
         if dir.is_symlink()
             || dir.join(".state").is_symlink()
             || dir.join("session.json").is_symlink()
@@ -50,9 +49,9 @@ impl Hub {
         }
         let info = session::info(&dir).ok_or_else(|| Error::new(404, "No such session."))?;
         let cwd = info.cwd().map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
-        let c = Conversation::open(dir, cwd)?;
-        sessions.insert(sid.to_string(), c.clone());
-        Ok(c)
+        let opened = Conversation::open(dir, cwd)?;
+        let mut sessions = self.sessions.lock().unwrap();
+        Ok(sessions.entry(sid.to_string()).or_insert(opened).clone())
     }
 
     fn create(&self, d: &Value) -> Result<Value> {
@@ -109,14 +108,12 @@ impl Hub {
 
     fn files(&self, q: &Value) -> Result<Value> {
         let Some(cwd) = self.location(q)? else { return Ok(json!({"files":[]})) };
-        let mut names = inputs::FileIndex::new(&cwd).scan();
-        let query = s(q, "q").to_lowercase();
-        names.retain(|n| n.to_lowercase().contains(&query));
-        names.sort_by_cached_key(|n| {
-            let name = n.rsplit('/').next().unwrap_or("").to_lowercase();
-            (!name.contains(&query), !name.starts_with(&query), n.chars().count())
-        });
-        names.truncate(30);
+        let mut cache = self.file_indexes.lock().unwrap();
+        if !cache.contains_key(&cwd) && cache.len() >= 32 {
+            cache.clear();
+        }
+        let index = cache.entry(cwd.clone()).or_insert_with(|| inputs::FileIndex::new(&cwd));
+        let names = index.web_matches(s(q, "q"));
         Ok(json!({"files":names}))
     }
 
