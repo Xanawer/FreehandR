@@ -18,6 +18,8 @@ pub struct Palette {
     pub ink: Color32,
     pub soft: Color32,
     pub muted: Color32,
+    /// Small text on the page, composer and sidebar, including the selected row.
+    pub secondary: Color32,
     pub faint: Color32,
     pub hair: Color32,
     pub hover: Color32,
@@ -56,6 +58,7 @@ pub fn palette(dark: bool) -> Palette {
             ink: hex(0xededef),
             soft: hex(0xc9c9cf),
             muted: hex(0x9b9ba4),
+            secondary: hex(0xa1a1aa),
             faint: hex(0x6b6b75),
             hair: hex(0x27272d),
             hover: rgba(255, 255, 255, 0.06),
@@ -83,6 +86,7 @@ pub fn palette(dark: bool) -> Palette {
             ink: hex(0x18181b),
             soft: hex(0x3f3f46),
             muted: hex(0x71717a),
+            secondary: hex(0x60606b),
             faint: hex(0xa1a1aa),
             hair: hex(0xe4e4e7),
             hover: rgba(24, 24, 27, 0.05),
@@ -134,6 +138,10 @@ pub fn font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
+pub fn secondary_font() -> FontId {
+    font(13.0)
+}
+
 pub fn font_medium(size: f32) -> FontId {
     FontId::new(size, medium())
 }
@@ -160,9 +168,15 @@ pub fn install_fonts(ctx: &egui::Context) {
         Arc::new(data)
     };
     let mut defs = FontDefinitions::default();
-    let proportional = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let monospace = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    let mut proportional = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut monospace = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     let sans = read("/System/Library/Fonts/SFNS.ttf");
+    if sans.is_some() {
+        // SF Pro covers Latin/UI text; drop bundled Ubuntu-Light to save startup parse and memory.
+        proportional.retain(|n| n != "Ubuntu-Light");
+        monospace.retain(|n| n != "Ubuntu-Light");
+        defs.font_data.remove("Ubuntu-Light");
+    }
     for (name, family, w) in
         [("sf-400", FontFamily::Proportional, 400.0), ("sf-500", medium(), 500.0), ("sf-600", semibold(), 600.0)]
     {
@@ -174,6 +188,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         defs.families.insert(family, list);
     }
     if let Some(bytes) = read("/System/Library/Fonts/SFNSMono.ttf") {
+        monospace.retain(|n| n != "Hack");
+        for list in defs.families.values_mut() {
+            list.retain(|n| n != "Hack");
+        }
+        defs.font_data.remove("Hack");
         defs.font_data.insert("sf-mono".into(), weight(&bytes, 400.0, false));
         defs.families.insert(FontFamily::Monospace, [vec!["sf-mono".to_string()], monospace].concat());
     }

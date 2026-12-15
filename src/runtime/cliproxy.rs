@@ -19,7 +19,10 @@ pub fn gateway() -> Value {
 }
 
 pub fn active(cfg: &Obj) -> bool {
-    cfg.get("gateway").is_some_and(|g| g["api_key_env"] == ENV && *g == gateway())
+    let Some(Value::Object(g)) = cfg.get("gateway") else { return false };
+    g.len() == 2
+        && g.get("api_key_env").and_then(Value::as_str) == Some(ENV)
+        && g.get("api_base").and_then(Value::as_str) == Some(base().as_str())
 }
 
 /// Never export the file's contents to the shell or cache them across key rotation.
@@ -50,56 +53,4 @@ pub fn request_key(cfg: &Obj) -> Result<String, String> {
         return Err("CLIProxy client keys can only be used with the configured local listener.".into());
     }
     credential().map(|(key, _)| key)
-}
-
-/// Opt in by linking ~/.freehand/rtk to the installed RTK executable. Do not search a project's PATH.
-pub(super) fn rtk_command(cfg: &Obj, cmd: &str) -> Option<String> {
-    if !active(cfg) || super::auth::home() != util::home_dir().join(".freehand") {
-        return None;
-    }
-    wrap_rtk(&super::auth::home().join("rtk"), cmd)
-}
-
-fn wrap_rtk(bin: &std::path::Path, cmd: &str) -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
-    // Only filter a standalone display command. Never feed compact output to a pipe, file, or another command.
-    if cmd.contains(['|', '&', ';', '<', '>', '`', '$', '(', ')', '\n', '\r', '\\']) {
-        return None;
-    }
-    let mut words = cmd.split_ascii_whitespace();
-    match (words.next()?, words.next()) {
-        ("ls" | "rg" | "grep" | "tree" | "wc", _)
-        | ("git", Some("status" | "diff" | "log" | "show"))
-        | ("cargo", Some("check" | "build" | "test" | "clippy")) => {}
-        _ => return None,
-    }
-    let meta = bin.metadata().ok()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-        return None;
-    }
-    let path = shlex::try_quote(bin.to_str()?).ok()?;
-    Some(format!("{path} {cmd}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rtk_only_wraps_supported_standalone_commands_when_installed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bin = tmp.path().join("my rtk");
-        assert!(wrap_rtk(&bin, "ls").is_none());
-        std::os::unix::fs::symlink("/bin/echo", &bin).unwrap();
-        for cmd in ["git status", "ls -la", "cargo test --lib", "rg 'a b' src"] {
-            let wrapped = wrap_rtk(&bin, cmd).unwrap();
-            let args = shlex::split(&wrapped).unwrap();
-            assert_eq!(args[0], bin.to_str().unwrap());
-            assert_eq!(args[1..], shlex::split(cmd).unwrap());
-        }
-        for cmd in ["git add .", "rtk ls", "ls | head", "ls >file", "ls && pwd", "ls\npwd", "ls $(pwd)", "sleep 1"] {
-            assert!(wrap_rtk(&bin, cmd).is_none());
-        }
-        assert!(rtk_command(&Obj::new(), "git status").is_none());
-    }
 }

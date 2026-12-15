@@ -20,7 +20,8 @@ pub(crate) struct Timeline {
 }
 impl Timeline {
     pub fn read(dir: &Path) -> Self {
-        let shown = control::history(dir).into_iter().filter(|e| e["type"] == "user" && e["queued"] != true).collect();
+        let shown =
+            export::active_messages(dir).into_iter().filter(|e| e["type"] == "user" && e["queued"] != true).collect();
         Self { shown, records: snapshots::entries(&dir.join("messages.json")) }
     }
     fn at(&self, n: usize) -> Option<usize> {

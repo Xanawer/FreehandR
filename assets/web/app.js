@@ -133,14 +133,16 @@ const readResponse = async (response) => {
   return data;
 };
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const headers = { ...window.freehandAuthHeaders() };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const options = body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) };
+  if (signal) options.signal = signal;
   let response;
   try {
     response = await fetch(path, options);
-  } catch {                                           // the browser's "Failed to fetch" says nothing to act on
+  } catch (err) {                                     // the browser's "Failed to fetch" says nothing to act on
+    if (err?.name === "AbortError") throw err;
     throw Object.assign(new Error(GONE), { code: "gone" });
   }
   return readResponse(response);
@@ -241,7 +243,24 @@ const cap = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
 // A popover shares the browser's top layer with modal dialogs; z-index alone cannot put a notice above them.
 const toastHost = $("toasts");
-let toastObserver = null;
+let toastObserver = null, toastObserving = false;
+function syncToastObserver() {
+  const need = toastHost.childElementCount > 0;
+  if (need && !toastObserving) {
+    if (!toastObserver) {
+      toastObserver = new MutationObserver((records) => {
+        if (records.some((r) => r.target === toastHost || r.target instanceof HTMLDialogElement
+          || [...r.addedNodes, ...r.removedNodes].some((n) => n instanceof HTMLDialogElement))) placeToasts();
+      });
+    }
+    toastObserver.observe(document.body, { childList: true, subtree: true, attributes: true,
+      attributeFilter: ["open"] });
+    toastObserving = true;
+  } else if (!need && toastObserving) {
+    toastObserver.disconnect();
+    toastObserving = false;
+  }
+}
 function placeToasts() {
   const host = toastHost;
   const parent = host.childElementCount
@@ -254,6 +273,7 @@ function placeToasts() {
   }
   // Keeping the host inside the active dialog also keeps Undo buttons out of the modal's inert subtree.
   if (popover && host.childElementCount && !host.matches(":popover-open")) host.showPopover();
+  syncToastObserver();
 }
 
 // *mark* "done": a finished session's notice, led by the same check as its notification
@@ -283,14 +303,6 @@ function toast(text, action = null, mark = null) {
     button.type = "button";
     button.addEventListener("click", () => { pause(); node.remove(); action[1](); });
     node.append(button);
-  }
-  if (!toastObserver) {
-    toastObserver = new MutationObserver((records) => {
-      if (records.some((r) => r.target === host || r.target instanceof HTMLDialogElement
-        || [...r.addedNodes, ...r.removedNodes].some((n) => n instanceof HTMLDialogElement))) placeToasts();
-    });
-    toastObserver.observe(document.body, { childList: true, subtree: true, attributes: true,
-      attributeFilter: ["open"] });
   }
   host.append(node);
   placeToasts();
@@ -743,13 +755,15 @@ function followScroll() {
 
 function add(node, where) {
   if (!node.dataset.seq) node.dataset.seq = String(view.seq = (view.seq || 0) + 1);   // the order things came in
-  const stick = nearBottom();
+  const stick = !view.replaying && nearBottom();
   const parent = where || log;
   // while the model works its line stays last, at the foot of the turn: what comes in goes in above it
   const line = parent === log ? view.working || (log.lastElementChild?.matches(".turn.live") ? log.lastElementChild
     : null) : null;
   if (line && line !== node) log.insertBefore(node, line); else parent.appendChild(node);
-  if (stick) toBottom(); else syncLatest();
+  if (!view.replaying) {
+    if (stick) toBottom(); else syncLatest();
+  }
   return node;
 }
 
@@ -931,6 +945,7 @@ function addTool(name, args) {
 }
 
 function endTool(tool, data) {
+  if (tool.frame) { cancelAnimationFrame(tool.frame); tool.frame = 0; }
   tool.box.classList.remove("running");
   const stopped = data.status === "stopped";
   tool.box.classList.toggle("stopped", stopped);
@@ -1811,11 +1826,17 @@ function showEvent(ev) {
       break;
     case "tool_output":
       if (view.tool) {
-        const output = view.tool.output;
-        const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 24;
-        view.tool.live = (view.tool.live + ev.delta).slice(-6000);
-        output.textContent = view.tool.live;
-        if (follow) output.scrollTop = output.scrollHeight;
+        const tool = view.tool;
+        tool.live = (tool.live + ev.delta).slice(-6000);
+        if (!tool.frame) {
+          tool.frame = requestAnimationFrame(() => {
+            tool.frame = 0;
+            const output = tool.output;
+            const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 24;
+            output.textContent = tool.live;
+            if (follow) output.scrollTop = output.scrollHeight;
+          });
+        }
       }
       break;
     case "tool_end":
@@ -2055,10 +2076,23 @@ function renderMarkdown(node, text) {
   const scrolls = old.map((block) => block.querySelector("pre").scrollLeft);
   content.querySelectorAll(".code").forEach((block, i) => {
     const previous = old[i];
-    if (!previous) return;
+    if (!previous) {
+      const code = block.querySelector("code");
+      if (code) block._codeHtml = code.innerHTML;
+      block._lang = block.querySelector(".code-bar > span")?.textContent || "";
+      return;
+    }
     const code = previous.querySelector("code"), next = block.querySelector("code");
-    if (code.innerHTML !== next.innerHTML) code.innerHTML = next.innerHTML;
-    previous.querySelector(".code-bar > span").textContent = block.querySelector(".code-bar > span").textContent;
+    const nextHtml = next.innerHTML;
+    if (previous._codeHtml !== nextHtml) {
+      code.innerHTML = nextHtml;
+      previous._codeHtml = nextHtml;
+    }
+    const nextLang = block.querySelector(".code-bar > span").textContent;
+    if (previous._lang !== nextLang) {
+      previous.querySelector(".code-bar > span").textContent = nextLang;
+      previous._lang = nextLang;
+    }
     block.replaceWith(previous);
   });
   const images = new Map();
@@ -2460,7 +2494,7 @@ function commandPalette() {
           if (item.line) { button.classList.add("hit"); main.append(name, hitLine(item.line, q)); }
           button.append(main, el("small", "", item.detail), el("kbd", item.hint ? "" : "enter", item.hint || "↵"));
           button.addEventListener("click", () => run(item));
-          button.addEventListener("pointermove", () => { at = i; mark(); });
+          button.addEventListener("pointermove", () => { if (at === i) return; at = i; mark(); });
           results.append(button);
         }
       }
@@ -2553,12 +2587,18 @@ function initPanelResize() {
     });
     panel.append(handle);
   }
-  let reading = null;
-  log.addEventListener("scroll", () => { reading = readingPosition(); }, { passive: true });
-  log.addEventListener("load", () => restoreReading(reading), true);
+  let reading = null, readingTimer = 0;
+  const captureReading = () => { readingTimer = 0; reading = readingPosition(); };
+  log.addEventListener("scroll", () => {
+    reading = null;
+    clearTimeout(readingTimer);
+    readingTimer = setTimeout(captureReading, 150);
+  }, { passive: true });
+  log.addEventListener("load", () => { if (reading) restoreReading(reading); }, true);
   log.addEventListener("click", (event) => {
     const summary = event.target.closest("summary");
     if (summary) {
+      clearTimeout(readingTimer);
       const before = readingPosition(), fold = summary.parentElement;
       requestAnimationFrame(() => {
         restoreReading(before); reading = readingPosition();
@@ -2569,7 +2609,7 @@ function initPanelResize() {
       });
     }
   }, true);
-  const resized = new ResizeObserver(() => { restoreReading(reading); reading = readingPosition(); });
+  const resized = new ResizeObserver(() => { if (reading) restoreReading(reading); reading = readingPosition(); });
   resized.observe(log);
 }
 
@@ -2881,15 +2921,23 @@ const SHOWN = 6;                                      // leave room for both con
 // Which sessions the person has seen finished, kept in this browser: a session that ends while they are elsewhere
 // gets a green dot until they open it. One met for the first time counts as seen as it is.
 const seen = (() => { try { return JSON.parse(localStorage.getItem("freehand.seen") || "{}"); } catch { return {}; } })();
-function markSeen(id, at) {
-  seen[id] = Math.max(seen[id] || 0, at || Date.now() / 1000);
+let seenDirty = false;
+function flushSeen() {
+  seenDirty = false;
   try { localStorage.setItem("freehand.seen", JSON.stringify(seen)); } catch { /* private mode: in memory only */ }
+}
+function markSeen(id, at) {
+  const prev = seen[id];
+  const next = Math.max(prev || 0, at || Date.now() / 1000);
+  if (prev === next) return;
+  seen[id] = next;
+  if (!seenDirty) { seenDirty = true; queueMicrotask(flushSeen); }
 }
 
 // Undoing "Mark reviewed" in Activity: the time it was seen goes back to what it was (0, never, makes it unread).
 function unmarkSeen(id, at) {
   seen[id] = at || 0;
-  try { localStorage.setItem("freehand.seen", JSON.stringify(seen)); } catch { /* private mode: in memory only */ }
+  flushSeen();
 }
 
 // what sessionRow is about to show: a session met for the first time, or open in sight, counts as seen
@@ -3469,19 +3517,21 @@ for (const images of Object.values(draftImages)) {
   for (const image of images) image.url = `data:image/${/\.png$/i.test(image.name) ? "png" : "jpeg"};base64,${image.data}`;
 }
 const draftKey = () => view.session || `new:${view.cwd || ""}`;
-let draftTimer = 0;
+let draftTimer = 0, draftImagesDirty = false, draftFilesDirty = false;
 const draftsTouched = new Set();                      // only these are this tab's to write: another tab has its own
 function saveDrafts() {
   clearTimeout(draftTimer);
   try {
-    const stored = JSON.parse(localStorage.getItem("freehand.drafts") || "{}");
-    for (const key of draftsTouched) { if (key in drafts) stored[key] = drafts[key]; else delete stored[key]; }
-    draftsTouched.clear();
-    const keys = Object.keys(stored);
-    for (const key of keys.slice(0, Math.max(0, keys.length - 40))) delete stored[key];   // bounded
-    localStorage.setItem("freehand.drafts", JSON.stringify(stored));
-    keep("freehand.draftImages", draftImages);
-    keep("freehand.draftFiles", draftFiles);
+    if (draftsTouched.size) {
+      const stored = JSON.parse(localStorage.getItem("freehand.drafts") || "{}");
+      for (const key of draftsTouched) { if (key in drafts) stored[key] = drafts[key]; else delete stored[key]; }
+      draftsTouched.clear();
+      const keys = Object.keys(stored);
+      for (const key of keys.slice(0, Math.max(0, keys.length - 40))) delete stored[key];   // bounded
+      localStorage.setItem("freehand.drafts", JSON.stringify(stored));
+    }
+    if (draftImagesDirty) { draftImagesDirty = false; keep("freehand.draftImages", draftImages); }
+    if (draftFilesDirty) { draftFilesDirty = false; keep("freehand.draftFiles", draftFiles); }
   } catch { /* full or private */ }
 }
 addEventListener("storage", (event) => {               // typed in another tab: known here, for a switch to it
@@ -3502,10 +3552,12 @@ function keepDraft() {
   const key = draftKey(), had = hasDraft(key);
   if ((drafts[key] || "") !== input.value) draftsTouched.add(key);
   if (input.value) drafts[key] = input.value; else delete drafts[key];
-  if (view.images.length || pendingAttachments().some((r) => r.image)) draftImages[key] = view.images;
-  else delete draftImages[key];
-  if (view.files.length || pendingAttachments().some((r) => !r.image)) draftFiles[key] = view.files;
-  else delete draftFiles[key];
+  const hasImgs = view.images.length || pendingAttachments().some((r) => r.image);
+  if (hasImgs) { draftImages[key] = view.images; draftImagesDirty = true; }
+  else if (key in draftImages) { delete draftImages[key]; draftImagesDirty = true; }
+  const hasFiles = view.files.length || pendingAttachments().some((r) => !r.image);
+  if (hasFiles) { draftFiles[key] = view.files; draftFilesDirty = true; }
+  else if (key in draftFiles) { delete draftFiles[key]; draftFilesDirty = true; }
   clearTimeout(draftTimer);
   draftTimer = setTimeout(saveDrafts, 300);
   // the first character typed, or the last one taken out, moves the session in the sidebar and puts its pen on or off
@@ -4289,8 +4341,11 @@ function showPopup(items, pick) {
   popup.querySelector(".on")?.scrollIntoView({ block: "nearest" });
 }
 
+let fileSuggestTimer = 0, fileSuggestAbort = null;
 function hidePopup() {
   fileQuery += 1;
+  clearTimeout(fileSuggestTimer);
+  if (fileSuggestAbort) { fileSuggestAbort.abort(); fileSuggestAbort = null; }
   fileSuggestPending = false;
   $("popup").hidden = true;
   view.popupItems = [];
@@ -4299,6 +4354,8 @@ function hidePopup() {
 
 async function suggest() {
   const mine = ++fileQuery, draft = draftKey();
+  clearTimeout(fileSuggestTimer);
+  if (fileSuggestAbort) { fileSuggestAbort.abort(); fileSuggestAbort = null; }
   fileSuggestPending = false;
   const before = input.value.slice(0, input.selectionStart);
   if (/^\/[\w-]*$/.test(before)) {
@@ -4325,8 +4382,18 @@ async function suggest() {
   const workdir = view.state?.cwd || view.cwd;
   if (mention && workdir) {
     fileSuggestPending = true;
-    const { files } = await api(`/api/files?cwd=${encodeURIComponent(workdir)}&q=${encodeURIComponent(mention[2])}`)
-      .catch(() => ({ files: [] }));
+    if (mention[2].length > 0) {
+      await new Promise((resolve) => { fileSuggestTimer = setTimeout(resolve, 60); });
+      if (mine !== fileQuery) return;
+    }
+    const ctrl = new AbortController();
+    fileSuggestAbort = ctrl;
+    const { files } = await api(
+      `/api/files?cwd=${encodeURIComponent(workdir)}&q=${encodeURIComponent(mention[2])}`,
+      undefined,
+      ctrl.signal,
+    ).catch(() => ({ files: [] }));
+    if (fileSuggestAbort === ctrl) fileSuggestAbort = null;
     if (mine !== fileQuery) return;
     fileSuggestPending = false;
     if (draft !== draftKey() || document.activeElement !== input
@@ -5451,7 +5518,7 @@ function brandTile(names, initial) {
 // the brand of a service as the icon catalog names it: ChatGPT is OpenAI's, Anthropic shows Claude's spark (what
 // people know it by), a mainland endpoint its maker's
 // Kimi's coloured mark has a black K lost on a dark page: Moonshot's one-colour mark takes the text's colour
-const serviceBrand = (id) => ({ chatgpt: "openai", codex: "openai", claude: "claude", anthropic: "claude", kimi: "moonshot", "kimi-cn": "moonshot",
+const serviceBrand = (id) => ({ chatgpt: "openai", codex: "openai", claude: "claude", "claude-code": "claude", anthropic: "claude", kimi: "moonshot", "kimi-cn": "moonshot",
   vertex: "vertexai" })[id]
   || String(id || "").replace(/-cn$/, "");
 // a service's tile: its brand, with the service named on it for styles that want it
@@ -5711,6 +5778,24 @@ async function openSettings(tab = null, adding = null) {
             else draw();
           }, "Notify when a reply is ready")));
         if (notifyNote) pane.append(el("p", "lede warn", notifyNote));
+        if (data.tuning) {
+          pane.append(el("h3", "", "Token savings · FreehandR only"));
+          for (const [key, label, detail] of [
+            ["rtk", "RTK", "Shorten large, successful command results. Full output stays in the session log."],
+            ["pxpipe", "PXPipe", "Shorten Bash timing and exit lines for GPT-6.3 Astra and GPT-6.2 Sol on ChatGPT or "
+              + "CLIProxy. The local helper receives numbers and the model name, not prompts."],
+            ["telemetry", "Local telemetry", "Show 30 days of helper counts in Usage. No command text, prompts or "
+              + "uploads. Turning this off stops new counts without deleting history."],
+          ]) {
+            const control = toggle(v[key], async (on) => {
+              control.disabled = true;
+              if (!await set(key, on)) control.setAttribute("aria-checked", String(v[key]));
+              control.disabled = false;
+              if (alive()) pane.querySelector(`.switch[aria-label="${label}"]`)?.focus();
+            }, label);
+            pane.append(card(label, data.tuning[key] ? `${data.tuning[key]}. ${detail}` : detail, control));
+          }
+        }
         const limits = el("div", "settings-more");
         pane.append(limits);
         window.freehandWorkbench?.render("limits", limits);
@@ -6310,7 +6395,9 @@ function showMatch() {
   const marks = window.CSS && CSS.highlights;
   const here = finder.ranges[finder.at];
   if (marks) {
-    marks.set("find", new Highlight(...finder.ranges));
+    const all = new Highlight();
+    for (let i = 0, limit = Math.min(finder.ranges.length, 5000); i < limit; i++) all.add(finder.ranges[i]);
+    marks.set("find", all);
     if (here) marks.set("find-here", new Highlight(here)); else marks.delete("find-here");
   }
   $("findcount").textContent = !$("findtext").value ? "" : here ? `${finder.at + 1} of ${finder.ranges.length}`

@@ -80,7 +80,8 @@ pub(super) fn validate(values: &Obj) -> Result<()> {
             "gateway" => gateway(v)?,
             "provider" => require(PROVIDERS.contains(&text), "Unknown provider.")?,
             "auth" => require(
-                matches!(text, "auto" | "chatgpt" | "codex" | "claude" | "api_key" | "google" | "none"),
+                matches!(text, "auto" | "chatgpt" | "api_key" | "google" | "none")
+                    || auth::oauth::OAuth::from_id(text).is_some(),
                 "Unknown authentication method.",
             )?,
             "api_key_env" => require(variable(text), "Choose the environment variable containing the API key.")?,

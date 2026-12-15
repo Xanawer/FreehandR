@@ -148,8 +148,8 @@ fn git(dir: &Path) -> Command {
     cmd
 }
 
-fn run(command: &mut Command) -> Result<Output> {
-    let output = capture(command, &[], TIMEOUT, LIMIT + 1).map_err(|e| match e.kind() {
+fn run_with_input(command: &mut Command, input: &[u8]) -> Result<Output> {
+    let output = capture(command, input, TIMEOUT, LIMIT + 1).map_err(|e| match e.kind() {
         io::ErrorKind::TimedOut => Error::Timeout,
         io::ErrorKind::NotFound if command.get_current_dir().is_some_and(Path::is_dir) => {
             Error::Disabled("git is not installed".into())
@@ -160,6 +160,10 @@ fn run(command: &mut Command) -> Result<Output> {
         return Err(Error::Failed("snapshot output is too large".into()));
     }
     Ok(output)
+}
+
+fn run(command: &mut Command) -> Result<Output> {
+    run_with_input(command, &[])
 }
 
 fn git_text(out: Output) -> Result<String> {
@@ -307,6 +311,18 @@ impl Snapshots {
         Ok(())
     }
 
+    /// Fast read of `<git_dir>/HEAD` + loose ref to skip spawning `git rev-parse HEAD` after every commit.
+    fn read_head_oid(&self) -> Option<String> {
+        let head = fs::read_to_string(self.git_dir.join("HEAD")).ok()?;
+        let head = head.trim();
+        let oid = if let Some(ref_path) = head.strip_prefix("ref: ") {
+            fs::read_to_string(self.git_dir.join(ref_path)).ok()?.trim().to_owned()
+        } else {
+            head.to_owned()
+        };
+        check_id(&oid).ok().map(|()| oid)
+    }
+
     fn commit(&self, message: &str) -> Result<String> {
         if !self.git_dir.join("HEAD").is_file() {
             self.init()?;
@@ -352,8 +368,14 @@ impl Snapshots {
         }
         git_text(run(&mut add)?)?;
         self.git(&["commit", "-q", "--allow-empty", "--no-verify", "-m", &message.replace('\0', "")])?;
-        let id = self.git(&["rev-parse", "HEAD"])?.trim().to_owned();
-        check_id(&id)?;
+        let id = match self.read_head_oid() {
+            Some(oid) => oid,
+            None => {
+                let oid = self.git(&["rev-parse", "HEAD"])?.trim().to_owned();
+                check_id(&oid)?;
+                oid
+            }
+        };
         Ok(id)
     }
 
@@ -437,6 +459,9 @@ impl Snapshots {
 
     fn diff_locked(&self, id: &str, to: &str, max_chars: usize, paths: &[String]) -> Result<Value> {
         let status: BTreeMap<_, _> = self.pairs(id, to, paths)?.into_iter().map(|(s, p)| (p, s)).collect();
+        if status.is_empty() {
+            return Ok(json!({"commit":id,"to":to,"files":[],"patch":"","cut":false}));
+        }
         let get = |args: &[&str]| {
             let mut cmd = self.cmd();
             cmd.args(["diff", "--no-renames", "--no-ext-diff", "--no-textconv"]).args(args).args([id, to, "--"]);

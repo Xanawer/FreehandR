@@ -93,7 +93,11 @@ impl Groups {
 
     fn codex(&mut self, path: &Path, id: &str) {
         let (mut calls, mut model, mut total) = (0, "None".to_owned(), Value::Null);
-        for event in lines(path) {
+        scan_jsonl(path, |raw| {
+            if !has_bytes(raw, b"turn_context") && !has_bytes(raw, b"token_count") {
+                return;
+            }
+            let Ok(event) = serde_json::from_slice::<Value>(raw) else { return };
             let payload = &event["payload"];
             if event["type"] == "turn_context" && !s(payload, "model").is_empty() {
                 model = s(payload, "model").to_string();
@@ -106,7 +110,7 @@ impl Groups {
                     total = payload["info"]["total_token_usage"].clone();
                 }
             }
-        }
+        });
         if total.is_object() {
             let n = |k: &str| total[k].as_u64().unwrap_or_default();
             self.add(
@@ -127,11 +131,21 @@ impl Groups {
 
     fn claude(&mut self, path: &Path, id: &str) {
         let mut seen = HashSet::new();
-        for event in lines(path) {
+        scan_jsonl(path, |raw| {
+            if !has_bytes(raw, b"\"assistant\"") || !has_bytes(raw, b"\"usage\"") {
+                return;
+            }
+            let Ok(event) = serde_json::from_slice::<Value>(raw) else { return };
+            if event["type"] != "assistant" {
+                return;
+            }
             let msg = &event["message"];
+            if !util::truthy(msg.get("usage")) {
+                return;
+            }
             let key = (msg["id"].clone(), event["requestId"].clone());
-            if event["type"] != "assistant" || !util::truthy(msg.get("usage")) || !seen.insert(key) {
-                continue;
+            if !seen.insert(key) {
+                return;
             }
             let n = |k: &str| msg["usage"][k].as_u64().unwrap_or_default();
             let cached = n("cache_read_input_tokens");
@@ -143,7 +157,7 @@ impl Groups {
                 id,
                 Usage { calls: 1, input, cached, written, output: n("output_tokens"), cost: None },
             );
-        }
+        });
     }
 
     fn external(&mut self, root: PathBuf, codex: bool, since: f64) {
@@ -174,11 +188,21 @@ impl Groups {
     }
 }
 
-fn lines(path: &Path) -> impl Iterator<Item = Value> {
-    fs::File::open(path)
-        .into_iter()
-        .flat_map(|file| BufReader::new(file).split(b'\n').map_while(Result::ok))
-        .filter_map(|b| serde_json::from_slice(&b).ok())
+fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn scan_jsonl(path: &Path, mut on_line: impl FnMut(&[u8])) {
+    let Ok(file) = fs::File::open(path) else { return };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => on_line(&buf),
+        }
+    }
 }
 
 fn dollars(value: f64) -> String {

@@ -163,6 +163,32 @@ from other apps. These connections use the provider's own endpoint, never a gate
 Access depends on your account and the provider's OAuth permissions. `freehand logout codex` and
 `freehand logout claude` remove the local sign-in. To revoke access, use the provider's account settings.
 
+### Use an installed Claude Code instead
+
+Choose **Use Claude Code OAuth** in `/login`, or **Claude Code OAuth** in the native app or Workbench under the
+sign-in options above. This is separate from **Claude OAuth**. The `claude` executable handles sign-in, refresh,
+model discovery and requests. FreehandR still runs the tools and keeps the conversation.
+
+```sh
+freehand login claude-code --default    # use the installed Claude Code for new sessions
+freehand models --provider claude-code  # list its models without sending a prompt
+freehand --provider claude-code         # use it for one session
+freehand logout claude-code             # disconnect locally, without logging out of Claude Code
+```
+
+For another installation, set `FREEHAND_CLAUDE_BIN` to its absolute path when linking. If you use a separate
+`CLAUDE_CONFIG_DIR`, set its absolute path at the same time. For example:
+
+```sh
+FREEHAND_CLAUDE_BIN=/opt/homebrew/bin/claude freehand login claude-code --no-browser
+```
+
+FreehandR saves the paths, not Claude Code's tokens. Link again to change installations. Without `--no-browser`,
+a local login starts `claude auth login --claudeai` if needed. Over SSH or with `--no-browser`, sign in with
+Claude Code first. Use a current Claude Code with a Claude.ai subscription, not Console billing or a gateway.
+Requests count toward your Claude Code usage. Each model turn starts the CLI in print mode with its built-in tools
+and session persistence disabled. FreehandR removes the private temporary history when the request ends.
+
 ### Local CLIProxy pool
 
 With CLIProxyAPI running on this computer, use its client key and live model list without pasting a key:
@@ -282,6 +308,109 @@ Suggested next questions in the desktop and browser use a separate request when 
 `"next_question": true`. `freehand models --sync` fetches model metadata. `freehand check`
 runs a live provider test that can incur charges. `freehand stats` and `freehand doctor` work offline.
 `freehand gc --dry-run` previews cleanup.
+
+### RTK and PXPipe
+
+Choose **Settings → Token savings** in the Mac app or **Settings → General → Token savings** in the browser
+and Workbench. From the terminal:
+
+```sh
+freehand tuning                        # show helper detection, switches and recording status
+freehand tuning --rtk on               # change just RTK
+freehand tuning --pxpipe on            # change just PXPipe
+freehand tuning --rtk off --pxpipe off # turn both off
+```
+
+Both are **off by default**, even if an earlier build found a helper automatically. The switches apply to
+subsequent calls across FreehandR sessions. FreehandR saves them in `~/.freehand/freehandr-tuning.json`,
+not the shared `config.json`. It doesn't install hooks, start a proxy or change other clients. If a helper
+is missing, fails or returns an invalid result, FreehandR uses its normal output.
+
+- **RTK** needs a local `rtk` with `pipe --filter` support. Link it at `~/.freehand/rtk` or install it in
+  `~/.local/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or `/usr/bin`. FreehandR runs the
+  original Bash command once. For large, successful results from supported searches, file listings, Git
+  diffs and test runs, it passes the output to RTK locally. The model gets a summary and the path to the
+  full log only if that saves at least 10% of the character budget. Failed commands keep their diagnostics.
+- **PXPipe** needs the FreehandR v5 receipt adapter at `~/.pxpipe/freehandr/receipts-v5.sock`, not just
+  the regular PXPipe HTTP server. On GPT-6.3 Astra and GPT-6.2 Sol through ChatGPT sign-in or CLIProxy, it
+  shortens Bash result lines such as `[exit 0, 0.2s]` to `[200ms exit 0]` in outgoing requests only. The
+  local adapter receives the model name, exit codes, durations and usage counts, never prompts, command
+  text, output or credentials. The saved transcript keeps the original timing lines.
+
+With a separate `FREEHAND_HOME`, FreehandR checks only `rtk` and `receipts-v5.sock` inside that directory.
+
+#### Check token savings
+
+Open **Settings → Usage → Token savings** in the browser or Workbench, or **Settings → Token savings**
+in the Mac app. Choose today, 7 days, 30 days or the current chat (30 days). Refresh to see new activity.
+These counters cover all services, independently of the service and billing period selected in Usage.
+
+```sh
+freehand tuning doctor                            # check enabled helpers with sample data, no model call
+freehand tuning stats                             # last 7 local calendar days, including today
+freehand tuning stats --days 1 --json             # today's counts, reasons and timestamps
+freehand tuning stats --session ID --days 30      # use an ID or unique prefix from freehand sessions
+freehand tuning --telemetry off                   # pause recording; keep helpers and earlier counts
+freehand tuning --telemetry on                    # resume recording
+freehand tuning clear --yes                       # erase local helper history for all sessions
+```
+
+**Active** means a compression succeeded in the last 24 hours within the selected period. **Degraded**
+means the latest helper attempt failed; **unavailable** means the binary or socket wasn't found. An
+**idle** helper might simply have had no suitable input. Expand **Activity and reasons** to see skips,
+unchanged results and failures. Timeouts are a subset of failures. Mean helper time excludes the Bash
+command and model request. The doctor's synthetic checks don't count as usage.
+
+RTK and PXPipe measure standalone text with the bundled `o200k_base` vocabulary. Nothing downloads at
+runtime. This gives a consistent comparison across services, not necessarily the tokenizer your provider uses.
+
+- **RTK** counts each shortened result once. The baseline is the text after FreehandR’s usual truncation.
+  The new count includes the link to the full log. A negative saving means the shorter text used more tokens.
+  Older four-characters-per-token estimates appear separately, outside the measured total.
+- **PXPipe** counts edited Bash timing lines on completed requests confirmed by the adapter. A later
+  request may repeat the same lines. The fast count for this fixed format is checked with the full tokenizer
+  when you verify a chat.
+
+Don't add these figures or subtract them from billed usage. They do not measure whole-session savings,
+answer quality, caching effects or money saved.
+
+##### Verify a conversation
+
+Open a saved conversation and choose **Verify this chat** under Token savings. This switches the view to
+that conversation’s last 30 days. **View proof** reveals local excerpts that may contain private output;
+**Hide proof** hides them. The first 20 batches have previews (one timing line per PXPipe batch). Counts
+use the full text. **Export counts** saves only the numerical report and fixed labels.
+
+```sh
+freehand sessions                                      # find a session ID
+freehand tuning verify --session ID                    # check the last 30 days, without displaying output
+freehand tuning verify --session ID --show             # include private excerpts on this terminal only
+freehand tuning verify --session ID --export proof.json # create a new counts-only file
+freehand tuning verify --session ID --check proof.json  # compare with a fresh local recount
+```
+
+`--json` prints the report. `--days N` selects 1–30 local calendar days. Use the same period for `--check`.
+An export is a snapshot: new activity, expiring records or an edited report can make the comparison fail.
+It contains per-request numbers, not session IDs, timestamps, commands, paths, hashes or excerpts. A recipient
+can check the arithmetic; reproducing the recount requires the original local evidence. It is not a signed receipt.
+
+**Verified** means the recorded compression totals match a fresh recount and the saved requests rebuild
+against their trace hashes. RTK checks the original log and finds the summary in a request. PXPipe rebuilds
+the original timing line from the recorded exit code and duration and checks the edited line in the completed
+request. Provider input, where available, is for the **whole request** and can appear on several rows for the
+same request. It is not the amount saved. No shell command is rerun and no model or helper is called.
+
+Only a fully verified CLI check exits successfully. Missing, altered, oversized or pre-index evidence cannot
+be fully verified. This includes summaries not yet sent in a request. Verification checks local consistency,
+not whether the server received a request or whether every event was recorded.
+
+Local recording defaults to on **for enabled helpers only**. FreehandR doesn't upload these statistics.
+`$FREEHAND_HOME/freehandr-tuning.sqlite3` stores daily counts, sizes, timings, outcome categories and
+timestamps under a hashed chat ID. For successful reductions it also stores numeric references, output
+limits, content hashes and numeric receipt data. It never copies the prompt, command, output, path or
+credential into the database. Records older than 30 local calendar days are pruned on the next write.
+Busy or unavailable storage can miss a count; the chat continues. Pausing or clearing these records does
+not delete the original session logs, request traces, exported reports or the helpers’ own logs.
 
 ### Conversation titles
 

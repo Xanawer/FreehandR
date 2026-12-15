@@ -1377,6 +1377,49 @@ fn cliproxy_preset_checks_the_local_pool_without_pasting_or_saving_a_key() {
 }
 
 #[test]
+fn claude_code_web_login_uses_the_host_cli_and_keeps_its_profile_private() {
+    let (tmp, cwd, home, mut cmd) = sandbox();
+    let adapter = home.join("private-installation");
+    std::fs::write(
+        &adapter,
+        r#"#!/bin/sh
+[ "$*" = 'auth status --json' ] || exit 2
+echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"private-metadata"}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    cmd.env("FREEHAND_CLAUDE_BIN", &adapter);
+    let app = App::launch(tmp, cwd, home, cmd);
+    let service = json!({"service":"claude-code"});
+    let mut data = app.ok("/api/login", service.clone());
+    let end = Instant::now() + Duration::from_secs(5);
+    while data["signin"]["done"] != true {
+        assert!(data["signin"]["error"].is_null() && Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(20));
+        data = app.get("/api/settings");
+    }
+    assert_eq!(data["signin"]["service"], "claude-code");
+    assert!(data["signin"]["url"].is_null() && data["signin"]["code"].is_null());
+    let overview = app.get("/api/workbench/connections");
+    let preset = overview["presets"].as_array().unwrap().iter().find(|p| p["id"] == "claude-code").unwrap();
+    assert_eq!(preset["config"], json!({"auth":"claude-code","provider":"anthropic"}));
+    assert_eq!(preset["ready"], true);
+    let path = "/api/workbench/connection";
+    let mut profile = json!({"name":"CLI","default":true,"config":preset["config"],"key":"not-a-key"});
+    assert_eq!(app.post(path, profile.clone()).0, 400);
+    profile["key"] = Value::Null;
+    app.ok(path, profile);
+    let settings = app.get("/api/settings");
+    assert_eq!(settings["current"], "claude-code");
+    for v in [settings, data, overview] {
+        assert!(!v.to_string().contains("private-installation"));
+        assert!(!v.to_string().contains("private-metadata"));
+    }
+    assert_eq!(app.ok("/api/logout", service)["connection_credential"]["ready"], false);
+}
+
+#[test]
 fn oauth_presets_are_separate_from_keys_and_never_expose_tokens() {
     let a = App::start(None);
     let overview = "/api/workbench/connections";
@@ -1403,4 +1446,59 @@ fn oauth_presets_are_separate_from_keys_and_never_expose_tokens() {
         let after = a.ok("/api/logout", json!({"service":id}));
         assert_eq!(after["connection_credential"]["ready"], false);
     }
+}
+
+#[test]
+fn tuning_switches_are_private_to_freehandr_and_only_accept_booleans() {
+    let app = App::start(None);
+    let api = "/api/settings";
+    for key in ["rtk", "pxpipe"] {
+        assert_eq!(app.get(api)["values"][key], false);
+        for invalid in [json!(null), json!("on"), json!({"path":"/tmp/helper"})] {
+            assert_eq!(app.post(api, json!({"key":key,"value":invalid})).0, 400);
+        }
+        assert_eq!(app.ok(api, json!({"key":key,"value":true}))["values"][key], true);
+    }
+    let data = app.ok(api, json!({"key":"pxpipe","value":false}));
+    assert_eq!(data["values"]["rtk"], true);
+    assert_eq!(data["values"]["pxpipe"], false);
+    assert!(!app.home.join("config.json").exists());
+    let saved = util::read_json(&app.home.join("freehandr-tuning.json")).unwrap();
+    assert_eq!(saved, json!({"rtk":true,"pxpipe":false}));
+}
+
+#[test]
+fn local_helper_stats_are_separate_from_service_usage_and_validate_the_scope() {
+    let app = App::start(None);
+    let api = "/api/workbench/tuning-stats";
+    let stats = app.get(&format!("{api}?days=7"));
+    assert_eq!(stats["telemetry"], true);
+    assert_eq!(stats["session_only"], false);
+    assert_eq!(stats["rtk"]["health"], "off");
+    assert_eq!(stats["pxpipe"]["eligible"], 0);
+    assert_eq!(answer(app.req(&format!("{api}?days=31")).call()).status(), 400);
+    assert_eq!(answer(app.req(&format!("{api}?days=1&session=unknown")).call()).status(), 404);
+    let id = app.create();
+    let scoped = app.get(&format!("{api}?days=30&session={id}"));
+    assert_eq!(scoped["session_only"], true);
+    assert!(!scoped.to_string().contains(&id));
+    let setting = "/api/settings";
+    assert_eq!(app.post(setting, json!({"key":"telemetry","value":"no"})).0, 400);
+    app.ok(setting, json!({"key":"telemetry","value":false}));
+    assert_eq!(app.get(&format!("{api}?days=1"))["telemetry"], false);
+    assert!(!app.home.join("freehandr-tuning.sqlite3").exists());
+}
+
+#[test]
+fn proof_needs_an_existing_session_and_explicit_preview() {
+    let app = App::start(None);
+    let api = "/api/workbench/tuning-proof";
+    for session in ["", "..", "../../", "unknown"] {
+        assert_eq!(app.post(api, json!({"session":session,"preview":true})).0, 404);
+    }
+    let id = app.create();
+    let result = app.ok(api, json!({"session":id}));
+    assert_eq!(result["report"]["status"], "empty");
+    assert_eq!(result["previews"], json!([]));
+    assert!(!result.to_string().contains(&id));
 }

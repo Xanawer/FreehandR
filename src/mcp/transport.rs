@@ -30,13 +30,14 @@ impl Transport {
             if let Some(dir) = spec["cwd"].as_str().filter(|s| !s.is_empty()) {
                 cmd.current_dir(dir);
             }
+            let contains_ci =
+                |hay: &str, needle: &[u8]| hay.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
             let secrets = env
                 .into_values()
                 .chain(
                     std::env::vars()
                         .filter(|(name, _)| {
-                            let name = name.to_uppercase();
-                            ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|k| name.contains(k))
+                            [b"KEY".as_slice(), b"TOKEN", b"SECRET", b"PASSWORD"].iter().any(|k| contains_ci(name, k))
                         })
                         .map(|(_, v)| v),
                 )
@@ -113,7 +114,13 @@ impl Http {
                 .host_str()
                 .and_then(|host| host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
                 .is_some_and(|ip| ip.is_loopback());
-        let agent = ureq::AgentBuilder::new().try_proxy_from_env(!local).redirects(0).build();
+        let mut builder = ureq::AgentBuilder::new().try_proxy_from_env(!local).redirects(0);
+        if local && address.starts_with("http://") {
+            builder = builder.tls_config(crate::runtime::http::plain_tls_config());
+        } else if let Ok(cfg) = crate::runtime::http::platform_tls_config() {
+            builder = builder.tls_config(cfg);
+        }
+        let agent = builder.build();
         Ok(Self { address: address.to_owned(), label: describe(spec), headers, inbox: VecDeque::new(), agent })
     }
 
@@ -172,10 +179,11 @@ impl Http {
                     }
                     buf.extend_from_slice(data.trim_ascii_start());
                 } else if line.is_empty() && !buf.is_empty() {
+                    let before = self.inbox.len();
                     self.take(&buf);
                     buf.clear();
                     if wanted.is_some_and(|id| {
-                        self.inbox.iter().any(|v| {
+                        self.inbox.range(before..).any(|v| {
                             v.get("id") == Some(id)
                                 && v.get("method").is_none()
                                 && (v.get("result").is_some() || v.get("error").is_some())

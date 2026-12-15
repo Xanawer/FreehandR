@@ -15,12 +15,21 @@ use std::time::Duration;
 pub(crate) const OUTPUT_MAX: usize = 20_000;
 
 pub(crate) fn clip(text: &str) -> String {
-    let n = text.chars().count();
+    if text.len() <= OUTPUT_MAX {
+        return text.to_string();
+    }
+    let n = if text.is_ascii() { text.len() } else { text.chars().count() };
     if n <= OUTPUT_MAX {
         return text.to_string();
     }
-    let start = text.chars().take(OUTPUT_MAX / 2).collect::<String>();
-    let end = text.chars().skip(n - OUTPUT_MAX / 2).collect::<String>();
+    let half = OUTPUT_MAX / 2;
+    let (start, end) = if text.is_ascii() {
+        (&text[..half], &text[text.len() - half..])
+    } else {
+        let s_end = text.char_indices().nth(half).map_or(text.len(), |(i, _)| i);
+        let e_start = text.char_indices().rev().nth(half - 1).map_or(0, |(i, _)| i);
+        (&text[..s_end], &text[e_start..])
+    };
     format!("{start}\n… {} characters …\n{end}", thousands((n - OUTPUT_MAX) as i64))
 }
 
@@ -32,7 +41,7 @@ fn edit(data: &Value, you: bool) -> Value {
         "tokens_before":data["tokens_before"],"tokens_after":data["tokens_after_est"]})
 }
 
-fn tool(dir: &Path, e: &Value) -> Value {
+fn tool(outputs: &export::OutputReader, e: &Value) -> Value {
     let result = &e["result"];
     let done = truthy(Some(result));
     let args = e["args"].get("_truncated").map_or_else(|| e["args"].clone(), |c| json!({"command":c}));
@@ -45,7 +54,7 @@ fn tool(dir: &Path, e: &Value) -> Value {
         let took = format!("{:.1}s", result["duration_s"].as_f64().unwrap_or_default());
         let killed = truthy(result.get("killed"));
         let ok = result["exit_code"] == 0 && !killed;
-        item["output"] = json!(clip(export::bash_output(dir, e).trim_end_matches('\n')));
+        item["output"] = json!(clip(outputs.bash_output(e).trim_end_matches('\n')));
         item["ok"] = json!(ok);
         item["status"] = json!(if killed {
             format!("killed after {took}")
@@ -60,10 +69,11 @@ fn tool(dir: &Path, e: &Value) -> Value {
 
 /// Match pictures before filtering out rewound turns. A rewind preserves the old files for branch replay.
 pub(crate) fn history(dir: &Path) -> Vec<Value> {
-    let mut pictures = export::pictures(dir);
-    let mut out: Vec<Value> = vec![];
+    let (events, mut pictures) = export::timeline_and_pictures(dir);
+    let outputs = export::OutputReader::new(dir);
+    let mut out: Vec<Value> = Vec::with_capacity(events.len());
     let mut asked = 0;
-    for e in export::timeline(dir) {
+    for e in events {
         let at = &e["ts"];
         let event = match s(&e, "kind") {
             "user" => {
@@ -98,7 +108,7 @@ pub(crate) fn history(dir: &Path) -> Vec<Value> {
             "refusal" => json!({"type":"turn_end","status":"stopped_refusal","summary":""}),
             "turn_end" => json!({"type":"turn_end","status":e["status"],"summary":e["summary"],"at":at}),
             "changes" => json!({"type":"changes","files":e["files"],"commit":e["commit"],"to":e["to"]}),
-            "bash" | "apply_patch" | "view_image" => tool(dir, &e),
+            "bash" | "apply_patch" | "view_image" => tool(&outputs, &e),
             _ => continue,
         };
         out.push(event);

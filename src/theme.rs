@@ -53,22 +53,105 @@ pub(crate) fn scheme(light: bool) -> bool {
     auto() && LIGHT.swap(light, Ordering::Relaxed) != light
 }
 
-pub fn sgr(style: &str) -> Option<String> {
+struct SgrTable {
+    dim: String,
+    rule: String,
+    block_quote: String,
+    link: String,
+    shell: String,
+    shell_bold: String,
+    accent: String,
+    accent_bold: String,
+    band: String,
+    selected: String,
+    selected_detail: String,
+    search: String,
+    search_current: String,
+    diff_add: String,
+    diff_del: String,
+    diff_add_sign: String,
+    diff_del_sign: String,
+    err: String,
+    ok: String,
+    warn: String,
+    code: String,
+    syntax_str: String,
+    syntax_num: String,
+    syntax_add: String,
+    syntax_del: String,
+}
+
+impl SgrTable {
+    fn build(p: &Palette, system: ColorSystem) -> Self {
+        let fg = |hex| rich::fg_codes(hex, system);
+        let bg = |hex| rich::background(&fg(hex));
+        let on = |face, paper| format!("{};{}", fg(face), bg(paper));
+        let dim = fg(p.dim);
+        let accent = fg(p.accent);
+        let shell = fg(p.shell);
+        let selected_detail = on(p.accent, p.band);
+        Self {
+            block_quote: format!("3;{dim}"),
+            link: format!("4;{accent}"),
+            shell_bold: format!("1;{shell}"),
+            accent_bold: format!("1;{accent}"),
+            selected: format!("1;{selected_detail}"),
+            selected_detail,
+            search: format!("4;{}", on(p.warn, p.band)),
+            search_current: format!("1;4;{}", on(p.band, p.accent)),
+            dim,
+            rule: fg(p.rule),
+            shell,
+            accent,
+            band: bg(p.band),
+            diff_add: bg(p.add_bg),
+            diff_del: bg(p.del_bg),
+            diff_add_sign: on(p.add, p.add_bg),
+            diff_del_sign: on(p.del, p.del_bg),
+            err: fg(p.err),
+            ok: fg(p.ok),
+            warn: fg(p.warn),
+            code: fg(p.code),
+            syntax_str: fg(p.string),
+            syntax_num: fg(p.number),
+            syntax_add: fg(p.add),
+            syntax_del: fg(p.del),
+        }
+    }
+}
+
+fn table(light: bool, system: ColorSystem) -> &'static SgrTable {
+    use std::sync::LazyLock;
+    static TABLES: LazyLock<[[SgrTable; 3]; 2]> = LazyLock::new(|| {
+        [&meter::DARK, &meter::LIGHT].map(|p| {
+            [
+                SgrTable::build(p, ColorSystem::Standard),
+                SgrTable::build(p, ColorSystem::EightBit),
+                SgrTable::build(p, ColorSystem::TrueColor),
+            ]
+        })
+    });
+    let s = match system {
+        ColorSystem::Standard => 0,
+        ColorSystem::EightBit => 1,
+        ColorSystem::TrueColor => 2,
+    };
+    &TABLES[usize::from(light)][s]
+}
+
+pub fn sgr(style: &str) -> Option<&'static str> {
     sgr_for(style, ColorSystem::TrueColor)
 }
 
-pub(crate) fn sgr_for(style: &str, system: ColorSystem) -> Option<String> {
-    let p = current();
-    let fg = |hex| rich::fg_codes(hex, system);
-    let bg = |hex| rich::background(&fg(hex));
-    let on = |face, paper| format!("{};{}", fg(face), bg(paper));
+pub(crate) fn sgr_for(style: &str, system: ColorSystem) -> Option<&'static str> {
+    let t = table(LIGHT.load(Ordering::Relaxed), system);
     Some(match style {
-        "dim" | "markdown.link_url" => fg(p.dim),
-        "rule" | "markdown.hr" | "markdown.table.border" => fg(p.rule),
-        "italic" | "markdown.em" => "3".into(),
-        "markdown.h1" => "1;3;4".into(),
-        "markdown.block_quote" => format!("3;{}", fg(p.dim)),
-        "markdown.link" => format!("4;{}", fg(p.accent)),
+        "dim" | "markdown.link_url" => &t.dim,
+        "rule" | "markdown.hr" | "markdown.table.border" => &t.rule,
+        "italic" | "markdown.em" => "3",
+        "markdown.h1" => "1;3;4",
+        "markdown.block_quote" => &t.block_quote,
+        "markdown.link" => &t.link,
         "bold"
         | "title"
         | "diff.file"
@@ -78,29 +161,29 @@ pub(crate) fn sgr_for(style: &str, system: ColorSystem) -> Option<String> {
         | "markdown.h3"
         | "markdown.h4"
         | "markdown.h5"
-        | "markdown.h6" => "1".into(),
-        "shell" => fg(p.shell),
-        "shell.bold" => format!("1;{}", fg(p.shell)),
-        "accent" | "diff.hunk" => fg(p.accent),
-        "accent.bold" => format!("1;{}", fg(p.accent)),
-        "band" => bg(p.band),
-        "selected" => format!("1;{}", on(p.accent, p.band)),
-        "selected.detail" => on(p.accent, p.band),
-        "search" => format!("4;{}", on(p.warn, p.band)),
-        "search.current" => format!("1;4;{}", on(p.band, p.accent)),
-        "diff.add" => bg(p.add_bg),
-        "diff.del" => bg(p.del_bg),
-        "diff.add.sign" => on(p.add, p.add_bg),
-        "diff.del.sign" => on(p.del, p.del_bg),
-        "err" => fg(p.err),
-        "ok" => fg(p.ok),
-        "warn" => fg(p.warn),
-        "code" | "markdown.code" => fg(p.code),
-        "syntax.str" => fg(p.string),
-        "syntax.num" => fg(p.number),
-        "syntax.add" => fg(p.add),
-        "syntax.del" => fg(p.del),
-        "markdown.s" => "9".into(),
+        | "markdown.h6" => "1",
+        "shell" => &t.shell,
+        "shell.bold" => &t.shell_bold,
+        "accent" | "diff.hunk" => &t.accent,
+        "accent.bold" => &t.accent_bold,
+        "band" => &t.band,
+        "selected" => &t.selected,
+        "selected.detail" => &t.selected_detail,
+        "search" => &t.search,
+        "search.current" => &t.search_current,
+        "diff.add" => &t.diff_add,
+        "diff.del" => &t.diff_del,
+        "diff.add.sign" => &t.diff_add_sign,
+        "diff.del.sign" => &t.diff_del_sign,
+        "err" => &t.err,
+        "ok" => &t.ok,
+        "warn" => &t.warn,
+        "code" | "markdown.code" => &t.code,
+        "syntax.str" => &t.syntax_str,
+        "syntax.num" => &t.syntax_num,
+        "syntax.add" => &t.syntax_add,
+        "syntax.del" => &t.syntax_del,
+        "markdown.s" => "9",
         _ => return None,
     })
 }
@@ -110,7 +193,7 @@ mod tests {
     use super::*;
     #[test]
     fn markdown_strikes_deleted_text() {
-        assert_eq!(sgr_for("markdown.s", ColorSystem::TrueColor).as_deref(), Some("9"));
+        assert_eq!(sgr_for("markdown.s", ColorSystem::TrueColor), Some("9"));
     }
 
     #[test]

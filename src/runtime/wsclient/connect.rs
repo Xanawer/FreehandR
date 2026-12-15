@@ -1,10 +1,9 @@
 //! The origin and proxy can each use TLS. CONNECT is completed before adding origin headers, so a
 //! proxy sees only its own credentials and the destination authority.
-use crate::runtime::http::retry_after;
+use crate::runtime::http::{platform_tls_config, retry_after};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rustls::pki_types::ServerName;
-use rustls_platform_verifier::ConfigVerifierExt;
-use std::{io, net::IpAddr, sync::Arc};
+use std::{io, net::IpAddr};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -99,8 +98,8 @@ fn proxy(host: &str, port: u16, secure: bool) -> Option<(Url, u16)> {
 
 async fn tls(stream: Stream, host: &str) -> Result<Stream, Failure> {
     let name = ServerName::try_from(host.to_owned()).map_err(|_| Failure::Connection("invalid server name"))?;
-    let config = rustls::ClientConfig::with_platform_verifier().map_err(|_| Failure::Connection("TLS setup failed"))?;
-    let tls = TlsConnector::from(Arc::new(config));
+    let config = platform_tls_config().map_err(Failure::Connection)?;
+    let tls = TlsConnector::from(config);
     Ok(Box::new(tls.connect(name, stream).await?))
 }
 
@@ -124,12 +123,17 @@ async fn tunnel((proxy, port): (Url, u16), destination: &str) -> Result<Stream, 
     req.push_str("\r\n");
     pipe.write_all(req.as_bytes()).await?;
     pipe.flush().await?;
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
+    let mut head = Vec::with_capacity(256);
+    let mut chunk = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(Failure::Connection("proxy closed connection during CONNECT"));
+        }
+        head.extend_from_slice(&chunk[..n]);
         if head.len() >= 65536 {
             return Err(Failure::Connection("proxy CONNECT response too large"));
         }
-        head.push(pipe.read_u8().await?);
     }
     let status = String::from_utf8_lossy(&head).split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502);
     if status != 200 {

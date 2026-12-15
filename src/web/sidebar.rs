@@ -134,14 +134,18 @@ impl Hub {
         let rows = self.rows(&found);
         let limit = s(q, "projects").parse().unwrap_or(projects::MAX_LISTED).max(1);
         let every: HashSet<&str> = s(q, "all").lines().filter(|l| !l.is_empty()).collect();
+        let mut archived_counts: HashMap<Option<String>, usize> = HashMap::new();
+        for info in &found {
+            if flag(info, "archived") && info.interactive() {
+                *archived_counts.entry(info.project()).or_insert(0) += 1;
+            }
+        }
         let group = |path: Option<&Path>, name: &str, missing: bool, items: &[projects::Row]| {
             let folder = path.map(|p| p.to_string_lossy());
-            let archived = found
-                .iter()
-                .filter(|info| {
-                    flag(info, "archived") && info.interactive() && info.project().as_deref() == folder.as_deref()
-                })
-                .count();
+            let archived = match folder.as_deref() {
+                None => archived_counts.get(&None).copied().unwrap_or(0),
+                Some(f) => archived_counts.get(&Some(f.to_owned())).copied().unwrap_or(0),
+            };
             let all = folder.as_deref().map_or(q["all_no_project"] == "1", |f| every.contains(f));
             let n = if all { items.len() } else { projects::MAX_LISTED };
             let sessions = items.iter().take(n).filter_map(|r| rows.get(&r.dir)).collect::<Vec<_>>();
@@ -179,15 +183,29 @@ impl Hub {
             } else {
                 session::credentials_problem(&fresh).is_none()
             };
+        let git_top = cwd.as_deref().and_then(session::git_root);
+        let project = cwd.as_deref().map(|c| {
+            git_top
+                .as_deref()
+                .map(|g| g.to_string_lossy().into_owned())
+                .unwrap_or_else(|| c.canonicalize().unwrap_or_else(|_| c.to_path_buf()).to_string_lossy().into_owned())
+        });
+        let trust = project.as_deref().and_then(|key| {
+            match settings.get("projects").and_then(|p| p.get(key)).and_then(Value::as_str) {
+                Some("trusted") => Some(true),
+                Some("untrusted") => Some(false),
+                _ => None,
+            }
+        });
         Ok(json!({"version":VERSION,"message_modes":["steer","queue"],"cwd":cwd,"no_project":no_project,
             "home":util::home_dir(),"sessions":current,"model":fresh.get("model"),"service":service(&fresh,""),
             "reasoning_effort":fresh.get("reasoning_effort"),"models_scope":models::scope(&fresh),
             "connection":fresh.get("connection_id").and_then(Value::as_str).unwrap_or("current"),
             "projects":projects,"projects_total":groups.len(),
-            "pinned":pins,"trust":cwd.as_deref().and_then(session::trust),
-            "project":cwd.as_deref().map(session::project_key),"efforts":session::model_efforts(&fresh,None),
+            "pinned":pins,"trust":trust,
+            "project":project,"efforts":session::model_efforts(&fresh,None),
             "default_efforts":modelmetadata::DEFAULT_EFFORTS,"theme":options.theme,"show_thinking":options.thinking,
-            "ready":ready,"git":cwd.as_deref().and_then(session::git_root).is_some()}))
+            "ready":ready,"git":git_top.is_some()}))
     }
 
     pub(super) fn archived(&self, q: &Value) -> Value {

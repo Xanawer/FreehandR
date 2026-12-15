@@ -29,6 +29,7 @@
     constructor(rows = 24, cols = 80, respond = () => {}) {
       this.respond = respond;                 // what the terminal answers (cursor position, device attributes)
       this.scrollbackMax = 3000;
+      this._nextRowId = 1;
       this.rows = rows; this.cols = cols;
       this.reset();
     }
@@ -47,14 +48,22 @@
       this.version = (this.version || 0) + 1;
     }
     grid(n) { return Array.from({ length: n }, () => this.row()); }
-    row() { return Array.from({ length: this.cols }, () => blank(PLAIN)); }
+    row(fillAttr = PLAIN) {
+      const cells = Array.from({ length: this.cols }, () => blank(fillAttr));
+      cells._id = this._nextRowId++;
+      cells._rev = 0;
+      return cells;
+    }
     resize(rows, cols) {
       rows = Math.max(2, rows | 0); cols = Math.max(10, cols | 0);
       if (rows === this.rows && cols === this.cols) return;
       const fit = (lines) => {
         for (const line of lines) {
-          if (line.length > cols) line.length = cols;
-          while (line.length < cols) line.push(blank(PLAIN));
+          if (line.length !== cols) {
+            if (line.length > cols) line.length = cols;
+            while (line.length < cols) line.push(blank(PLAIN));
+            line._rev = (line._rev || 0) + 1;
+          }
         }
       };
       this.cols = cols;
@@ -80,19 +89,21 @@
       this.version++;
     }
     scrollUp(n = 1, top = this.top, bottom = this.bottom) {
+      const bg = this.bgOnly();
       for (let i = 0; i < n; i++) {
         const gone = this.lines.splice(top, 1)[0];
         if (this.lines === this.main && top === 0) {
           this.scrollback.push(gone);
           if (this.scrollback.length > this.scrollbackMax) this.scrollback.shift();
         }
-        this.lines.splice(bottom, 0, this.row().map(() => blank(this.bgOnly())));
+        this.lines.splice(bottom, 0, this.row(bg));
       }
     }
     scrollDown(n = 1, top = this.top, bottom = this.bottom) {
+      const bg = this.bgOnly();
       for (let i = 0; i < n; i++) {
         this.lines.splice(bottom, 1);
-        this.lines.splice(top, 0, this.row().map(() => blank(this.bgOnly())));
+        this.lines.splice(top, 0, this.row(bg));
       }
     }
     bgOnly() { return this.attr.bg === null ? PLAIN : { ...PLAIN, bg: this.attr.bg }; }
@@ -109,6 +120,7 @@
       const line = this.lines[this.y];
       line[this.x] = { ch, attr: this.attr };
       if (width === 2 && this.x + 1 < this.cols) line[this.x + 1] = { ch: "", attr: this.attr };
+      line._rev = (line._rev || 0) + 1;
       this.x += width;
       if (this.x >= this.cols) { this.x = this.cols - 1; this.pendingWrap = true; }
     }
@@ -166,7 +178,9 @@
       }
     }
     clear(line, from, to) {
-      for (let i = from; i < to; i++) line[i] = blank(this.bgOnly());
+      const bg = this.bgOnly();
+      for (let i = from; i < to; i++) line[i] = blank(bg);
+      line._rev = (line._rev || 0) + 1;
     }
     csi(final, raw) {
       const priv = raw.startsWith("?");
@@ -207,9 +221,10 @@
         case "L": if (this.y >= this.top && this.y <= this.bottom) this.scrollDown(n(), this.y, this.bottom); break;
         case "M": if (this.y >= this.top && this.y <= this.bottom) this.scrollUp(n(), this.y, this.bottom); break;
         case "P": line.splice(this.x, Math.min(n(), this.cols - this.x));
-          while (line.length < this.cols) line.push(blank(this.bgOnly())); break;
+          while (line.length < this.cols) line.push(blank(this.bgOnly()));
+          line._rev = (line._rev || 0) + 1; break;
         case "@": for (let i = 0; i < n() && this.x < this.cols; i++) line.splice(this.x, 0, blank(this.bgOnly()));
-          line.length = this.cols; break;
+          line.length = this.cols; line._rev = (line._rev || 0) + 1; break;
         case "X": this.clear(line, this.x, Math.min(this.cols, this.x + n())); break;
         case "S": this.scrollUp(n()); break;
         case "T": this.scrollDown(n()); break;
@@ -283,25 +298,31 @@
       return rows.map((l) => l.map((c) => c.ch).join("").replace(/\s+$/, "")).join("\n").replace(/\n+$/, "");
     }
     // the screen as HTML-free rows of runs: [{text, style}] per line, the cursor marked
+    rowRuns(line, cursorCol) {
+      const out = [];
+      for (let c = 0; c < line.length; c++) {
+        const cell = line[c];
+        if (cell.ch === "") continue;
+        const cursor = c === cursorCol;
+        const style = styleOf(cell.attr, cursor);
+        const last = out[out.length - 1];
+        if (last && last.style === style && !cursor && !last.cursor) last.text += cell.ch;
+        else out.push({ text: cell.ch, style, cursor });
+      }
+      return out;
+    }
     runs(withScrollback = true) {
       const lines = withScrollback && this.lines === this.main ? [...this.scrollback, ...this.lines] : this.lines;
       const offset = lines.length - this.rows;
-      return lines.map((line, r) => {
-        const out = [];
-        line.forEach((cell, c) => {
-          if (cell.ch === "") return;
-          const cursor = this.cursorVisible && r - offset === this.y && c === this.x;
-          const style = styleOf(cell.attr, cursor);
-          const last = out[out.length - 1];
-          if (last && last.style === style && !cursor && !last.cursor) last.text += cell.ch;
-          else out.push({ text: cell.ch, style, cursor });
-        });
-        return out;
-      });
+      return lines.map((line, r) => this.rowRuns(line, this.cursorVisible && r - offset === this.y ? this.x : -1));
     }
   }
 
+  const STYLE_CACHE = [new WeakMap(), new WeakMap()];
   function styleOf(a, cursor) {
+    const cache = STYLE_CACHE[cursor ? 1 : 0];
+    const hit = cache.get(a);
+    if (hit !== undefined) return hit;
     let fg = a.fg, bg = a.bg;
     if (a.inverse !== cursor) { const f = fg; fg = bg || "var(--term-bg)"; bg = f || "var(--term-fg)"; }
     const parts = [];
@@ -311,7 +332,9 @@
     if (a.dim) parts.push("opacity:.65");
     if (a.italic) parts.push("font-style:italic");
     if (a.underline) parts.push("text-decoration:underline");
-    return parts.join(";");
+    const css = parts.join(";");
+    cache.set(a, css);
+    return css;
   }
 
   // Keys as a terminal sends them.
@@ -339,17 +362,47 @@
   }
 
   // Draws a Screen into an element: one div per line, spans per run of the same look. Only lines that changed are
-  // written again.
+  // written again, and scrollback eviction shifts head DOM nodes instead of rewriting the whole buffer.
   function render(screen, node) {
     const atEnd = node.scrollHeight - node.scrollTop - node.clientHeight < 30;
-    const lines = screen.runs(true);
-    while (node.childElementCount > lines.length) node.lastElementChild.remove();
-    while (node.childElementCount < lines.length) node.append(document.createElement("div"));
-    lines.forEach((runs, i) => {
-      const key = JSON.stringify(runs);
-      const div = node.children[i];
-      if (div._key === key) return;
-      div._key = key;
+    const useScroll = screen.lines === screen.main && screen.scrollback.length > 0;
+    const sbLen = useScroll ? screen.scrollback.length : 0;
+    const total = sbLen + screen.lines.length;
+    const lineAt = (i) => (i < sbLen ? screen.scrollback[i] : screen.lines[i - sbLen]);
+    const firstId = total > 0 ? lineAt(0)._id : 0;
+    if (firstId && node.childElementCount > 0 && node.firstElementChild._rowId !== firstId) {
+      let drop = 0;
+      let cur = node.firstElementChild;
+      while (cur && drop < 128 && cur._rowId !== firstId) { cur = cur.nextElementSibling; drop++; }
+      if (cur && cur._rowId === firstId) {
+        while (drop-- > 0) node.firstElementChild.remove();
+      }
+    }
+    while (node.childElementCount > total) node.lastElementChild.remove();
+    if (node.childElementCount < total) {
+      const frag = document.createDocumentFragment();
+      for (let k = node.childElementCount; k < total; k++) frag.append(document.createElement("div"));
+      node.append(frag);
+    }
+    const offset = total - screen.rows;
+    const children = node.children;
+    for (let i = 0; i < total; i++) {
+      const line = lineAt(i);
+      const cursorCol = screen.cursorVisible && i - offset === screen.y ? screen.x : -1;
+      const div = children[i];
+      if (div._rowId === line._id && div._rowRev === line._rev && div._cursorCol === cursorCol) continue;
+      div._rowId = line._id;
+      div._rowRev = line._rev;
+      div._cursorCol = cursorCol;
+      const runs = screen.rowRuns(line, cursorCol);
+      if (!runs.length) {
+        div.replaceChildren(document.createTextNode(" "));
+        continue;
+      }
+      if (runs.length === 1 && !runs[0].style && !runs[0].cursor) {
+        div.textContent = runs[0].text;
+        continue;
+      }
       div.replaceChildren(...runs.map((run) => {
         if (!run.style && !run.cursor) return document.createTextNode(run.text);
         const span = document.createElement("span");
@@ -358,8 +411,7 @@
         if (run.cursor) span.className = "cursor";
         return span;
       }));
-      if (!runs.length) div.append(document.createTextNode(" "));
-    });
+    }
     if (atEnd) node.scrollTop = node.scrollHeight;
   }
 

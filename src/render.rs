@@ -13,10 +13,9 @@ use crate::markdown;
 use crate::pyjson;
 use crate::rich::{self, seg, under, Line, Seg};
 use crate::runtime::agent::Agent;
-use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::io::{IsTerminal, Write};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The schema of the events `-p --json` prints; raised when an event changes its meaning or loses a field.
@@ -534,10 +533,19 @@ impl Renderer {
     /// The last lines the running command has written so far (Python's `Renderer.live_tail`): read from its output
     /// file, at most every 0.2s.
     pub fn live_tail(&mut self, limit: usize, now: f64) -> Vec<String> {
-        let Some(path) = self.tool_file.clone().filter(|_| limit > 0) else { return vec![] };
-        let Ok(size) = std::fs::metadata(&path).map(|m| m.len()) else { return vec![] };
-        let key = (path, size, (now * 5.0) as i64);
-        if self.tail.0.as_ref() != Some(&key) {
+        let Some(path) = self.tool_file.as_deref().filter(|_| limit > 0) else { return vec![] };
+        let bucket = (now * 5.0) as i64;
+        if let Some(((cached_path, _, cached_bucket), lines)) = self.tail.0.as_ref().map(|k| (k, &self.tail.1)) {
+            if cached_path == path && *cached_bucket == bucket {
+                return lines[lines.len().saturating_sub(limit)..].to_vec();
+            }
+        }
+        let Ok(size) = std::fs::metadata(path).map(|m| m.len()) else { return vec![] };
+        let same_size = self.tail.0.as_ref().is_some_and(|(p, s, _)| p == path && *s == size);
+        let key = (path.to_owned(), size, bucket);
+        if same_size {
+            self.tail.0 = Some(key);
+        } else {
             let lines = tail_lines(&key.0, size, self.tool.as_ref().map(|(_, args)| args)).unwrap_or_default();
             self.tail = (Some(key), lines);
         }
@@ -548,15 +556,24 @@ impl Renderer {
     /// A reasoning summary arrives as "**Title**" and a paragraph: while the step is under way its title is the
     /// activity line; a summary without a bold title gets its first line once it is complete (*done*).
     fn find_title(&mut self, done: bool) {
-        static TITLE: OnceLock<Regex> = OnceLock::new();
         if self.title.is_some() {
             return;
         }
-        let re = TITLE.get_or_init(|| Regex::new(r"(?s)^\s*\*\*(.+?)\*\*\s*").unwrap());
-        if let Some(m) = re.captures(&self.summary) {
-            self.title = Some(m[1].trim().to_string());
-            self.summary_shown = m.get(0).unwrap().end();
-        } else if done && !self.summary.trim().is_empty() {
+        let trimmed = self.summary.trim_start();
+        if let Some(after_open) = trimmed.strip_prefix("**") {
+            if let Some(first_len) = after_open.chars().next().map(char::len_utf8) {
+                if let Some(rel) = after_open[first_len..].find("**") {
+                    let inner_end = first_len + rel;
+                    let after_close = &after_open[inner_end + 2..];
+                    let trailing_ws = after_close.len() - after_close.trim_start().len();
+                    let lead = self.summary.len() - trimmed.len();
+                    self.title = Some(after_open[..inner_end].trim().to_string());
+                    self.summary_shown = lead + 2 + inner_end + 2 + trailing_ws;
+                    return;
+                }
+            }
+        }
+        if done && !trimmed.is_empty() {
             let first = crate::util::splitlines(self.summary.trim()).next().unwrap_or("");
             self.title = Some(first.chars().take(100).collect());
             self.summary_shown = self.summary.find(first).unwrap_or_default() + first.len();
@@ -709,18 +726,49 @@ impl Renderer {
             .unwrap_or(80)
     }
 
-    fn draw(line: &[Seg], color: Option<rich::ColorSystem>) -> String {
-        line.iter()
-            .map(|s| {
-                let Some(system) = color else { return s.text.clone() };
-                let codes: Vec<_> = s.style.split(' ').filter_map(|s| crate::theme::sgr_for(s, system)).collect();
-                if codes.is_empty() {
-                    s.text.clone()
-                } else {
-                    format!("\x1b[{}m{}\x1b[0m", codes.join(";"), s.text)
+    fn draw_into(line: &[Seg], color: Option<rich::ColorSystem>, out: &mut String) {
+        let Some(system) = color else {
+            for s in line {
+                out.push_str(&s.text);
+            }
+            return;
+        };
+        for s in line {
+            if s.style.is_empty() {
+                out.push_str(&s.text);
+                continue;
+            }
+            out.push_str("\x1b[");
+            let mark = out.len();
+            let mut first = true;
+            for name in s.style.split(' ') {
+                if let Some(code) = crate::theme::sgr_for(name, system) {
+                    if !first {
+                        out.push(';');
+                    }
+                    first = false;
+                    out.push_str(code);
                 }
-            })
-            .collect()
+            }
+            if out.len() == mark {
+                out.truncate(mark - 2);
+                out.push_str(&s.text);
+            } else {
+                out.push('m');
+                out.push_str(&s.text);
+                out.push_str("\x1b[0m");
+            }
+        }
+    }
+
+    pub(super) fn draw_lines(lines: &[Line], color: Option<rich::ColorSystem>) -> String {
+        let cap: usize = lines.iter().map(|l| l.iter().map(|s| s.text.len() + 12).sum::<usize>() + 1).sum();
+        let mut out = String::with_capacity(cap);
+        for l in lines {
+            Self::draw_into(l, color, &mut out);
+            out.push('\n');
+        }
+        out
     }
 
     fn print(&mut self, lines: &[Line]) {
@@ -730,10 +778,8 @@ impl Renderer {
             self.layout(false, move |_, _| fixed.clone());
             return;
         }
-        for l in lines {
-            let t = Self::draw(l, self.color);
-            let _ = writeln!(self.out, "{t}");
-        }
+        let buf = Self::draw_lines(lines, self.color);
+        let _ = self.out.write_all(buf.as_bytes());
         let _ = self.out.flush();
     }
 
@@ -741,12 +787,7 @@ impl Renderer {
         if let Some(log) = &self.log {
             log.print(
                 user,
-                Box::new(move |w, expanded| {
-                    draw(w, expanded)
-                        .iter()
-                        .map(|line| Self::draw(line, Some(rich::ColorSystem::TrueColor)) + "\n")
-                        .collect()
-                }),
+                Box::new(move |w, expanded| Self::draw_lines(&draw(w, expanded), Some(rich::ColorSystem::TrueColor))),
             );
         } else {
             self.print(&draw(self.cols(), false));
@@ -842,10 +883,24 @@ impl Renderer {
     fn write(&mut self, text: &str) {
         self.spinner.stop();
         self.open = true;
-        self.partial.push_str(text);
-        while let Some(i) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=i).collect();
-            self.emit(&line[..i]);
+        let Some(first_nl) = text.find('\n') else {
+            self.partial.push_str(text);
+            return;
+        };
+        let mut rest = if self.partial.is_empty() {
+            text
+        } else {
+            let mut first = std::mem::take(&mut self.partial);
+            first.push_str(&text[..first_nl]);
+            self.emit(&first);
+            &text[first_nl + 1..]
+        };
+        while let Some(i) = rest.find('\n') {
+            self.emit(&rest[..i]);
+            rest = &rest[i + 1..];
+        }
+        if !rest.is_empty() {
+            self.partial.push_str(rest);
         }
     }
 

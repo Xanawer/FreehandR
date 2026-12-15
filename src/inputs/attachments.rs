@@ -29,7 +29,7 @@ static TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[Pasted text #(\d+) \+\d+ lines\]|\[Image #(\d+)\]").unwrap());
 
 pub fn span(text: &str, mut edit: Range<usize>) -> Range<usize> {
-    if text.contains('[') {
+    if text.contains("[Pasted text #") || text.contains("[Image #") {
         for t in TOKEN.find_iter(text) {
             if edit.is_empty() && t.start() < edit.start && edit.start < t.end() {
                 return t.end()..t.end();

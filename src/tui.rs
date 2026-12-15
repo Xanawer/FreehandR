@@ -10,10 +10,9 @@
 use crate::meter;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, queue, terminal};
-use regex::Regex;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -195,6 +194,7 @@ pub struct Input {
     history_home: Option<std::path::PathBuf>,
     files: Option<crate::inputs::FileIndex>,
     paths: Vec<(String, String)>,
+    last_at: Option<String>,
     /// The marked row of the menu.
     pub menu_at: usize,
     /// Esc closed the menu; typing opens it again.
@@ -236,6 +236,7 @@ impl Input {
             history_home: None,
             files: None,
             paths: vec![],
+            last_at: None,
             menu_at: 0,
             menu_closed: false,
             busy: false,
@@ -321,11 +322,16 @@ impl Input {
     }
 
     fn refresh_files(&mut self) {
-        self.paths.clear();
-        if let Some(query) = self.word().strip_prefix('@').map(str::to_string) {
-            if let Some(index) = &mut self.files {
-                self.paths = index.matches(&query);
+        if let Some(query) = self.word().strip_prefix('@') {
+            if self.last_at.as_deref() == Some(query) {
+                return;
             }
+            let query = query.to_string();
+            self.paths = self.files.as_mut().map_or_else(Vec::new, |index| index.matches(&query));
+            self.last_at = Some(query);
+        } else {
+            self.paths.clear();
+            self.last_at = None;
         }
     }
 
@@ -353,8 +359,21 @@ impl Input {
         starts.iter().copied().chain(inside).collect()
     }
 
+    fn has_menu_match(&self) -> bool {
+        if !self.paths.is_empty() {
+            return true;
+        }
+        let before = &self.text[..self.at];
+        if !before.starts_with('/') || before.contains(char::is_whitespace) {
+            return false;
+        }
+        self.commands
+            .iter()
+            .any(|(cmd, _)| cmd.starts_with(before) || (before.len() > 1 && cmd[1..].contains(&before[1..])))
+    }
+
     pub fn menu_visible(&self) -> bool {
-        self.find.is_none() && !self.vim.normal && !self.menu_closed && !self.menu().is_empty()
+        self.find.is_none() && !self.vim.normal && !self.menu_closed && self.has_menu_match()
     }
 
     /// The marked command in place of what was typed before the cursor.
@@ -705,8 +724,7 @@ fn paint(code: &str, text: &str) -> String {
             "3;2" => "dim",
             _ => code,
         };
-        let sgr = crate::theme::sgr(role);
-        let style = sgr.as_deref().unwrap_or(code);
+        let style = crate::theme::sgr(role).unwrap_or(code);
         let italic = if code == "3;2" { "3;" } else { "" };
         format!("\x1b[{italic}{style}m{text}\x1b[0m")
     }
@@ -1683,26 +1701,72 @@ impl Write for LogWriter {
 
 /// The marks Python's log keeps for a copy (where the text starts beside the thread, where a line was wrapped);
 /// never shown.
+pub(crate) fn strip_marks_cow(line: &str) -> std::borrow::Cow<'_, str> {
+    // U+2062..=U+2064 all start with UTF-8 lead byte 0xE2 0x81.
+    if !line.as_bytes().windows(2).any(|w| w == [0xe2, 0x81]) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    std::borrow::Cow::Owned(line.chars().filter(|c| !('\u{2062}'..='\u{2064}').contains(c)).collect())
+}
+
 pub(crate) fn strip_marks(line: &str) -> String {
-    line.chars().filter(|c| !('\u{2062}'..='\u{2064}').contains(c)).collect()
+    strip_marks_cow(line).into_owned()
+}
+
+fn strip_osc_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.as_bytes().windows(2).any(|w| w == b"\x1b]") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == 0x1b && b[i + 1] == b']' {
+            let mut j = i + 2;
+            while j < b.len() && b[j] != 0x07 && b[j] != 0x1b {
+                j += 1;
+            }
+            let end = if j < b.len() && b[j] == 0x07 {
+                Some(j + 1)
+            } else if j + 1 < b.len() && b[j] == 0x1b && b[j + 1] == b'\\' {
+                Some(j + 2)
+            } else {
+                None
+            };
+            if let Some(end) = end {
+                out.push_str(&text[last..i]);
+                i = end;
+                last = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[last..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// A log line as the screen shows it (Python's `ScreenLog._read`): what follows its last carriage return, without
 /// OSC sequences (prompt_toolkit reads none: their words would stay) or marks.
 fn shown(line: &str) -> String {
-    static OSC: OnceLock<Regex> = OnceLock::new();
-    let osc = OSC.get_or_init(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap());
     let tail = line.rsplit('\r').next().unwrap_or(line);
-    strip_marks(&osc.replace_all(tail, ""))
+    let no_osc = strip_osc_cow(tail);
+    strip_marks_cow(&no_osc).into_owned()
 }
 
 /// What the terminal keeps once the full screen is left (Python's `Session.run`): the newest *keep* log lines, each
 /// closing its colours, the last one (where the next print would go) too, so a blank line comes before what follows.
 pub fn scrollback(lines: &[String], keep: usize) -> String {
-    lines[lines.len().saturating_sub(keep)..]
-        .iter()
-        .map(|l| strip_marks(l.rsplit('\r').next().unwrap_or(l)) + "\x1b[0m\n")
-        .collect()
+    let slice = &lines[lines.len().saturating_sub(keep)..];
+    let cap: usize = slice.iter().map(|l| l.len() + 6).sum();
+    let mut out = String::with_capacity(cap);
+    for l in slice {
+        let tail = l.rsplit('\r').next().unwrap_or(l);
+        out.push_str(&strip_marks_cow(tail));
+        out.push_str("\x1b[0m\n");
+    }
+    out
 }
 
 /// The whole screen, *height* rows: the log in the pane above *f*, from the pane's top while it is short and with
@@ -1720,47 +1784,99 @@ pub fn compose(log: &ScreenLog, f: &Frame, height: usize) -> Frame {
 
 /// *row* cut to *width* cells, for a screen that does not wrap (there a longer row would pile its tail into the last
 /// cell): colour codes kept, other terminal sequences and control characters left out, tabs as spaces.
-fn clip(row: &str, width: usize) -> String {
-    let mut out = String::new();
+fn clip_into(row: &str, width: usize, out: &mut String) {
+    const TAB_SPACES: &str = "        ";
+    let bytes = row.as_bytes();
+    let mut i = 0;
     let mut used = 0;
-    let mut chars = row.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.next() {
-                Some('[') => {
-                    let mut seq = String::from("\x1b[");
-                    for d in chars.by_ref() {
-                        seq.push(d);
-                        if ('@'..='~').contains(&d) {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    let start = i - 1;
+                    i += 1;
+                    while i < bytes.len() {
+                        let d = bytes[i];
+                        i += 1;
+                        if (b'@'..=b'~').contains(&d) {
+                            if d == b'm' {
+                                out.push_str(&row[start..i]);
+                            }
                             break;
                         }
                     }
-                    if seq.ends_with('m') {
-                        out.push_str(&seq);
-                    }
                 }
-                Some(']') => {
-                    while let Some(d) = chars.next() {
-                        if d == '\x07' || (d == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        let d = bytes[i];
+                        i += 1;
+                        if d == 0x07 {
+                            break;
+                        }
+                        if d == 0x1b && i < bytes.len() && bytes[i] == b'\\' {
+                            i += 1;
                             break;
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    // Consume one full UTF-8 scalar after ESC just like chars().next().
+                    let c = row[i..].chars().next().unwrap();
+                    i += c.len_utf8();
+                }
             }
             continue;
         }
-        let (text, w) = match c {
-            '\t' => (" ".repeat(8 - used % 8), 8 - used % 8),
-            c if c.is_control() => continue,
-            c => (c.to_string(), c.width().unwrap_or(0)),
-        };
+        if (0x20..0x7f).contains(&b) {
+            let run_start = i;
+            let room = width.saturating_sub(used);
+            let limit = (i + room).min(bytes.len());
+            while i < limit && (0x20..0x7f).contains(&bytes[i]) {
+                i += 1;
+            }
+            let took = i - run_start;
+            if took > 0 {
+                out.push_str(&row[run_start..i]);
+                used += took;
+            }
+            if i < bytes.len() && (0x20..0x7f).contains(&bytes[i]) {
+                break;
+            }
+            continue;
+        }
+        if b == b'\t' {
+            let w = 8 - used % 8;
+            if used + w > width {
+                break;
+            }
+            out.push_str(&TAB_SPACES[..w]);
+            used += w;
+            i += 1;
+            continue;
+        }
+        let c = row[i..].chars().next().unwrap();
+        i += c.len_utf8();
+        if c.is_control() {
+            continue;
+        }
+        let w = c.width().unwrap_or(0);
         if used + w > width {
             break;
         }
-        out.push_str(&text);
+        out.push(c);
         used += w;
     }
+}
+
+fn clip(row: &str, width: usize) -> String {
+    let mut out = String::with_capacity(row.len());
+    clip_into(row, width, &mut out);
     out
 }
 
@@ -1771,6 +1887,8 @@ pub struct FullScreen {
     out: io::Stdout,
     /// The rows as last drawn, at `size`; a new size draws them all again.
     shown: Vec<String>,
+    buf: String,
+    row_buf: String,
     size: (u16, u16),
     cursor: (usize, usize),
     /// Entered here: dropping it leaves the screen (a picker drawn over the session's screen leaves it as is).
@@ -1790,7 +1908,15 @@ impl FullScreen {
     }
 
     fn over() -> FullScreen {
-        FullScreen { out: io::stdout(), shown: vec![], size: (0, 0), cursor: (0, 0), own: false }
+        FullScreen {
+            out: io::stdout(),
+            shown: vec![],
+            buf: String::with_capacity(4096),
+            row_buf: String::with_capacity(256),
+            size: (0, 0),
+            cursor: (0, 0),
+            own: false,
+        }
     }
 
     /// (columns, rows)
@@ -1801,29 +1927,45 @@ impl FullScreen {
 
     /// Draw *f*, one row per terminal row as `compose` makes it, and put the cursor where it says.
     pub fn draw(&mut self, f: &Frame) -> io::Result<()> {
+        use std::fmt::Write as _;
         let (width, height) = self.size();
         let size = (width as u16, height as u16);
-        let mut buf = String::new();
+        self.buf.clear();
         if DRAWN_OVER.swap(false, Ordering::SeqCst) || size != self.size {
             // a new size, or drawn over: everything again on a clean screen
             self.size = size;
             self.shown.clear();
-            buf.push_str("\x1b[0m\x1b[2J");
+            self.buf.push_str("\x1b[0m\x1b[2J");
         }
-        let changed: Vec<usize> =
-            (0..f.rows.len().min(height)).filter(|&i| self.shown.get(i) != Some(&f.rows[i])).collect();
-        if buf.is_empty() && changed.is_empty() && self.cursor == f.cursor {
+        let rows = f.rows.len().min(height);
+        let any_changed = (0..rows).any(|i| self.shown.get(i) != Some(&f.rows[i]));
+        if self.buf.is_empty() && !any_changed && self.cursor == f.cursor {
             return Ok(());
         }
-        buf.push_str("\x1b[?25l");
-        for i in changed {
-            buf.push_str(&format!("\x1b[{};1H\x1b[0m\x1b[2K{}\x1b[0m", i + 1, color::screen(&clip(&f.rows[i], width))));
+        self.buf.push_str("\x1b[?25l");
+        for (i, row_text) in f.rows.iter().take(rows).enumerate() {
+            if self.shown.get(i) != Some(row_text) {
+                self.row_buf.clear();
+                clip_into(row_text, width, &mut self.row_buf);
+                let _ = write!(self.buf, "\x1b[{};1H\x1b[0m\x1b[2K", i + 1);
+                color::screen_into(&self.row_buf, &mut self.buf);
+                self.buf.push_str("\x1b[0m");
+            }
         }
         let (row, col) = (f.cursor.0.min(height - 1), f.cursor.1.min(width - 1));
-        buf.push_str(&format!("\x1b[{};{}H\x1b[?25h", row + 1, col + 1));
-        self.out.write_all(buf.as_bytes())?;
+        let _ = write!(self.buf, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
+        self.out.write_all(self.buf.as_bytes())?;
         self.out.flush()?;
-        self.shown = f.rows.clone();
+        self.shown.truncate(f.rows.len());
+        for (i, r) in f.rows.iter().enumerate() {
+            if let Some(slot) = self.shown.get_mut(i) {
+                if slot != r {
+                    slot.clone_from(r);
+                }
+            } else {
+                self.shown.push(r.clone());
+            }
+        }
         self.cursor = f.cursor;
         Ok(())
     }
@@ -1952,8 +2094,9 @@ fn waiting(label: &str, elapsed: Duration, tail: &str, whole: bool, width: usize
         rows.push(pipe.clone() + &paint("2", &format!("… +{start} lines")));
     }
     for line in &lines[start..] {
-        let text = crate::rich::expand_tabs(&[crate::rich::seg(crate::render::clean(line), "")], 4);
-        let body = fit(&crate::rich::plain(&text), width.saturating_sub(6).max(10));
+        let cleaned = crate::render::clean(line);
+        let expanded = crate::rich::expand_tabs_str(&cleaned, 4);
+        let body = fit(&expanded, width.saturating_sub(6).max(10));
         rows.push(pipe.clone() + &paint("2", &body));
     }
     Frame { rows, cursor: (0, 0) }

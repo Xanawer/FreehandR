@@ -1,8 +1,10 @@
 //! Bounded JSON lines over a private child process. The writer, reader and shutdown all remain
 //! interruptible even if a child stops consuming input, floods the pipe or leaves it open in a descendant.
 use crate::{pyjson, util};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
@@ -32,15 +34,17 @@ pub(crate) struct Process {
 }
 
 fn drain_errors(mut stream: impl Read, tail: Arc<Mutex<String>>, secrets: Vec<String>) {
+    let secrets: Vec<String> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
     let mut buf = [0; 4096];
     while let Ok(n) = stream.read(&mut buf) {
         if n == 0 {
             break;
         }
+        let chunk = String::from_utf8_lossy(&buf[..n]);
         let mut text = tail.lock().unwrap();
-        text.push_str(&String::from_utf8_lossy(&buf[..n]));
+        text.push_str(&chunk);
         for value in &secrets {
-            if !value.is_empty() && text.contains(value) {
+            if text.contains(value) {
                 *text = text.replace(value, "[redacted]");
             }
         }
@@ -117,14 +121,16 @@ impl Process {
     }
 
     pub(crate) fn send(&mut self, message: &Value, end: Instant, t: Duration, cancel: &AtomicBool) -> Result<()> {
-        let body = pyjson::dumps(message) + "\n";
+        let body = pyjson::to_string_with_newline(message, pyjson::DEFAULT);
         let mut left_bytes = body.as_bytes();
         while !left_bytes.is_empty() {
             let wait = left(end, t, cancel)?;
-            match self.stdin.as_mut().unwrap().write(left_bytes) {
+            let stdin = self.stdin.as_mut().unwrap();
+            match stdin.write(left_bytes) {
                 Ok(n) if n > 0 => left_bytes = &left_bytes[n..],
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(wait.min(Duration::from_millis(5)))
+                    let ms = wait.min(Duration::from_millis(50)).as_millis().clamp(1, u16::MAX as u128) as u16;
+                    let _ = poll(&mut [PollFd::new(stdin.as_fd(), PollFlags::POLLOUT)], PollTimeout::from(ms));
                 }
                 _ => {
                     self.broken = true;
@@ -144,15 +150,18 @@ impl Process {
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.broken = true;
                     let stop = Instant::now() + wait.min(Duration::from_millis(100));
+                    let mut step = Duration::from_micros(200);
                     loop {
                         if let Ok(Some(status)) = self.child.try_wait() {
                             let code = status.code().map_or_else(|| status.to_string(), |n| n.to_string());
                             return Err(format!("the server stopped (exit status {code}){}", self.said()));
                         }
-                        if Instant::now() >= stop {
+                        let now = Instant::now();
+                        if now >= stop {
                             return Err(format!("the server closed its output before replying{}", self.said()));
                         }
-                        std::thread::sleep(Duration::from_millis(5));
+                        std::thread::sleep(step.min(stop - now));
+                        step = (step * 2).min(Duration::from_millis(5));
                     }
                 }
             }
@@ -164,8 +173,10 @@ impl Drop for Process {
     fn drop(&mut self) {
         self.stdin.take();
         let stop = Instant::now() + Duration::from_millis(100);
+        let mut step = Duration::from_micros(200);
         while let Ok(None) = self.child.try_wait() {
-            if Instant::now() >= stop {
+            let now = Instant::now();
+            if now >= stop {
                 // Only signal the process group this transport created, while its leader is unreaped.
                 if self.own_group {
                     crate::platform::signal_group(&self.child, rustix::process::Signal::KILL);
@@ -175,7 +186,8 @@ impl Drop for Process {
                 let _ = self.child.wait();
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(step.min(stop - now));
+            step = (step * 2).min(Duration::from_millis(5));
         }
     }
 }

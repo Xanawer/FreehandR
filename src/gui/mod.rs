@@ -21,11 +21,12 @@ mod rewind;
 use crate::modelicons as models;
 use crate::projects as store;
 mod theme;
+mod tuning_stats;
 mod view;
 
 use crate::chat::{Chat, Draft, Notify};
 use crate::cli::KEY_SERVICES;
-use crate::runtime::auth;
+use crate::runtime::{auth, tuning};
 use crate::session::{self, Info};
 use crate::util;
 use eframe::egui;
@@ -110,10 +111,42 @@ struct Toast {
     until: f64,
 }
 
+struct SidebarKey {
+    sessions_rev: u64,
+    sessions_len: usize,
+    added_len: usize,
+    hidden_len: usize,
+    working_first: bool,
+    query: String,
+    shown_cwd: Option<PathBuf>,
+    busy: Vec<PathBuf>,
+}
+
+struct SidebarCache {
+    key: SidebarKey,
+    groups: Vec<store::Project>,
+    working: Vec<(String, store::Row)>,
+}
+
+struct SettingsSnapshot {
+    rtk_detail: String,
+    pxpipe_detail: String,
+    chatgpt_detail: String,
+    copilot_ready: bool,
+    copilot_detail: String,
+}
+
 struct App {
     settings: store::Settings,
     preferences: communication::Preferences,
+    tuning: tuning::Tuning,
+    tuning_stats: tuning_stats::Panel,
     sessions: Vec<Info>,
+    sessions_rev: u64,
+    bg_refresh: Option<std::sync::mpsc::Receiver<Vec<Info>>>,
+    sidebar_cache: Option<SidebarCache>,
+    settings_cache: Option<SettingsSnapshot>,
+    was_focused: bool,
     refreshed: f64,
     open: Vec<Open>,
     current: usize,
@@ -128,7 +161,7 @@ struct App {
     status: Option<Job>,
     /// Signed in with ChatGPT, as the last `freehand status` found it.
     signed_in: bool,
-    oauth: [bool; 2],
+    oauth: [bool; auth::oauth::OAuth::ALL.len()],
     login: Option<(Job, &'static str)>,
     device: Option<copilot::DeviceLogin>,
     consent: bool,
@@ -165,7 +198,14 @@ impl App {
         let mut app = App {
             settings,
             preferences: Default::default(),
+            tuning: Default::default(),
+            tuning_stats: Default::default(),
             sessions,
+            sessions_rev: 0,
+            bg_refresh: None,
+            sidebar_cache: None,
+            settings_cache: None,
+            was_focused: true,
             refreshed: util::now(),
             open: vec![Open::new(chat)],
             current: 0,
@@ -203,9 +243,9 @@ impl App {
         self.toast = Some(Toast { text: text.into(), error, until: util::now() + if error { 8.0 } else { 4.0 } });
     }
 
-    fn refresh(&mut self) {
-        self.open[self.current].chat.refresh();
-        self.sessions = session::all_sessions();
+    fn apply_sessions(&mut self, sessions: Vec<Info>) {
+        self.sessions = sessions;
+        self.sessions_rev = self.sessions_rev.wrapping_add(1);
         // Background titles can arrive after the service has announced the end of the turn.
         if let Some(dir) = &self.chat().dir {
             if let Some(info) = self.sessions.iter().find(|i| i.path == *dir && !i.title.is_empty()) {
@@ -214,6 +254,45 @@ impl App {
         }
         self.refreshed = util::now();
         self.refresh_inbox();
+    }
+
+    fn refresh(&mut self) {
+        self.open[self.current].chat.refresh();
+        self.bg_refresh = None;
+        self.apply_sessions(session::all_sessions());
+    }
+
+    fn start_bg_refresh(&mut self) {
+        if self.bg_refresh.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_refresh = Some(rx);
+        let notify = self.notify.clone();
+        std::thread::spawn(move || {
+            let sessions = session::all_sessions();
+            if tx.send(sessions).is_ok() {
+                notify();
+            }
+        });
+    }
+
+    pub(super) fn settings_snapshot(&mut self) -> &SettingsSnapshot {
+        let signed_in = self.signed_in;
+        self.settings_cache.get_or_insert_with(|| {
+            let rtk_detail = format!("{} · Shorten long command results", tuning::rtk_status());
+            let pxpipe_detail = format!("{} · Shorten Bash timing and exit lines", tuning::pxpipe_status());
+            let chatgpt_detail = chatgpt_detail(auth::Store::default().active().filter(|_| signed_in));
+            let copilot_ready = crate::runtime::copilot::ready();
+            let status = crate::runtime::copilot::cached_status();
+            let name = util::s(&status, "login");
+            let copilot_detail = match (copilot_ready, name.is_empty()) {
+                (true, false) => format!("Signed in as {}", util::clean(name)),
+                (true, true) => "Configured through the SDK".into(),
+                (false, _) => "Requires the official Copilot SDK".into(),
+            };
+            SettingsSnapshot { rtk_detail, pxpipe_detail, chatgpt_detail, copilot_ready, copilot_detail }
+        })
     }
 
     fn chat(&self) -> &Chat {
@@ -362,8 +441,21 @@ impl App {
         if let Some(error) = attachment_error {
             self.say(error, true);
         }
-        if ended || util::now() - self.refreshed > 5.0 {
+        if let Some(rx) = &self.bg_refresh {
+            match rx.try_recv() {
+                Ok(sessions) => {
+                    self.bg_refresh = None;
+                    self.open[self.current].chat.refresh();
+                    self.apply_sessions(sessions);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.bg_refresh = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if ended {
             self.refresh();
+        } else if util::now() - self.refreshed > 5.0 {
+            self.start_bg_refresh();
         }
         let done: Vec<String> =
             self.model_jobs.iter().filter(|(_, j)| j.finished().is_some()).map(|(p, _)| p.clone()).collect();
@@ -383,10 +475,15 @@ impl App {
             self.signed_in = auth::Store::default().has_login();
             self.oauth = auth::oauth::OAuth::ALL.map(|p| auth::Store::default().has_oauth(p));
             self.saved_keys = auth::Store::default().api_keys().keys().cloned().collect();
+            self.settings_cache = None;
         }
         if let Some((out, what)) = self.login.as_ref().and_then(|(j, w)| j.finished().map(|o| (o, *w))) {
             self.login = None;
-            if out.ok && matches!(what, "CLIProxy" | "Codex OAuth" | "Claude OAuth") && self.chat().dir.is_none() {
+            self.settings_cache = None;
+            if out.ok
+                && matches!(what, "CLIProxy" | "Codex OAuth" | "Claude OAuth" | "Claude Code OAuth")
+                && self.chat().dir.is_none()
+            {
                 let chat = self.chat();
                 let next = if chat.is_loose() {
                     Chat::new_loose(Default::default())
@@ -508,6 +605,9 @@ impl App {
 
     fn open_settings(&mut self) {
         self.preferences = communication::Preferences::load();
+        self.tuning = tuning::Tuning::load().unwrap_or_default();
+        self.tuning_stats = Default::default();
+        self.settings_cache = None;
         self.dialog = Some(Dialog::Settings);
         self.check_status();
     }
@@ -540,7 +640,7 @@ impl App {
             self.dialog = Some(Dialog::Search(Default::default()));
         }
         ui.add_space(3.);
-        let badge = self.inbox.badge();
+        let badge = self.inbox.badge().to_owned();
         if nav_row(ui, "activity", "Activity", &badge, NavLook::Plain, p).clicked() {
             self.open_activity();
         }
@@ -568,18 +668,47 @@ impl App {
                 self.search = None;
             }
         }
-        let query = self.search.as_deref().unwrap_or_default().trim();
+        let query = self.search.as_deref().unwrap_or_default().trim().to_owned();
         let shown_cwd = (!self.chat().is_loose()).then(|| self.chat().cwd.clone());
-        let mut groups = store::projects(&self.sessions, &self.settings.projects, shown_cwd.as_deref());
-        let loose = store::loose(&self.sessions);
-        if !loose.is_empty() {
-            groups.push(store::Project { path: None, name: "No project".into(), sessions: loose, missing: false });
-        }
-        let mut groups = store::filter(groups, query);
         let current = self.chat().dir.clone();
-        let mut busy = self.inbox.running();
+        let mut busy = self.inbox.running().clone();
         busy.extend(self.open.iter().filter(|o| o.chat.busy()).filter_map(|o| o.chat.dir.clone()));
-        let working = if self.settings.working_first { store::take_working(&mut groups, &busy) } else { vec![] };
+        let mut busy_sorted: Vec<PathBuf> = busy.iter().cloned().collect();
+        busy_sorted.sort();
+        let cache_hit = self.sidebar_cache.as_ref().is_some_and(|c| {
+            c.key.sessions_rev == self.sessions_rev
+                && c.key.sessions_len == self.sessions.len()
+                && c.key.added_len == self.settings.projects.added.len()
+                && c.key.hidden_len == self.settings.projects.hidden.len()
+                && c.key.working_first == self.settings.working_first
+                && c.key.query == query
+                && c.key.shown_cwd == shown_cwd
+                && c.key.busy == busy_sorted
+        });
+        if !cache_hit {
+            let mut groups = store::projects(&self.sessions, &self.settings.projects, shown_cwd.as_deref());
+            let loose = store::loose(&self.sessions);
+            if !loose.is_empty() {
+                groups.push(store::Project { path: None, name: "No project".into(), sessions: loose, missing: false });
+            }
+            let mut groups = store::filter(groups, &query);
+            let working = if self.settings.working_first { store::take_working(&mut groups, &busy) } else { vec![] };
+            self.sidebar_cache = Some(SidebarCache {
+                key: SidebarKey {
+                    sessions_rev: self.sessions_rev,
+                    sessions_len: self.sessions.len(),
+                    added_len: self.settings.projects.added.len(),
+                    hidden_len: self.settings.projects.hidden.len(),
+                    working_first: self.settings.working_first,
+                    query: query.clone(),
+                    shown_cwd: shown_cwd.clone(),
+                    busy: busy_sorted,
+                },
+                groups,
+                working,
+            });
+        }
+        let SidebarCache { groups, working, .. } = self.sidebar_cache.as_ref().unwrap();
         let drafts: HashSet<PathBuf> =
             self.open.iter().filter(|o| o.has_draft() && !o.chat.busy()).filter_map(|o| o.chat.dir.clone()).collect();
         let now = util::now();
@@ -592,7 +721,7 @@ impl App {
                     let text = if query.is_empty() { "Add a folder with + to start." } else { "Nothing found." };
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(text).font(theme::font(13.0)).color(p.faint));
+                        ui.label(RichText::new(text).font(theme::secondary_font()).color(p.secondary));
                     });
                 }
                 let state = |row: &store::Row| RowState {
@@ -602,14 +731,14 @@ impl App {
                     draft: drafts.contains(&row.dir),
                 };
                 if !working.is_empty() {
-                    for (name, row) in &working {
+                    for (name, row) in working {
                         if let Some(c) = session_row(ui, row, state(row), now, p, Some(name)) {
                             clicked = Some(c);
                         }
                     }
                     hairline(ui, p);
                 }
-                for g in &groups {
+                for g in groups {
                     let key = g.path.as_ref().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
                     let fold_id = Id::unique(("folded", &key));
                     let folded = query.is_empty() && ui.ctx().data(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
@@ -742,8 +871,14 @@ impl App {
         let started = chat.dir.is_some();
         let title = if chat.title.is_empty() { "New conversation".to_string() } else { chat.title.clone() };
         let dir = chat.dir.clone();
-        let pinned = dir.as_deref().is_some_and(|d| flag_of(d, "pinned"));
-        let archived = dir.as_deref().is_some_and(|d| flag_of(d, "archived"));
+        let cached_flags = dir.as_deref().and_then(|d| {
+            self.sessions.iter().find(|i| i.path == d).map(|i| {
+                (
+                    i.data.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
+                    i.data.get("archived").and_then(|x| x.as_bool()).unwrap_or(false),
+                )
+            })
+        });
         let mut chosen: Option<MenuItem> = None;
         let rect = ui.max_rect();
         let mut left = rect.left();
@@ -757,10 +892,12 @@ impl App {
                 }
                 left = ui.cursor().left() + 8.0;
             }
-            if dir.is_some() {
+            if let Some(d) = dir.as_deref() {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let r = view::icon_button(ui, "moreVertical", 16.0, 28.0, p.muted, "");
                     view::menu(&r, p).width(SESSION_MENU_WIDTH).show(|ui| {
+                        let (pinned, archived) =
+                            cached_flags.unwrap_or_else(|| (flag_of(d, "pinned"), flag_of(d, "archived")));
                         chosen = session_menu(ui, pinned, archived);
                     });
                     let tint = if self.drawer.open { p.violet } else { p.muted };
@@ -782,12 +919,12 @@ impl App {
             })
         });
         let crumb = (started && !project.is_empty())
-            .then(|| ui.fonts_mut(|f| f.layout_job(view::line(&project, theme::font(11.0), p.muted, width))));
+            .then(|| ui.fonts_mut(|f| f.layout_job(view::line(&project, theme::secondary_font(), p.secondary, width))));
         let height = title_g.size().y + crumb.as_ref().map_or(0.0, |c| c.size().y + 2.0);
         let mut y = rect.center().y - height / 2.0;
         if let Some(c) = crumb {
             let h = c.size().y;
-            ui.painter().galley(egui::pos2(left, y), c, p.muted);
+            ui.painter().galley(egui::pos2(left, y), c, p.secondary);
             y += h + 2.0;
         }
         ui.painter().galley(egui::pos2(left, y), title_g, p.ink);
@@ -835,6 +972,8 @@ impl App {
         let bold = ui.fonts_mut(|f| f.layout_no_wrap(name, theme::font_semibold(14.5), p.ink));
         let w = 16.0 + 8.0 + lead.size().x + bold.size().x + 8.0 + 13.0 + 28.0;
         let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("Work in {}", bold.text())));
+        view::focus_ring(ui, &r, p);
         if r.hovered() {
             ui.painter().rect_filled(rect, 8.0, p.hover);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -868,29 +1007,47 @@ impl App {
             chat.cwd.display().to_string()
         });
         let current = (!loose).then(|| chat.cwd.clone());
-        let projects = store::projects(&self.sessions, &self.settings.projects, current.as_deref());
-        view::menu(&r, p).width(280.0).show(|ui| {
+        let menu = view::menu(&r, p).width(280.0);
+        // The toggle takes effect in show. Focus the checked choice once, not as the user scrolls away.
+        let opening = !menu.is_open();
+        menu.show(|ui| {
+            let projects = store::projects(&self.sessions, &self.settings.projects, current.as_deref());
+            let choice = |ui: &mut Ui, name: &str, selected: bool| {
+                let row = view::menu_row(ui, name, selected, p.ink);
+                if opening && selected {
+                    row.request_focus();
+                }
+                row.widget_info(|| egui::WidgetInfo::selected(egui::Role::MenuItemRadio, true, selected, name));
+                row
+            };
             let room = (ui.ctx().content_rect().height() - 130.0).clamp(64.0, 300.0);
-            overlay_scroll(room).show(ui, |ui| {
+            overlay_scroll(room).animated(false).show(ui, |ui| {
                 for g in projects.iter().filter(|g| !g.missing) {
                     let Some(path) = &g.path else { continue };
-                    if view::menu_row(ui, &g.name, current.as_ref() == Some(path), p.ink)
-                        .on_hover_text(path.display().to_string())
-                        .clicked()
-                    {
+                    let row = choice(ui, &g.name, current.as_ref() == Some(path));
+                    if row.gained_focus() {
+                        row.scroll_to_me(None);
+                    }
+                    if row.on_hover_text(path.display().to_string()).clicked() {
                         actions.push(Action::WorkIn(Some(path.clone())));
                         ui.close();
                     }
                 }
             });
-            if view::menu_row(ui, "No project", loose, p.ink).clicked() {
+            if choice(ui, "No project", loose).clicked() {
                 actions.push(Action::WorkIn(None));
                 ui.close();
             }
             hairline(ui, p);
-            if view::menu_row(ui, "Choose a folder…", false, p.soft).clicked() {
+            let label = "Choose a folder…";
+            let choose = view::menu_row(ui, label, false, p.soft);
+            choose.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, true, label));
+            if choose.clicked() {
                 actions.push(Action::AddFolder);
                 ui.close();
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                r.request_focus();
             }
         });
     }
@@ -1123,11 +1280,7 @@ impl App {
     }
 
     fn desktop_toggle(&mut self, ui: &mut Ui, label: &str, detail: &str, key: &str, on: bool, p: &Palette) {
-        let mut value = if on { "on" } else { "off" }.to_string();
-        detail_row(ui, label, detail, p, |ui| {
-            segmented(ui, &mut value, &[("off", "Off"), ("on", "On")], p);
-        });
-        if (value == "on") != on {
+        if toggle_changed(ui, label, detail, on, p) {
             match session::save_setting(key, json!(!on)) {
                 Ok(()) => self.settings = store::Settings::load(),
                 Err(e) => self.say(e, true),
@@ -1184,11 +1337,44 @@ impl App {
             );
         });
         self.communication(ui, p);
+        group_label(ui, "Token savings · FreehandR only", p);
+        let (rtk_detail, pxpipe_detail, chatgpt_detail) = {
+            let snap = self.settings_snapshot();
+            (snap.rtk_detail.clone(), snap.pxpipe_detail.clone(), snap.chatgpt_detail.clone())
+        };
+        group(ui, p, |ui| {
+            let rtk = toggle_changed(ui, "RTK", &rtk_detail, self.tuning.rtk, p).then_some(!self.tuning.rtk);
+            hairline(ui, p);
+            let pxpipe =
+                toggle_changed(ui, "PXPipe", &pxpipe_detail, self.tuning.pxpipe, p).then_some(!self.tuning.pxpipe);
+            hairline(ui, p);
+            let detail = "30 days of counts on this device. No prompts or uploads.";
+            let record = toggle_changed(ui, "Local telemetry", detail, self.tuning.telemetry, p)
+                .then_some(!self.tuning.telemetry);
+            if rtk.is_some() || pxpipe.is_some() || record.is_some() {
+                match tuning::Tuning::save(rtk, pxpipe, record) {
+                    Ok(()) => {
+                        self.tuning = tuning::Tuning::load().unwrap_or_default();
+                        self.tuning_stats.invalidate();
+                        self.settings_cache = None;
+                    }
+                    Err(e) => self.say(e, true),
+                }
+            }
+            Frame::new().inner_margin(Margin::symmetric(14, 4)).show(ui, |ui| {
+                body(
+                    ui,
+                    "RTK keeps the original log. PXPipe receives numbers and the model name only, \
+                    for GPT-6.3 Astra and GPT-6.2 Sol on ChatGPT or CLIProxy.",
+                    p,
+                );
+                self.tuning_stats.show(ui, self.open[self.current].chat.dir.as_deref(), p);
+            });
+        });
         group_label(ui, "ChatGPT", p);
         let working = self.login.is_some() || self.device.is_some();
         group(ui, p, |ui| {
-            let detail = chatgpt_detail(auth::Store::default().active().filter(|_| self.signed_in));
-            detail_row(ui, "ChatGPT plan", &detail, p, |ui| {
+            detail_row(ui, "ChatGPT plan", &chatgpt_detail, p, |ui| {
                 ui.add_enabled_ui(!working, |ui| {
                     let (label, args, what) = chatgpt_action(self.signed_in);
                     if button(ui, label, false, p) {
@@ -1202,10 +1388,15 @@ impl App {
         group(ui, p, |ui| {
             for (i, provider) in auth::oauth::OAuth::ALL.into_iter().enumerate() {
                 let signed = self.oauth[i];
-                let detail = if signed { "Signed in" } else { "Sign in and use for new chats" };
+                let (detail, action) = match (provider, signed) {
+                    (auth::oauth::OAuth::ClaudeCode, true) => ("Linked to Claude Code", "Disconnect"),
+                    (auth::oauth::OAuth::ClaudeCode, false) => ("Use the installed CLI for new chats", "Connect"),
+                    (_, true) => ("Signed in", "Sign out"),
+                    (_, false) => ("Sign in and use for new chats", "Sign in"),
+                };
                 detail_row(ui, provider.label(), detail, p, |ui| {
                     ui.add_enabled_ui(!working, |ui| {
-                        if button(ui, if signed { "Sign out" } else { "Sign in" }, !signed, p) {
+                        if button(ui, action, !signed, p) {
                             let ctx = self.notify.clone();
                             let args: &[&str] = if signed {
                                 &["logout", provider.id()]
@@ -1223,7 +1414,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 ui.add(egui::Spinner::new().size(12.0).color(p.faint));
-                let text = if matches!(*what, "ChatGPT sign-in" | "Codex OAuth" | "Claude OAuth") {
+                let text = if matches!(*what, "ChatGPT sign-in" | "Codex OAuth" | "Claude OAuth" | "Claude Code OAuth")
+                {
                     "Finish the sign-in in your browser…"
                 } else {
                     "Working…"
@@ -1494,7 +1686,8 @@ fn nav_row(ui: &mut Ui, icon: &str, text: &str, kbd: &str, look: NavLook, p: &Pa
         (theme::font(13.0), if r.hovered() { p.ink } else { p.soft })
     };
     ui.painter().text(egui::pos2(rect.left() + 36.0, cy), egui::Align2::LEFT_CENTER, text, font, color);
-    ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, kbd, theme::mono(11.0), p.faint);
+    let right = egui::pos2(rect.right() - 10.0, cy);
+    ui.painter().text(right, egui::Align2::RIGHT_CENTER, kbd, theme::mono(12.5), p.secondary);
     r
 }
 
@@ -1503,7 +1696,7 @@ fn projects_heading(ui: &mut Ui, p: &Palette) -> Option<Click> {
     ui.horizontal(|ui| {
         ui.set_height(30.0);
         ui.add_space(8.0);
-        ui.label(RichText::new("Projects").font(theme::font_medium(11.5)).color(p.faint));
+        ui.label(RichText::new("Projects").font(theme::font_medium(13.0)).color(p.secondary));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             let add = view::icon_button(ui, "plus", 15.0, 24.0, p.muted, "Add projects");
             view::menu(&add, p).width(224.).align(egui::RectAlign::BOTTOM_END).show(|ui| {
@@ -1536,7 +1729,7 @@ fn project_filter(ui: &mut Ui, query: &mut String, p: &Palette) -> bool {
                 ui.add(
                     egui::TextEdit::singleline(query)
                         .id(Id::unique("search"))
-                        .hint_text(RichText::new("Search projects and threads").color(p.faint))
+                        .hint_text(RichText::new("Search projects and threads").color(p.secondary))
                         .font(theme::font(13.))
                         .frame(Frame::new())
                         .desired_width(ui.available_width() - 26.),
@@ -1623,7 +1816,14 @@ fn session_row(
     project: Option<&str>,
 ) -> Option<Click> {
     let height = if project.is_some() { 44. } else { 29. };
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+    // Keep keyboard focus on the same conversation when the working list reorders.
+    let r = ui.interact(rect, Id::unique(("session-row", &row.dir)), Sense::click());
+    let title = if row.title.is_empty() { "New conversation" } else { row.title.as_str() };
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, s.current, title));
+    if r.gained_focus() {
+        r.scroll_to_me(None);
+    }
     // Keep drawing the anchor when the pointer moves onto the popup, even if the list reorders.
     let menu_id = Id::unique(("session-menu", &row.dir));
     let hot = r.hovered() || ui.rect_contains_pointer(rect) || egui::Popup::is_id_open(ui.ctx(), menu_id);
@@ -1634,31 +1834,31 @@ fn session_row(
     }
     let cy = rect.top() + 14.5;
     if let Some(name) = project {
-        let label = view::line(name, theme::font(11.5), p.muted, rect.width() - 35.);
+        let label = view::line(name, theme::secondary_font(), p.secondary, rect.width() - 35.);
         let galley = ui.fonts_mut(|f| f.layout_job(label));
-        ui.painter().galley(rect.min + egui::vec2(24., 23.), galley, p.muted);
+        ui.painter().galley(rect.min + egui::vec2(24., 23.), galley, p.secondary);
     }
     let dot = egui::pos2(rect.left() + 12.5, cy);
     if s.busy {
         // the logo's colours flowing through the dot
-        let t = ui.input(|i| i.time) as f32;
+        let (t, focused) = ui.input(|i| (i.time as f32, i.viewport().focused != Some(false)));
         let k = (t / 2.6).fract() * (theme::SPECTRUM.len() - 1) as f32;
         let (a, b) = (k.floor() as usize, (k.floor() as usize + 1).min(theme::SPECTRUM.len() - 1));
         let color = theme::SPECTRUM[a].lerp_to_gamma(theme::SPECTRUM[b], k.fract());
         ui.painter().circle_filled(dot, 4.5, color);
-        ui.ctx().request_repaint_after(Duration::from_millis(60));
+        if focused {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
     } else if s.unread {
         ui.painter().circle_filled(dot, 4.5, p.ok);
     } else if s.draft {
         icons::paint(ui, Rect::from_center_size(dot, egui::vec2(12.0, 12.0)), "pencil", 12.0, p.muted);
     }
-    let title = if row.title.is_empty() { "New conversation" } else { row.title.as_str() };
+    view::focus_ring(ui, &r, p);
     let (font, color) = if s.current { (theme::font_medium(13.5), p.ink) } else { (theme::font(13.5), p.soft) };
-    let job = egui::text::LayoutJob {
-        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0 - 44.0),
-        ..egui::text::LayoutJob::single_section(title.to_string(), egui::TextFormat::simple(font, color))
-    };
+    let job = view::line(title, font, color, rect.width() - 24.0 - 44.0);
     let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let clipped = galley.elided;
     ui.painter().galley(egui::pos2(rect.left() + 24.0, cy - galley.size().y / 2.0), galley, color);
     let mut out = None;
     if hot {
@@ -1676,15 +1876,19 @@ fn session_row(
             egui::pos2(rect.right() - 8.0, cy),
             egui::Align2::RIGHT_CENTER,
             age,
-            theme::font(11.5),
-            p.faint,
+            theme::secondary_font(),
+            p.secondary,
         );
     }
     if out.is_none() && r.clicked() {
         out = Some(Click::Open(row.dir.clone()));
     }
-    if r.secondary_clicked() {
-        r.on_hover_text(&row.title);
+    if clipped && ui.is_rect_visible(rect) && !egui::Popup::is_any_open(ui.ctx()) {
+        let tip = if r.has_focus() { egui::Tooltip::for_widget(&r) } else { egui::Tooltip::for_enabled(&r) };
+        tip.show(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.add(egui::Label::new(title).wrap());
+        });
     }
     out
 }
@@ -1692,12 +1896,12 @@ fn session_row(
 /// "No sessions yet", "Show all 80" (`.proj .none`, `.proj .all`).
 fn note_row(ui: &mut Ui, text: &str, p: &Palette) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 23.0), Sense::click());
-    let color = if r.hovered() && text.starts_with("Show") { p.ink } else { p.faint };
+    let color = if r.hovered() && text.starts_with("Show") { p.ink } else { p.secondary };
     ui.painter().text(
         rect.left_center() + egui::vec2(24.0, 0.0),
         egui::Align2::LEFT_CENTER,
         text,
-        theme::font(12.0),
+        theme::secondary_font(),
         color,
     );
     r
@@ -1800,6 +2004,14 @@ fn group(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
             ui.spacing_mut().item_spacing.y = 4.0;
             add(ui);
         });
+}
+
+fn toggle_changed(ui: &mut Ui, label: &str, detail: &str, on: bool, p: &Palette) -> bool {
+    let mut value = if on { "on" } else { "off" }.to_string();
+    detail_row(ui, label, detail, p, |ui| {
+        segmented(ui, &mut value, &[("off", "Off"), ("on", "On")], p);
+    });
+    (value == "on") != on
 }
 
 fn setting_row(ui: &mut Ui, label: &str, p: &Palette, control: impl FnOnce(&mut Ui)) {
@@ -1961,10 +2173,11 @@ impl eframe::App for App {
         self.dialogs(ui, &p);
         media::modal(&ctx);
         if let Some(t) = &self.toast {
-            if util::now() > t.until {
+            let now = util::now();
+            if now > t.until {
                 self.toast = None;
             } else {
-                let (text, error) = (t.text.clone(), t.error);
+                let (text, error, left) = (t.text.clone(), t.error, (t.until - now).clamp(0.05, 8.0));
                 egui::Area::new(Id::unique("toast")).anchor(egui::Align2::CENTER_TOP, [0.0, 16.0]).show(&ctx, |ui| {
                     view::popup_frame(&p).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                         ui.set_max_width(520.0);
@@ -1972,14 +2185,16 @@ impl eframe::App for App {
                         ui.add(egui::Label::new(RichText::new(text).font(theme::font(13.0)).color(color)).wrap());
                     });
                 });
-                ctx.request_repaint_after(Duration::from_millis(500));
+                ctx.request_repaint_after(Duration::from_secs_f64(left));
             }
         }
-        // Pick up turns from other Freehand processes even without local mouse or keyboard input.
-        ctx.request_repaint_after(Duration::from_secs(5));
-        if self.status.is_some() || self.login.is_some() || !self.model_jobs.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(300));
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        if focused && !self.was_focused && util::now() - self.refreshed > 5.0 {
+            self.start_bg_refresh();
         }
+        self.was_focused = focused;
+        // Pick up turns from other Freehand processes even without local mouse or keyboard input.
+        ctx.request_repaint_after(Duration::from_secs(if focused { 5 } else { 30 }));
     }
 }
 

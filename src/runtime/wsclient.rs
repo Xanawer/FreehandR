@@ -124,9 +124,9 @@ impl Chain {
             self.pending.push_back(text);
         }
     }
-    fn event(&mut self, d: Value, hooks: &mut dyn Hooks) -> Result<bool, CallError> {
-        let kind = s(&d, "type");
-        match kind {
+    fn event(&mut self, mut d: Value, hooks: &mut dyn Hooks) -> Result<bool, CallError> {
+        let kind = s(&d, "type").to_owned();
+        match kind.as_str() {
             "response.steer.accepted" => {
                 if let Some(text) = self.pending.pop_front() {
                     self.accepted.push(text);
@@ -147,19 +147,24 @@ impl Chain {
                     self.items.clear();
                     self.ended = false;
                 }
-                hooks.on_stream(kind, &d)?;
-                match kind {
+                hooks.on_stream(&kind, &d)?;
+                match kind.as_str() {
                     "response.output_item.done" if d["item"].is_object() => {
                         let index = d["output_index"].as_u64().unwrap_or(self.items.len() as u64);
-                        self.items.push((index, d["item"].clone()));
+                        self.items.push((index, d["item"].take()));
                     }
                     "response.completed" | "response.incomplete" => {
-                        let mut last = Value::Object(d["response"].as_object().cloned().unwrap_or_default());
+                        let mut last = match d.get_mut("response").map(Value::take) {
+                            Some(Value::Object(m)) => Value::Object(m),
+                            _ => Value::Object(Obj::new()),
+                        };
                         if !self.items.is_empty() {
                             self.items.sort_by_key(|p| p.0);
                             last["output"] = Value::Array(self.items.drain(..).map(|p| p.1).collect());
                         }
-                        self.output.extend(last["output"].as_array().into_iter().flatten().cloned());
+                        if let Some(Value::Array(items)) = last.get("output") {
+                            self.output.extend(items.iter().cloned());
+                        }
                         if let Some(prev) = self.last.replace(last) {
                             self.previous.push(prev);
                         }

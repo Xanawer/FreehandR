@@ -1,5 +1,5 @@
 //! Self-contained HTML exports use the same journal as resume. Treat model text and terminal output as data.
-use super::{bash_output, timeline};
+use super::{timeline_and_pictures, OutputReader};
 use crate::runtime::{agent::VERSION, images::image_mime};
 use crate::util::{self, commas, s, splitlines, truthy};
 use crate::{pyjson, render, session};
@@ -15,8 +15,33 @@ const CSS: &str = include_str!("../../assets/export.css");
 const MAX_OUTPUT_LINES: usize = 400;
 const MAX_IMAGE: u64 = 8_000_000;
 
+fn escape_into(out: &mut String, v: &str) {
+    let bytes = v.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#x27;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&v[start..i]);
+        }
+        out.push_str(rep);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&v[start..]);
+    }
+}
+
 fn escape(v: &str) -> String {
-    v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")
+    let mut out = String::with_capacity(v.len());
+    escape_into(&mut out, v);
+    out
 }
 
 fn safe_url(value: &str, image: bool) -> bool {
@@ -127,7 +152,7 @@ fn arg<'a>(entry: &'a Value, key: &str) -> &'a str {
     args[key].as_str().filter(|v| !v.is_empty()).unwrap_or_else(|| s(args, "_truncated"))
 }
 
-fn bash(dir: &Path, e: &Value) -> String {
+fn bash(outputs: &OutputReader, e: &Value) -> String {
     let r = &e["result"];
     let command = arg(e, "command");
     let killed = truthy(r.get("killed"));
@@ -142,7 +167,7 @@ fn bash(dir: &Path, e: &Value) -> String {
     if !r["duration_s"].is_null() {
         side += &format!(" · {}s", pyjson::dumps(&r["duration_s"]));
     }
-    let output = bash_output(dir, e);
+    let output = outputs.bash_output(e);
     let lines: Vec<_> = splitlines(output.trim_end_matches('\n')).collect();
     let mut body = format!("<pre class=\"out\"><code>$ {}</code></pre>", escape(command));
     if !lines.is_empty() {
@@ -203,8 +228,15 @@ fn patch(cwd: &Path, e: &Value) -> String {
         } else {
             ""
         };
-        let text = if line.is_empty() { " ".into() } else { escape(line) };
-        body += &format!("<div class=\"{class}\">{text}</div>");
+        body.push_str("<div class=\"");
+        body.push_str(class);
+        body.push_str("\">");
+        if line.is_empty() {
+            body.push(' ');
+        } else {
+            escape_into(&mut body, line);
+        }
+        body.push_str("</div>");
     }
     body += "</div>";
     if !ok {
@@ -254,9 +286,11 @@ pub fn export_html(dir: &Path) -> String {
     let cwd = PathBuf::from(info.as_ref().and_then(|s| s.cwd()).unwrap_or_default());
     let started = info.as_ref().and_then(|s| s.data.get("created")).and_then(Value::as_str).unwrap_or("");
     let started = escape(&util::clip(&started.replace('T', " "), 16));
-    let mut images = super::pictures(dir);
-    let mut entries = vec![];
-    for e in timeline(dir) {
+    let (events, mut images) = timeline_and_pictures(dir);
+    let outputs = OutputReader::new(dir);
+    let canonical_cwd = cwd.is_absolute().then(|| cwd.canonicalize().ok()).flatten();
+    let mut entries = Vec::with_capacity(events.len());
+    for e in events {
         let text = s(&e, "text");
         let item = match s(&e, "kind") {
             "user" => {
@@ -274,7 +308,7 @@ pub fn export_html(dir: &Path) -> String {
                 escape(text)
             ),
             "assistant" => format!("<div class=\"entry reply\">{}</div>", markdown(text)),
-            "bash" => bash(dir, &e),
+            "bash" => bash(&outputs, &e),
             "apply_patch" => patch(&cwd, &e),
             "view_image" => {
                 let r = &e["result"];
@@ -282,8 +316,8 @@ pub fn export_html(dir: &Path) -> String {
                 let ok = r["ok"] != false;
                 // A copied or edited journal cannot read unrelated files into an export.
                 let local = cwd.join(path);
-                let in_project = cwd.is_absolute()
-                    && local.canonicalize().is_ok_and(|p| cwd.canonicalize().is_ok_and(|root| p.starts_with(root)));
+                let in_project =
+                    canonical_cwd.as_ref().is_some_and(|root| local.canonicalize().is_ok_and(|p| p.starts_with(root)));
                 let pic = if ok && in_project { image(&local).unwrap_or_default() } else { String::new() };
                 tool(ok, "View", &relative(&cwd, path), "", &pic)
             }

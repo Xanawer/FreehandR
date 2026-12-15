@@ -6,6 +6,58 @@ use serde_json::Value;
 
 const DIFF_LINES: usize = 400;
 
+enum PatchItem {
+    Header(String),
+    Line(String),
+    More(usize),
+}
+
+fn prepare_patch(raw: &str) -> Vec<PatchItem> {
+    let mut items = Vec::new();
+    let mut shown = 0usize;
+    let mut diff_lines_seen = 0usize;
+    let mut truncated = false;
+    for line in splitlines(raw) {
+        if truncated {
+            let trimmed = line.strip_prefix('\x1b').map_or(line, |_| "");
+            let starts_diff = if trimmed.is_empty() {
+                clean(line).starts_with(['+', '-', ' ', '@'])
+            } else {
+                line.starts_with(['+', '-', ' ', '@'])
+            };
+            if starts_diff {
+                diff_lines_seen += 1;
+            }
+            continue;
+        }
+        let cleaned = clean(line);
+        if cleaned.starts_with(['+', '-', ' ', '@']) {
+            diff_lines_seen += 1;
+        }
+        if cleaned.starts_with("diff --git ") {
+            let header = cleaned.split_once(" b/").map_or(cleaned.as_str(), |(_, p)| p).to_owned();
+            items.push(PatchItem::Header(header));
+            continue;
+        }
+        if ["index ", "--- ", "+++ ", "new file mode", "deleted file mode", "old mode", "new mode", "similarity index"]
+            .iter()
+            .any(|s| cleaned.starts_with(s))
+        {
+            continue;
+        }
+        shown += 1;
+        if shown > DIFF_LINES {
+            truncated = true;
+            continue;
+        }
+        items.push(PatchItem::Line(cleaned));
+    }
+    if truncated {
+        items.push(PatchItem::More(diff_lines_seen.saturating_sub(DIFF_LINES).max(1)));
+    }
+    items
+}
+
 impl Renderer {
     pub fn diff(&mut self, diff: &Value, since: &str) {
         self.close_line();
@@ -14,11 +66,11 @@ impl Renderer {
         let lead = self.lead();
         let since = clean(since);
         let files = diff["files"].as_array().cloned().unwrap_or_default();
-        let text = clean(s(diff, "patch"));
+        let items = prepare_patch(s(diff, "patch"));
         self.layout(false, move |width, _| {
             let room = width.saturating_sub(4);
             let mut lines = summary(&files, &since, room);
-            lines.extend(patch(&text, room));
+            lines.extend(patch(&items, room));
             lines
                 .into_iter()
                 .map(|row| {
@@ -81,49 +133,38 @@ fn summary(files: &[Value], since: &str, width: usize) -> Vec<Line> {
     lines
 }
 
-fn patch(text: &str, width: usize) -> Vec<Line> {
-    let mut lines = vec![];
-    let mut shown = 0;
-    for line in splitlines(text) {
-        if line.starts_with("diff --git ") {
-            lines.push(vec![]);
-            lines.push(vec![seg(line.split_once(" b/").map_or(line, |(_, p)| p), "bold")]);
-            continue;
-        }
-        if ["index ", "--- ", "+++ ", "new file mode", "deleted file mode", "old mode", "new mode", "similarity index"]
-            .iter()
-            .any(|s| line.starts_with(s))
-        {
-            continue;
-        }
-        shown += 1;
-        if shown > DIFF_LINES {
-            let left = splitlines(text)
-                .filter(|l| l.starts_with(['+', '-', ' ', '@']))
-                .count()
-                .saturating_sub(DIFF_LINES)
-                .max(1);
-            let msg = format!("… about {left} more lines · /diff PATH shows one file or folder");
-            lines.push(vec![seg(msg, "dim")]);
-            break;
-        }
-        let expanded = rich::plain(&rich::expand_tabs(&[seg(line, "")], 4));
-        let mut cut = fit(&expanded, width.max(20));
-        let style = if line.starts_with("@@") {
-            "diff.hunk"
-        } else if line.starts_with(['+', '-']) {
-            cut += &" ".repeat(width.saturating_sub(rich::cell_len(&cut)));
-            if line.starts_with('+') {
-                "diff.add.sign"
-            } else {
-                "diff.del.sign"
+fn patch(items: &[PatchItem], width: usize) -> Vec<Line> {
+    let mut lines = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            PatchItem::Header(name) => {
+                lines.push(vec![]);
+                lines.push(vec![seg(name, "bold")]);
             }
-        } else if line.starts_with('\\') || line.starts_with("Binary") {
-            "dim"
-        } else {
-            ""
-        };
-        lines.push(vec![seg(cut, style)]);
+            PatchItem::More(left) => {
+                let msg = format!("… about {left} more lines · /diff PATH shows one file or folder");
+                lines.push(vec![seg(msg, "dim")]);
+            }
+            PatchItem::Line(line) => {
+                let expanded = rich::expand_tabs_str(line, 4);
+                let mut cut = fit(&expanded, width.max(20));
+                let style = if line.starts_with("@@") {
+                    "diff.hunk"
+                } else if line.starts_with(['+', '-']) {
+                    cut += &" ".repeat(width.saturating_sub(rich::cell_len(&cut)));
+                    if line.starts_with('+') {
+                        "diff.add.sign"
+                    } else {
+                        "diff.del.sign"
+                    }
+                } else if line.starts_with('\\') || line.starts_with("Binary") {
+                    "dim"
+                } else {
+                    ""
+                };
+                lines.push(vec![seg(cut, style)]);
+            }
+        }
     }
     lines
 }

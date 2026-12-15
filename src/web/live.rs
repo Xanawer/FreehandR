@@ -59,7 +59,17 @@ struct Inner {
     suggestion: Value,
     prediction: Option<Arc<Shared>>,
     seq: u64,
-    events: VecDeque<Arc<Value>>,
+    events: VecDeque<Arc<String>>,
+}
+
+const EVENT_RING_CAP: usize = 2048;
+
+fn format_sse_frame(seq: u64, event: &Value) -> Arc<String> {
+    let body = pyjson::to_string(event, pyjson::UNICODE);
+    let mut frame = String::with_capacity(body.len() + 32);
+    use std::fmt::Write as _;
+    let _ = write!(frame, "id: {seq}\ndata: {body}\n\n");
+    Arc::new(frame)
 }
 
 impl Inner {
@@ -86,12 +96,12 @@ impl Inner {
         self.doing = doing(&e, &self.doing);
         self.seq += 1;
         e["seq"] = json!(self.seq);
-        if self.events.len() == 500 {
+        if self.events.len() == EVENT_RING_CAP {
             self.events.pop_front();
         }
-        self.events.push_back(Arc::new(e));
+        self.events.push_back(format_sse_frame(self.seq, &e));
     }
-    fn replay(&self, after: u64) -> Option<Vec<Arc<Value>>> {
+    fn replay(&self, after: u64) -> Option<Vec<Arc<String>>> {
         if after > self.seq || self.seq - after > self.events.len() as u64 {
             return None;
         }
@@ -353,7 +363,7 @@ impl Conversation {
             let missed = after.and_then(|n| v.replay(n));
             seq = v.seq;
             let hello = json!({"type":"hello","state":self.state_of(&v),"resumed":missed.is_some(),"seq":seq});
-            let mut pending = vec![Arc::new(hello)];
+            let mut pending = vec![format_sse_frame(seq, &hello)];
             pending.extend(missed.unwrap_or_default());
             pending
         };
@@ -361,13 +371,22 @@ impl Conversation {
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
             Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         )?;
+        let mut batch = String::new();
         while !closing.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire) {
             if pending.is_empty() && heartbeat.elapsed() >= interval {
                 out.write_all(b": ping\n\n")?;
                 heartbeat = Instant::now();
             }
-            for e in pending {
-                write!(out, "id: {}\ndata: {}\n\n", e["seq"], pyjson::to_string(&e, pyjson::UNICODE))?;
+            if pending.len() == 1 {
+                out.write_all(pending[0].as_bytes())?;
+            } else if !pending.is_empty() {
+                batch.clear();
+                let total: usize = pending.iter().map(|s| s.len()).sum();
+                batch.reserve(total.saturating_sub(batch.capacity()));
+                for frame in &pending {
+                    batch.push_str(frame);
+                }
+                out.write_all(batch.as_bytes())?;
             }
             out.flush()?;
             let v = self.inner.lock().unwrap();

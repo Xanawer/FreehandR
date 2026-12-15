@@ -41,24 +41,95 @@ fn type_of(v: &Map<String, Value>) -> Option<&str> {
 /// (JSON characters without image data, number of images) of transcript items. An image is hundreds of KB of
 /// base64 but only a thousand or two tokens, so a context estimate scaled by bytes must leave images out.
 pub fn text_size(value: &Value) -> (usize, usize) {
-    fn strip(v: &Value, images: &mut usize) -> Value {
+    fn str_chars(s: &str) -> usize {
+        let mut n = 2; // quotes
+        if s.is_ascii() {
+            for &b in s.as_bytes() {
+                n += match b {
+                    b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+                    0..=0x1f => 6,
+                    _ => 1,
+                };
+            }
+        } else {
+            for c in s.chars() {
+                n += match c {
+                    '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+                    c if (c as u32) < 0x20 => 6,
+                    _ => 1,
+                };
+            }
+        }
+        n
+    }
+    fn count(v: &Value, images: &mut usize) -> usize {
         match v {
+            Value::Null => 4,
+            Value::Bool(b) => {
+                if *b {
+                    4
+                } else {
+                    5
+                }
+            }
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    let mut len = usize::from(i < 0);
+                    let mut u = i.unsigned_abs();
+                    loop {
+                        len += 1;
+                        u /= 10;
+                        if u == 0 {
+                            break;
+                        }
+                    }
+                    len
+                } else if let Some(mut u) = n.as_u64() {
+                    let mut len = 0;
+                    loop {
+                        len += 1;
+                        u /= 10;
+                        if u == 0 {
+                            break;
+                        }
+                    }
+                    len
+                } else {
+                    pyjson::float_repr(n.as_f64().unwrap_or(0.0)).len()
+                }
+            }
+            Value::String(s) => str_chars(s),
+            Value::Array(a) => {
+                if a.is_empty() {
+                    return 2;
+                }
+                let mut total = 2 + (a.len() - 1) * 2; // '[' + ']' + ", " separators
+                for x in a {
+                    total += count(x, images);
+                }
+                total
+            }
             Value::Object(m) => {
                 if let Some(t) = type_of(m) {
                     if IMAGE_TYPES.contains(&t) {
                         *images += 1;
-                        return json!({"type": t});
+                        // {"type": "<t>"}
+                        return 10 + str_chars(t);
                     }
                 }
-                Value::Object(m.iter().map(|(k, x)| (k.clone(), strip(x, images))).collect())
+                if m.is_empty() {
+                    return 2;
+                }
+                let mut total = 2 + (m.len() - 1) * 2;
+                for (k, x) in m {
+                    total += str_chars(k) + 2 + count(x, images); // key + ": " + val
+                }
+                total
             }
-            Value::Array(a) => Value::Array(a.iter().map(|x| strip(x, images)).collect()),
-            other => other.clone(),
         }
     }
     let mut images = 0;
-    let stripped = strip(value, &mut images);
-    (pyjson::to_string(&stripped, pyjson::UNICODE).chars().count(), images)
+    (count(value, &mut images), images)
 }
 
 /// The context after an edit, from the context before it (`t0` tokens): text scaled by its size, images counted.
@@ -91,6 +162,24 @@ fn be16(b: &[u8]) -> i64 {
 
 /// {"kb": size, "w": width, "h": height} of a base64 image (width and height when the header gives them).
 pub fn image_size(payload: &str) -> Value {
+    fn decode_prefix(b64: &str, max_chars: usize) -> Option<Vec<u8>> {
+        let end = if b64.is_ascii() {
+            b64.len().min(max_chars)
+        } else {
+            b64.char_indices().nth(max_chars).map_or(b64.len(), |(i, _)| i)
+        };
+        let slice = &b64[..end];
+        if slice.len().is_multiple_of(4) {
+            base64::engine::general_purpose::STANDARD.decode(slice.as_bytes()).ok()
+        } else {
+            let mut padded = String::with_capacity(slice.len() + 3);
+            padded.push_str(slice);
+            while !padded.len().is_multiple_of(4) {
+                padded.push('=');
+            }
+            base64::engine::general_purpose::STANDARD.decode(padded.as_bytes()).ok()
+        }
+    }
     let b64 = if payload.starts_with("data:") {
         payload.split_once("base64,").map(|x| x.1).unwrap_or(payload)
     } else {
@@ -98,23 +187,18 @@ pub fn image_size(payload: &str) -> Value {
     };
     let mut out = Map::new();
     out.insert("kb".into(), json!(b64.len() * 3 / 4 / 1024));
-    let mut head_b64: String = b64.chars().take(87_384).collect();
-    while !head_b64.len().is_multiple_of(4) {
-        head_b64.push('=');
-    }
-    let head = match base64::engine::general_purpose::STANDARD.decode(head_b64.as_bytes()) {
-        Ok(h) => h,
-        Err(_) => return Value::Object(out),
-    };
-    if head.starts_with(b"\x89PNG\r\n\x1a\n") && head.len() >= 24 {
-        let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
-        let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
+    // PNG (24 B) and GIF (10 B) headers live inside the first 48 base64 chars; only JPEG needs more.
+    let Some(first) = decode_prefix(b64, 48) else { return Value::Object(out) };
+    if first.starts_with(b"\x89PNG\r\n\x1a\n") && first.len() >= 24 {
+        let w = u32::from_be_bytes([first[16], first[17], first[18], first[19]]);
+        let h = u32::from_be_bytes([first[20], first[21], first[22], first[23]]);
         out.insert("w".into(), json!(w));
         out.insert("h".into(), json!(h));
-    } else if (head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a")) && head.len() >= 10 {
-        out.insert("w".into(), json!(u16::from_le_bytes([head[6], head[7]])));
-        out.insert("h".into(), json!(u16::from_le_bytes([head[8], head[9]])));
-    } else if head.starts_with(b"\xff\xd8\xff") {
+    } else if (first.starts_with(b"GIF87a") || first.starts_with(b"GIF89a")) && first.len() >= 10 {
+        out.insert("w".into(), json!(u16::from_le_bytes([first[6], first[7]])));
+        out.insert("h".into(), json!(u16::from_le_bytes([first[8], first[9]])));
+    } else if first.starts_with(b"\xff\xd8\xff") {
+        let Some(head) = decode_prefix(b64, 87_384) else { return Value::Object(out) };
         let mut i = 2;
         while i + 9 < head.len() && head[i] == 0xFF {
             let marker = head[i + 1];
@@ -132,18 +216,7 @@ pub fn image_size(payload: &str) -> Value {
 
 /// `json.dumps(v, sort_keys=True, ensure_ascii=False)`.
 pub fn sorted_dumps(v: &Value) -> String {
-    fn sort(v: &Value) -> Value {
-        match v {
-            Value::Object(m) => {
-                let mut keys: Vec<&String> = m.keys().collect();
-                keys.sort();
-                Value::Object(keys.into_iter().map(|k| (k.clone(), sort(&m[k]))).collect())
-            }
-            Value::Array(a) => Value::Array(a.iter().map(sort).collect()),
-            o => o.clone(),
-        }
-    }
-    pyjson::to_string(&sort(v), pyjson::UNICODE)
+    pyjson::to_string_sorted(v, pyjson::UNICODE)
 }
 
 const TEXT_TYPES: &[&str] = &["text", "input_text", "output_text"];

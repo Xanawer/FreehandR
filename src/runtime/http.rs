@@ -4,10 +4,11 @@
 //! on the channel and checks the cancel flag every 100 ms, so a person's interrupt is never stuck behind a read that
 //! waits on the network. On cancel the waiting side returns; the worker ends at its next read or write.
 
+use rustls_platform_verifier::ConfigVerifierExt;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -123,6 +124,30 @@ impl std::fmt::Display for HttpError {
     }
 }
 
+/// A minimal TLS config with no root certificates, for plain `http://` loopback agents so `ureq` never loads
+/// OS root certificates just to talk to localhost.
+pub(crate) fn plain_tls_config() -> Arc<rustls::ClientConfig> {
+    static PLAIN: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    PLAIN
+        .get_or_init(|| {
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
+
+/// Shared platform-verified TLS config cached for the process, enabling TLS session resumption across requests
+/// and avoiding repeated OS root certificate loading.
+pub(crate) fn platform_tls_config() -> Result<Arc<rustls::ClientConfig>, &'static str> {
+    static PLATFORM: OnceLock<Result<Arc<rustls::ClientConfig>, &'static str>> = OnceLock::new();
+    PLATFORM
+        .get_or_init(|| rustls::ClientConfig::with_platform_verifier().map(Arc::new).map_err(|_| "TLS setup failed"))
+        .clone()
+}
+
 fn is_loopback(url: &str) -> bool {
     url::Url::parse(url)
         .ok()
@@ -131,20 +156,70 @@ fn is_loopback(url: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// A client: the system proxy from the environment, but never for an address on this machine.
+#[derive(PartialEq, Eq)]
+struct AgentKey {
+    plain_loopback: bool,
+    loopback: bool,
+    no_redirect: bool,
+    read_timeout_ms: u64,
+    proxy_env: Option<[Option<String>; 6]>,
+}
+
+fn proxy_env_snapshot() -> [Option<String>; 6] {
+    [
+        std::env::var("HTTP_PROXY").ok(),
+        std::env::var("http_proxy").ok(),
+        std::env::var("HTTPS_PROXY").ok(),
+        std::env::var("https_proxy").ok(),
+        std::env::var("NO_PROXY").ok(),
+        std::env::var("no_proxy").ok(),
+    ]
+}
+
+/// A pooled client: the system proxy from the environment, never for an address on this machine.
+/// Reusing the `ureq::Agent` preserves HTTP/1.1 keep-alive connections and TLS session state across turns.
 pub fn agent_for(url: &str, read_timeout: Duration) -> ureq::Agent {
+    let loopback = is_loopback(url);
+    let plain_loopback = loopback && url.starts_with("http://");
+    let no_redirect = loopback && url.starts_with(&format!("{}/", super::cliproxy::base()));
+    let key = AgentKey {
+        plain_loopback,
+        loopback,
+        no_redirect,
+        read_timeout_ms: read_timeout.as_millis() as u64,
+        proxy_env: (!loopback).then(proxy_env_snapshot),
+    };
+    static POOL: OnceLock<Mutex<Vec<(AgentKey, ureq::Agent)>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = pool.lock() {
+        if let Some((_, agent)) = guard.iter().find(|(k, _)| *k == key) {
+            return agent.clone();
+        }
+    }
     let mut b = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(30))
         .timeout_read(read_timeout)
         .timeout_write(Duration::from_secs(300))
         .user_agent(&format!("freehand/{}", super::agent::VERSION));
-    if !is_loopback(url) {
+    if plain_loopback {
+        b = b.tls_config(plain_tls_config());
+    } else if let Ok(cfg) = platform_tls_config() {
+        b = b.tls_config(cfg);
+    }
+    if !loopback {
         b = b.try_proxy_from_env(true);
-    } else if url.starts_with(&format!("{}/", super::cliproxy::base())) {
+    } else if no_redirect {
         // A local pool must not redirect client headers (in particular x-api-key) to another listener.
         b = b.redirects(0);
     }
-    b.build()
+    let agent = b.build();
+    if let Ok(mut guard) = pool.lock() {
+        if guard.len() >= 16 {
+            guard.remove(0);
+        }
+        guard.push((key, agent.clone()));
+    }
+    agent
 }
 
 /// `Retry-After` as seconds: a number, or an HTTP date.
@@ -247,11 +322,27 @@ pub enum ReadError {
 
 /// Whether a line of an SSE body belongs to the reply: the `data:` lines of everything but a ping or keepalive event.
 fn is_reply_data(line: &[u8]) -> bool {
-    static KEEPALIVE: OnceLock<regex::bytes::Regex> = OnceLock::new();
-    let keepalive = KEEPALIVE.get_or_init(|| {
-        regex::bytes::Regex::new(r#"^data:\s*\{\s*"type"\s*:\s*"(?:ping|keepalive)""#).expect("valid regex")
-    });
-    line.starts_with(b"data:") && !keepalive.is_match(line)
+    fn skip_ws(mut s: &[u8]) -> &[u8] {
+        while let Some(&b) = s.first() {
+            if b.is_ascii_whitespace() || b == 0x0b {
+                s = &s[1..];
+            } else {
+                break;
+            }
+        }
+        s
+    }
+    let Some(mut rest) = line.strip_prefix(b"data:") else {
+        return false;
+    };
+    rest = skip_ws(rest);
+    let Some(r) = rest.strip_prefix(b"{") else { return true };
+    rest = skip_ws(r);
+    let Some(r) = rest.strip_prefix(b"\"type\"") else { return true };
+    rest = skip_ws(r);
+    let Some(r) = rest.strip_prefix(b":") else { return true };
+    rest = skip_ws(r);
+    !(rest.starts_with(b"\"ping\"") || rest.starts_with(b"\"keepalive\""))
 }
 
 enum Msg {
@@ -294,7 +385,7 @@ impl Streamed {
             return Ok(None);
         }
         loop {
-            if self.cancel.load(Ordering::SeqCst) {
+            if self.cancel.load(Ordering::Relaxed) {
                 return Err(ReadError::Cancelled);
             }
             match self.rx.recv_timeout(TICK) {
@@ -360,9 +451,9 @@ pub fn post_streamed(
                     if tx.send(Msg::Head { content_type, retry_after: ra }).is_err() {
                         return;
                     }
-                    let mut reader = BufReader::new(resp.into_reader());
+                    let mut reader = BufReader::with_capacity(16 * 1024, resp.into_reader());
                     loop {
-                        let mut line = Vec::new();
+                        let mut line = Vec::with_capacity(256);
                         match reader.read_until(b'\n', &mut line) {
                             Ok(0) => {
                                 let _ = tx.send(Msg::End);
@@ -393,7 +484,7 @@ pub fn post_streamed(
         })
         .map_err(|e| PostError::Net(NetError::Other { connection: false, msg: e.to_string() }))?;
     loop {
-        if cancel.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::Relaxed) {
             return Err(PostError::Cancelled);
         }
         match rx.recv_timeout(TICK) {

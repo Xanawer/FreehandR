@@ -108,10 +108,63 @@ fn bytes(v: &Content) -> &[u8] {
     }
 }
 
+/// Myers shortest edit script distance over line slices, bounded to `max_d`.
+/// Returns `Some((added, deleted))` matching `git diff --numstat`, or `None` if edit distance > `max_d`.
+fn myers_line_counts(a: &[&[u8]], b: &[&[u8]], max_d: usize) -> Option<(usize, usize)> {
+    let mut pre = 0;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre += 1;
+    }
+    let mut a_end = a.len();
+    let mut b_end = b.len();
+    while a_end > pre && b_end > pre && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1;
+        b_end -= 1;
+    }
+    let a = &a[pre..a_end];
+    let b = &b[pre..b_end];
+    let (n, m) = (a.len(), b.len());
+    if n == 0 || m == 0 {
+        return Some((m, n));
+    }
+    let limit = (n + m).min(max_d);
+    let offset = limit as isize;
+    let mut v = vec![0isize; 2 * limit + 1];
+    for d in 0..=limit {
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            let idx = (k + offset) as usize;
+            let mut x = if k == -d_i || (k != d_i && v[idx - 1] < v[idx + 1]) { v[idx + 1] } else { v[idx - 1] + 1 };
+            let mut y = x - k;
+            while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x as usize >= n && y as usize >= m {
+                let added = (d + m - n) / 2;
+                let deleted = (d + n - m) / 2;
+                return Some((added, deleted));
+            }
+            k += 2;
+        }
+    }
+    None
+}
+
 fn counts(old: &Content, new: &Content) -> Result<(bool, usize, usize)> {
     let (a, b) = (bytes(old), bytes(new));
     if a.contains(&0) || b.contains(&0) {
         return Ok((true, 0, 0));
+    }
+    if a == b {
+        return Ok((false, 0, 0));
+    }
+    let a_lines: Vec<&[u8]> = a.split_inclusive(|&c| c == b'\n').collect();
+    let b_lines: Vec<&[u8]> = b.split_inclusive(|&c| c == b'\n').collect();
+    if let Some((added, deleted)) = myers_line_counts(&a_lines, &b_lines, 4096) {
+        return Ok((false, added, deleted));
     }
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("a"), a)?;
@@ -175,11 +228,12 @@ impl Snapshots {
         check_id(commit)?;
         let mut tree = BTreeMap::new();
         for batch in paths.chunks(150) {
+            let wanted: std::collections::HashSet<&str> = batch.iter().map(String::as_str).collect();
             let mut cmd = self.cmd();
             cmd.args(["--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", commit, "--"]).args(batch);
             for row in super::git_text(run(&mut cmd)?)?.split_terminator('\0') {
                 let Some((meta, path)) = row.split_once('\t') else { continue };
-                if !batch.iter().any(|s| s == path) {
+                if !wanted.contains(path) {
                     continue;
                 }
                 let mut cols = meta.split_whitespace();
@@ -195,17 +249,79 @@ impl Snapshots {
         Ok(tree)
     }
 
-    fn version(&self, tree: &Tree, path: &str) -> Result<Content> {
+    /// Prefetch all unique blob OIDs across `trees` with `git cat-file --batch` instead of spawning one
+    /// `git cat-file blob` process per file per turn.
+    fn load_blobs<'a>(&self, trees: impl IntoIterator<Item = &'a Tree>) -> std::collections::HashMap<String, Vec<u8>> {
+        let mut unique = BTreeSet::new();
+        for tree in trees {
+            for (_, oid) in tree.values() {
+                unique.insert(oid.as_str());
+            }
+        }
+        let oids: Vec<&str> = unique.into_iter().collect();
+        let mut blobs = std::collections::HashMap::with_capacity(oids.len());
+        for chunk in oids.chunks(64) {
+            let mut input = Vec::with_capacity(chunk.len() * 42);
+            for oid in chunk {
+                input.extend_from_slice(oid.as_bytes());
+                input.push(b'\n');
+            }
+            let Ok(out) = super::run_with_input(self.cmd().args(["cat-file", "--batch"]), &input) else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let data = out.stdout;
+            let mut pos = 0usize;
+            while pos < data.len() {
+                let Some(nl) = data[pos..].iter().position(|&b| b == b'\n') else { break };
+                let Ok(header) = std::str::from_utf8(&data[pos..pos + nl]) else { break };
+                pos += nl + 1;
+                let mut parts = header.split_whitespace();
+                let Some(oid) = parts.next() else { break };
+                let Some(kind) = parts.next() else { break };
+                if kind == "missing" {
+                    continue;
+                }
+                let Some(size) = parts.next().and_then(|s| s.parse::<usize>().ok()) else { break };
+                if pos + size > data.len() {
+                    break;
+                }
+                if kind == "blob" {
+                    blobs.insert(oid.to_owned(), data[pos..pos + size].to_vec());
+                }
+                pos += size;
+                if data.get(pos) == Some(&b'\n') {
+                    pos += 1;
+                }
+            }
+        }
+        blobs
+    }
+
+    fn version_with(
+        &self,
+        tree: &Tree,
+        path: &str,
+        blobs: &std::collections::HashMap<String, Vec<u8>>,
+    ) -> Result<Content> {
         let Some((mode, oid)) = tree.get(path) else {
             return Ok(None);
         };
-        let res = run(self.cmd().args(["cat-file", "blob", oid]))?;
-        if !res.status.success() {
-            return Err(Error::Failed(format!("Cannot read checkpoint for {path}")));
-        }
+        let bytes = match blobs.get(oid) {
+            Some(b) => b.clone(),
+            None => {
+                let res = run(self.cmd().args(["cat-file", "blob", oid]))?;
+                if !res.status.success() {
+                    return Err(Error::Failed(format!("Cannot read checkpoint for {path}")));
+                }
+                res.stdout
+            }
+        };
         match mode.as_str() {
-            "100644" | "100755" => Ok(Some(Version::File(mode == "100755", res.stdout))),
-            "120000" => Ok(Some(Version::Link(res.stdout))),
+            "100644" | "100755" => Ok(Some(Version::File(mode == "100755", bytes))),
+            "120000" => Ok(Some(Version::Link(bytes))),
             _ => Err(nested(path)),
         }
     }
@@ -241,9 +357,10 @@ impl Snapshots {
         }
         let paths: Vec<_> = paths.into_iter().collect();
         let trees = ids.into_iter().map(|id| Ok((id, self.tree(id, &paths)?))).collect::<Result<BTreeMap<_, _>>>()?;
+        let blobs = self.load_blobs(trees.values());
         let mut steps = vec![];
         for path in paths {
-            let current = self.version(&trees[now.as_str()], &path)?;
+            let current = self.version_with(&trees[now.as_str()], &path, &blobs)?;
             let mut result = current.clone();
             let (mut kept, mut conflict) = (false, false);
             for entry in rows.iter().rev() {
@@ -252,8 +369,8 @@ impl Snapshots {
                 if t0.get(&path) == t1.get(&path) {
                     continue;
                 }
-                let before = self.version(t0, &path)?;
-                let after = self.version(t1, &path)?;
+                let before = self.version_with(t0, &path, &blobs)?;
+                let after = self.version_with(t1, &path, &blobs)?;
                 if result == after {
                     result = before;
                 } else if result == before {
@@ -262,7 +379,7 @@ impl Snapshots {
                     result = Some(new);
                     kept = true;
                 } else {
-                    result = self.version(&trees[commit], &path)?;
+                    result = self.version_with(&trees[commit], &path, &blobs)?;
                     conflict = true;
                     kept = false;
                     break;
@@ -292,10 +409,11 @@ impl Snapshots {
             .collect::<Vec<_>>();
         let before = self.tree(commit, &paths)?;
         let current = self.tree(&now, &paths)?;
+        let blobs = self.load_blobs([&before, &current]);
         let mut steps = vec![];
         for path in paths {
-            let result = self.version(&before, &path)?;
-            let current = self.version(&current, &path)?;
+            let result = self.version_with(&before, &path, &blobs)?;
+            let current = self.version_with(&current, &path, &blobs)?;
             steps.push(Step { path, current, result, kept: false, conflict: false });
         }
         self.preflight(&steps)?;

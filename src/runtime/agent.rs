@@ -91,6 +91,11 @@ fn non_retryable(code: Option<&str>) -> bool {
 }
 
 pub fn default_config() -> Map<String, Value> {
+    static DEFAULT: OnceLock<Map<String, Value>> = OnceLock::new();
+    DEFAULT.get_or_init(build_default_config).clone()
+}
+
+fn build_default_config() -> Map<String, Value> {
     let v = json!({
         "model": "gpt-6-astra",
         "api_base": "https://api.openai.com/v1",
@@ -245,16 +250,24 @@ pub fn invalid_arguments(name: &str, args: &Value) -> Option<String> {
 
 /// Cut the middle out of a long tool result; the full text stays in `full_path`.
 pub fn truncate_middle(text: &str, limit: usize, full_path: Option<&str>) -> String {
-    let n = text.chars().count();
-    if limit == 0 || n <= limit {
+    if limit == 0 || text.len() <= limit {
+        return text.to_string();
+    }
+    let n = if text.is_ascii() { text.len() } else { text.chars().count() };
+    if n <= limit {
         return text.to_string();
     }
     let head = limit / 2;
     let tail = limit - head;
     let removed = n - head - tail;
     let wher = full_path.map(|p| format!("; full output: {p}")).unwrap_or_default();
-    let h: String = text.chars().take(head).collect();
-    let t: String = text.chars().skip(n - tail).collect();
+    let (h, t) = if text.is_ascii() {
+        (&text[..head], &text[text.len() - tail..])
+    } else {
+        let h_end = text.char_indices().nth(head).map_or(text.len(), |(i, _)| i);
+        let t_start = text.char_indices().rev().nth(tail - 1).map_or(0, |(i, _)| i);
+        (&text[..h_end], &text[t_start..])
+    };
     format!("{h}\n…[{removed} chars truncated{wher}]…\n{t}")
 }
 
@@ -569,6 +582,7 @@ pub struct Agent {
     pub prompt: String,
     pub items: Vec<Value>,
     pub transcript_sha: String,
+    saved_stamp: Option<util::FileStamp>,
     pub saved_len: usize,
     pub saved_bytes: usize,
     /// An edited transcript has not yet been accepted by the API.
@@ -646,6 +660,7 @@ pub fn plan_signs(cfg: &Map<String, Value>) -> bool {
 }
 
 struct CallHooks<'a> {
+    session: &'a Path,
     trace: &'a mut Trace,
     observer: &'a mut Option<Observer>,
     partial: &'a mut Option<(usize, String)>,
@@ -660,6 +675,14 @@ struct CallHooks<'a> {
 }
 
 impl Hooks for CallHooks<'_> {
+    fn tuning_session(&self) -> Option<&Path> {
+        Some(self.session)
+    }
+
+    fn tuning_request(&self) -> Option<i64> {
+        *self.req
+    }
+
     fn sending(&mut self, body: &Map<String, Value>, key: &str, cache_points: &[usize]) {
         *self.req = Some(self.trace.request(body, key, self.turn, cache_points));
     }
@@ -733,6 +756,7 @@ impl Agent {
             prompt: String::new(),
             items: vec![],
             transcript_sha: String::new(),
+            saved_stamp: None,
             saved_len: 0,
             saved_bytes: 0,
             edited_pending: false,
@@ -995,14 +1019,17 @@ each got an error result. Re-run them if still needed."
 
     pub fn save_transcript(&mut self, good: bool) -> std::io::Result<()> {
         self.meta.insert("transcript_edit_pending".into(), json!(self.edited_pending));
-        let raw = util::write_json(&self.h.join("transcript.json"), &json!({"items": self.items}))?;
+        let path = self.h.join("transcript.json");
+        let raw = pyjson::to_string_items_file(&self.items).into_bytes();
+        util::write_atomic(&path, &raw)?;
+        self.saved_stamp = util::FileStamp::path(&path);
         self.saved_bytes = raw.len();
         self.transcript_sha = sha_hex(&raw);
         self.saved_len = self.items.len();
         self.meta.insert("transcript_sha".into(), json!(self.transcript_sha));
         // An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good && !self.edited_pending {
-            std::fs::copy(self.h.join("transcript.json"), self.state_dir.join("transcript.last_good.json"))?;
+            std::fs::copy(&path, self.state_dir.join("transcript.last_good.json"))?;
         }
         Ok(())
     }
@@ -1010,14 +1037,23 @@ each got an error result. Re-run them if still needed."
     /// Adopt an edited transcript.json. Items appended since the file was written (this turn's output and tool
     /// results, when the edit happened mid-turn through bash) are kept after the edited items.
     pub fn load_transcript_if_edited(&mut self, when: &str) {
-        let raw = match std::fs::read(self.h.join("transcript.json")) {
+        let path = self.h.join("transcript.json");
+        let cur_stamp = util::FileStamp::path(&path);
+        if let (Some(prev), Some(cur)) = (self.saved_stamp, cur_stamp) {
+            if prev == cur {
+                return;
+            }
+        }
+        let raw = match std::fs::read(&path) {
             Ok(r) => r,
             Err(_) => return,
         };
         let digest = sha_hex(&raw);
         if digest == self.transcript_sha {
+            self.saved_stamp = cur_stamp;
             return;
         }
+        self.saved_stamp = cur_stamp;
         let tail: Vec<Value> = self.items.get(self.saved_len..).map(<[Value]>::to_vec).unwrap_or_default();
         let parsed: Result<Vec<Value>, String> = (|| {
             let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
@@ -1105,7 +1141,8 @@ each got an error result. Re-run them if still needed."
     pub fn save_meta(&mut self) {
         let t0 = fval(&self.meta, "t0");
         self.meta.insert("elapsed_s".into(), float(round(util::now() - t0, 1)));
-        let _ = util::write_json(&self.state_dir.join("meta.json"), &Value::Object(self.meta.clone()));
+        let raw = pyjson::to_string_object_with_newline(&self.meta, pyjson::FILE);
+        let _ = util::write_atomic(&self.state_dir.join("meta.json"), raw.as_bytes());
     }
 
     /// Resume after a restart. Returns true when a previous state existed. Metadata that cannot be read, or a broken
@@ -1160,6 +1197,9 @@ each got an error result. Re-run them if still needed."
             if self.provider.name() != p.provider() {
                 return Err(AuthError::NeedLogin("OAuth provider mismatch.".into()));
             }
+            if p == OAuth::ClaudeCode {
+                return Ok((None, p.id()));
+            }
             return auth::Store::default().oauth_token(p, force_refresh).map(|t| (Some(t), p.id()));
         }
         if mode == "google" {
@@ -1182,13 +1222,12 @@ each got an error result. Re-run them if still needed."
     }
 
     fn retry_limit(&self, key: &str) -> u32 {
-        let v = self
-            .cfg
-            .get(key)
-            .filter(|v| !v.is_null())
-            .or_else(|| default_config().get(key).cloned().as_ref().map(|_| &Value::Null));
-        let n =
-            v.and_then(Value::as_i64).unwrap_or_else(|| default_config().get(key).and_then(Value::as_i64).unwrap_or(0));
+        let fallback = match key {
+            "request_max_retries" => 4,
+            "stream_max_retries" => 5,
+            _ => 0,
+        };
+        let n = self.cfg.get(key).and_then(Value::as_i64).unwrap_or(fallback);
         n.clamp(0, 100) as u32
     }
 
@@ -1281,6 +1320,7 @@ each got an error result. Re-run them if still needed."
                 ..
             } = self;
             let mut hooks = CallHooks {
+                session: &self.h,
                 trace,
                 observer,
                 partial,
@@ -1767,13 +1807,16 @@ because waiting does not start a server"),
     pub fn compact_context(&mut self, force: bool) -> Result<bool, Cancelled> {
         let mut opts = compaction::settings(&self.cfg);
         let enabled = truthy(opts.get("enabled"));
-        let before = self.context_tokens();
         if !enabled {
             // Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
             // model that keeps its own context short never gets there. The person's start point is for opting in.
             opts.insert("threshold_tokens".into(), Value::Null);
         }
         let limit = compaction::threshold(&self.cfg, &opts);
+        if !force && limit.is_none() {
+            return Ok(false);
+        }
+        let before = self.context_tokens();
         if !force && limit.map(|l| before <= l).unwrap_or(true) {
             return Ok(false);
         }
@@ -1973,32 +2016,50 @@ because waiting does not start a server"),
         };
         std::fs::create_dir_all(&cwd)?;
         let outfile = self.out_path(k);
-        let env: BTreeMap<String, String> = std::env::vars().collect();
-        let mut env = shellenv::filter_env(&env, self.cfg.get("shell_environment_policy"));
-        if super::cliproxy::active(&self.cfg) {
-            env.remove(super::cliproxy::ENV);
-        }
-        env.insert("FREEHAND_SESSION".into(), self.h.to_string_lossy().into_owned());
+        let policy = self.cfg.get("shell_environment_policy").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
+        let filtered_env = policy.map(|p| {
+            let env: BTreeMap<String, String> = std::env::vars().collect();
+            let mut env = shellenv::filter_env(&env, Some(p));
+            if super::cliproxy::active(&self.cfg) {
+                env.remove(super::cliproxy::ENV);
+            }
+            env.insert("FREEHAND_SESSION".into(), self.h.to_string_lossy().into_owned());
+            env
+        });
         if let Some(why) = self.pre_bash_hook.as_ref().and_then(|hook| hook(&cmd)).filter(|s| !s.is_empty()) {
             return Ok(format!("bash: blocked by hook: {why}"));
         }
         self.check_cancel()?;
         let t1 = Instant::now();
-        let shell = util::which("bash").or_else(|| util::which("sh")).unwrap_or_else(|| PathBuf::from("bash"));
+        let shell = {
+            type BashCache = Option<(Option<std::ffi::OsString>, PathBuf)>;
+            static BASH_CACHE: OnceLock<Mutex<BashCache>> = OnceLock::new();
+            let path_env = std::env::var_os("PATH");
+            let cache = BASH_CACHE.get_or_init(|| Mutex::new(None));
+            let hit =
+                cache.lock().ok().and_then(|g| g.as_ref().filter(|(p, _)| *p == path_env).map(|(_, b)| b.clone()));
+            hit.unwrap_or_else(|| {
+                let resolved =
+                    util::which("bash").or_else(|| util::which("sh")).unwrap_or_else(|| PathBuf::from("bash"));
+                if let Ok(mut g) = cache.lock() {
+                    *g = Some((path_env, resolved.clone()));
+                }
+                resolved
+            })
+        };
         let mut f = std::fs::File::create(&outfile)?;
         f.write_all(format!("$ {cmd}\n").as_bytes())?;
         f.flush()?;
-        let filtered = super::cliproxy::rtk_command(&self.cfg, &cmd);
         let mut command = Command::new(&shell);
-        command
-            .arg("-lc")
-            .arg(filtered.as_ref().unwrap_or(&cmd))
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(f.try_clone()?)
-            .stderr(f)
-            .env_clear()
-            .envs(&env);
+        command.arg("-lc").arg(&cmd).current_dir(&cwd).stdin(Stdio::null()).stdout(f.try_clone()?).stderr(f);
+        if let Some(env) = &filtered_env {
+            command.env_clear().envs(env);
+        } else {
+            if super::cliproxy::active(&self.cfg) {
+                command.env_remove(super::cliproxy::ENV);
+            }
+            command.env("FREEHAND_SESSION", &self.h);
+        }
         crate::platform::new_session(&mut command);
         let mut child = command.spawn()?;
         let deadline = Instant::now() + Duration::from_secs(timeout as u64);
@@ -2006,6 +2067,7 @@ because waiting does not start a server"),
             == Some(crate::modelmetadata::PERSISTENT)
             && persistent::is_wait(&cmd);
         let mut killed = false;
+        let mut poll_step = Duration::from_micros(500);
         let status = loop {
             if let Some(st) = child.try_wait()? {
                 break st;
@@ -2026,7 +2088,8 @@ because waiting does not start a server"),
                 crate::platform::signal_group(&child, rustix::process::Signal::KILL);
                 break child.wait()?;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(poll_step);
+            poll_step = (poll_step * 2).min(Duration::from_millis(20));
         };
         use std::os::unix::process::ExitStatusExt;
         let rc: i64 = status.code().map(i64::from).or_else(|| status.signal().map(|s| -(s as i64))).unwrap_or(-1);
@@ -2036,36 +2099,40 @@ because waiting does not start a server"),
             hook(&cmd, rc, dur);
         }
         let size = std::fs::metadata(&outfile)?.len();
-        let mut raw = vec![];
+        let mut raw = Vec::with_capacity(size.min(4_000_256) as usize);
         let mut fh = std::fs::File::open(&outfile)?;
         if size <= 4_000_000 {
             fh.read_to_end(&mut raw)?;
         } else {
             let mut head = vec![0u8; 2_000_000];
             fh.read_exact(&mut head)?;
-            raw.extend(head);
-            raw.extend(
+            raw.extend_from_slice(&head);
+            raw.extend_from_slice(
                 format!("\n…[{} bytes omitted here; full output: {}]…\n", size - 4_000_000, outfile.display())
                     .as_bytes(),
             );
             fh.seek(SeekFrom::Start(size - 2_000_000))?;
             fh.read_to_end(&mut raw)?;
         }
-        let mut text = String::from_utf8_lossy(&raw).into_owned();
+        let owned_text = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
         let prefix = format!("$ {cmd}\n");
-        if text.starts_with(&prefix) {
-            text = text[prefix.len()..].to_string();
-        }
+        let text = owned_text.strip_prefix(&prefix).unwrap_or(&owned_text);
+        let char_count = if text.is_ascii() { text.len() } else { text.chars().count() };
         let n = ival(&self.meta, "bash_calls") + 1;
         self.meta.insert("bash_calls".into(), json!(n));
         self.journal(
             "tool_result",
             json!({"tool": "bash", "exit_code": rc, "killed": killed, "duration_s": float(round(dur, 1)),
-            "chars": text.chars().count(), "output": outfile.to_string_lossy()}),
+            "chars": char_count, "output": outfile.to_string_lossy()}),
         );
         let limit =
             self.cfg.get("tool_output_max_chars").and_then(Value::as_u64).filter(|n| *n != 0).unwrap_or(40000) as usize;
-        let shown = truncate_middle(&text, limit, Some(&outfile.to_string_lossy()));
+        let skip =
+            if rc != 0 || killed { Some("command_failed") } else { (size > 4_000_000).then_some("partial_capture") };
+        let shown = super::rtk::render(&cmd, text, limit, &outfile, &self.h, skip);
         let tail =
             if killed { format!("[killed after {timeout}s timeout]") } else { format!("[exit {rc}, {dur:.1}s]") };
         Ok(if shown.trim().is_empty() { tail } else { format!("{}\n{tail}", shown.trim_end_matches('\n')) })

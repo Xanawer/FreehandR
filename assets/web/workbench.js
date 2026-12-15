@@ -13,11 +13,12 @@
   const defaultKeys = { new: "Mod+N", switcher: "Mod+K", settings: "Mod+,", sidebar: "Mod+B",
     files: "Alt+1", git: "Alt+2", terminal: "Mod+J", tasks: "Alt+4", health: "Alt+5", panel: "Mod+Alt+B" };
   let recordingKey = false;
+  let cachedBindings = { ...defaultKeys, ...recall("freehand.keybindings", {}) };
   const syncKeys = () => {
-    const keys = { ...defaultKeys, ...recall("freehand.keybindings", {}) };
-    desktop?.setShortcuts?.(keys).catch(() => toast("Native shortcut settings could not be updated."));
+    cachedBindings = { ...defaultKeys, ...recall("freehand.keybindings", {}) };
+    desktop?.setShortcuts?.(cachedBindings).catch(() => toast("Native shortcut settings could not be updated."));
     const hint = $("new").querySelector("kbd");
-    if (hint) hint.textContent = keys.new.replace("Mod+", MOD);
+    if (hint) hint.textContent = cachedBindings.new.replace("Mod+", MOD);
   };
   let selected = "files";
   // a commit message being written outlives the Git panel being drawn again (a stage, an unstage, a refresh), one per
@@ -262,6 +263,153 @@
         button(tr("Try again", "重试"), () => open(key)));
     }
   }
+  // These counts are by day of use, across services. Do not mix them into the provider's usage totals.
+  function tuningPanel() {
+    const box = el("section", "tuning-report"), result = el("div");
+    const session = view.session;
+    const choices = [["1", tr("Today", "今天")], ["7", tr("7 days", "7 天")], ["30", tr("30 days", "30 天")]];
+    if (session) choices.push(["session", tr("This chat · 30 days", "本会话 · 30 天")]);
+    const range = select(choices, "7", () => load());
+    range.setAttribute("aria-label", tr("Savings period", "节省统计时段"));
+    result.setAttribute("aria-live", "polite");
+    const states = { off: tr("Off", "已关闭"), active: tr("Active", "运行中"), idle: tr("Idle", "空闲"),
+      degraded: tr("Degraded", "异常"), unavailable: tr("Unavailable", "不可用") };
+    const num = (n) => n.toLocaleString();
+    function proofControls() {
+      const group = el("div", "proof-controls"), status = el("span"), header = el("div", "proof-line");
+      const panel = el("div", "proof-content");
+      const labels = {
+        verified: tr("Verified", "已核验"), partial: tr("Older estimates excluded", "未计入旧估算"),
+        empty: tr("No recorded reductions in this chat.", "本会话没有压缩记录。"),
+        unavailable: tr("No proof references for these older counts.", "旧记录没有核验依据。"),
+        mismatch: tr("Counts differ from the recount.", "统计与复核结果不符。"),
+      };
+      const verify = async (preview) => {
+        status.textContent = tr("Checking local logs…", "正在核验本地记录…");
+        panel.replaceChildren();
+        try {
+          const { report, previews } = await post("tuning-proof", { preview }, session);
+          if (!group.isConnected || session !== view.session) return;
+          status.className = report.status === "verified" ? "proof-ok" : "";
+          status.textContent = labels[report.status];
+          if (!report.rows.length) return;
+          const download = () => {
+            // Only numeric results and fixed labels. Do not serialize the response containing excerpts.
+            const file = new Blob([JSON.stringify(report, null, 2) + "\n"], { type: "application/json" });
+            const link = el("a"); link.href = URL.createObjectURL(file); link.download = "freehandr-proof.json";
+            link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+          };
+          const actions = el("div", "proof-line");
+          actions.append(button(preview ? tr("Hide proof", "隐藏对比") : tr("View proof", "查看依据"),
+            () => verify(!preview)), button(tr("Export counts", "导出统计"), download));
+          panel.append(el("div", "proof-totals", ["rtk", "pxpipe"].map((key) => {
+            const r = report[key], title = key === "rtk" ? "RTK" : "PXPipe";
+            return tr(`${title}: ${num(r.recorded.tokens_saved)} recorded / ${num(r.recounted.tokens_saved)} recounted`,
+              `${title}：记录 ${num(r.recorded.tokens_saved)} / 复核 ${num(r.recounted.tokens_saved)}`);
+          }).join("  ·  ")), actions);
+          if (!preview) {
+            panel.append(text(tr("View proof reveals private tool output. Exports contain counts only.",
+              "查看依据会显示私有工具输出，导出仅包含统计。"), "lede fine-print"));
+            return;
+          }
+          const detail = el("div"), options = previews.map((_, i) => {
+            const r = report.rows[i], helper = r.helper === "rtk" ? "RTK" : "PXPipe";
+            return [String(i), `${helper} · ${tr("Request", "请求")} ${r.request} · ${num(r.tokens_before)} → ${num(r.tokens_after)}`];
+          });
+          const show = (i) => {
+            const r = report.rows[i], pair = el("div", "proof-pair");
+            for (const [key, label] of [["before", tr("Before", "之前")], ["after", tr("After", "之后")]]) {
+              const side = el("div");
+              side.append(el("b", "", label), el("pre", "", previews[i][key]));
+              pair.append(side);
+            }
+            detail.replaceChildren(pair);
+            if (r.provider_input_tokens != null) detail.append(text(tr(
+              `Provider-reported input: ${num(r.provider_input_tokens)} tokens for the whole request, not savings.`,
+              `服务商报告：整条请求输入 ${num(r.provider_input_tokens)} 个词元，并非节省量。`), "lede fine-print"));
+          };
+          const choose = select(options, "0", show);
+          choose.setAttribute("aria-label", tr("Result to compare", "选择对比结果"));
+          panel.append(choose, detail, text(tr("Excerpts: first 20 batches, one timing line per PXPipe batch. "
+            + "Counts use the full text.", "节选前 20 批，每批 PXPipe 显示一行。按全文统计。"), "lede fine-print"));
+          show(0);
+        } catch (e) { status.className = ""; status.textContent = e.message; }
+      };
+      header.append(status);
+      if (session) {
+        status.textContent = tr("Check this chat against its logs and trace · 30 days", "对照日志和请求记录核验本会话 · 30 天");
+        header.append(button(tr("Verify this chat", "核验本会话"), async () => {
+          if (range.value !== "session") {
+            range.value = "session";
+            await load(true);
+          } else await verify(false);
+        }));
+      } else status.textContent = tr("Open a conversation to verify its savings.", "打开会话以核验节省量。");
+      group.append(header, panel);
+      return { group, verify };
+    }
+    function renderHelper(name, s, body) {
+      const card = el("div", "usage-limit-group"), title = el("div", "usage-limit-head");
+      title.append(el("b", "", name), el("span", `plan ${s.health}`, states[s.health]));
+      const figure = el("div", "tuning-figure");
+      figure.append(el("b", "", num(s.tokens_saved)), el("span", "", body
+        ? tr("body tokens saved", "正文节省的词元") : tr("receipt tokens saved", "回执节省的词元")));
+      card.append(title, figure);
+      const line = (label, value) => {
+        const row = el("div", "tuning-stat");
+        row.append(el("span", "", label), el("span", "", value));
+        card.append(row);
+      };
+      line(tr("Before → after", "处理前 → 处理后"), `${num(s.tokens_before)} → ${num(s.tokens_after)}`);
+      if (s.legacy_estimate?.edits) line(tr("Legacy estimate (excluded)", "旧估算（未计入）"), num(s.legacy_estimate.tokens_saved));
+      line(tr("Compressed / eligible", "压缩 / 符合条件"), `${num(s.compressed)} / ${num(s.eligible)}`);
+      line(tr("Failures / timeouts", "失败 / 超时"), `${num(s.failed)} / ${num(s.timeouts)}`);
+      line(tr("Mean helper time", "平均耗时"), s.avg_ms == null ? "—" : `${num(s.avg_ms)} ms`);
+      const last = s.last_success && new Date(s.last_success * 1000);
+      line(tr("Last compression", "上次压缩"), last ? last.toLocaleString(undefined,
+        { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "—");
+      if (s.eligible || s.skipped) {
+        const details = el("details"), counts = [tr(`${num(s.edits)} edits`, `修改 ${num(s.edits)} 处`),
+          tr(`${num(s.skipped)} skipped`, `跳过 ${num(s.skipped)} 次`),
+          tr(`${num(s.unchanged)} unchanged`, `未改动 ${num(s.unchanged)} 次`),
+          tr(`${num(s.incomplete)} incomplete`, `未完成 ${num(s.incomplete)} 次`)];
+        details.append(el("summary", "", tr("Activity and reasons", "活动与原因")), el("div", "", counts.join(" · ")));
+        for (const [reason, n] of Object.entries(s.reasons)) {
+          details.append(el("div", "", `${reason.replaceAll("_", " ")}: ${num(n)}`));
+        }
+        card.append(details);
+      }
+      return card;
+    }
+    let revision = 0;
+    async function load(check = false) {
+      const id = ++revision, single = range.value === "session";
+      try {
+        const data = await request("tuning-stats", { days: single ? 30 : range.value }, single ? session : null);
+        if (id !== revision) return;
+        const cards = el("div", "usage-limits tuning-cards");
+        cards.append(renderHelper("RTK", data.rtk, true), renderHelper("PXPipe", data.pxpipe, false));
+        const proof = proofControls();
+        result.replaceChildren(cards, proof.group);
+        if (check === true) await proof.verify(false);
+        if (!data.telemetry) result.prepend(text(tr("Local recording is off. Only earlier activity appears here.",
+          "本地记录已关闭，仅显示以前的活动。"), "lede warn"));
+        if (!data.rtk.enabled && !data.pxpipe.enabled) result.append(text(tr(
+          "Turn on a helper in General → Token savings to record activity.", "在常规 → 节省词元中启用助手以记录活动。"),
+        "lede fine-print"));
+      } catch (e) {
+        if (id === revision) result.replaceChildren(text(e.message, "lede warn"));
+      }
+    }
+    box.append(heading(tr("Token savings", "节省词元"), range,
+      iconButton("refresh", tr("Refresh savings", "刷新统计"), load)), result,
+      text(tr("Measured locally with o200k_base across services. RTK counts each result once. PXPipe counts "
+        + "confirmed timing lines, including repeats. These are separate measures, not billing credits.",
+      "仅本机 · 所有服务。使用 o200k_base 测量。RTK 每个结果统计一次。PXPipe 统计已确认的回执修改，包含重复历史。两者不能相加，也不代表账单减免。"), "lede fine-print"));
+    load();
+    return box;
+  }
+
   // Spending through the period as one rising line: what was spent by each day, each session counted whole on the
   // day it was last used (by month for all time). A shape of the spending, not an invoice.
   const money = (n) => n > 0 && n < 0.01 ? "<$0.01"
@@ -999,13 +1147,7 @@
           tab.querySelector(".count").textContent = n ? String(n) : "";
         }
       };
-      const load = async () => {
-        const data = await request("tasks");
-        if (!active(body)) return;
-        items = data.items;
-        // opened with nothing running, it shows what finished since it was looked at: what its badge counted
-        if (first && !items.some((s) => s.busy) && items.some(unread)) filter = "unread";
-        first = false;
+      const renderTasks = () => {
         const shown = items.filter(tests[filter]);
         const ids = new Set(shown.map((s) => s.id));
         for (const [id, card] of cards) if (!ids.has(id)) { leave(card); cards.delete(id); }
@@ -1021,6 +1163,15 @@
         drawTabs();
         drawEmpty();
       };
+      const load = async () => {
+        const data = await request("tasks");
+        if (!active(body)) return;
+        items = data.items;
+        // opened with nothing running, it shows what finished since it was looked at: what its badge counted
+        if (first && !items.some((s) => s.busy) && items.some(unread)) filter = "unread";
+        first = false;
+        renderTasks();
+      };
       for (const [key, en, zh] of [["running", "Running", "运行中"], ["failed", "Failed", "失败"],
         ["unread", "Needs review", "待查看"], ["all", "All", "全部"]]) {
         const tab = el("button", "btn", tr(en, zh));
@@ -1033,6 +1184,7 @@
           for (const card of cards.values()) card.remove();
           cards.clear();
           list.replaceChildren();
+          renderTasks();
           load().catch(() => {});
         });
         tabs.append(tab);
@@ -1189,6 +1341,7 @@
         text(tr("A conversation counts in the period it was last used in, whole; this is not an invoice. Not every "
           + "service reports its quota, and none is made up here.", "会话按最后使用时间整体计入；这不是账单。并非所有服务"
           + "都会报告额度，这里不会编造。"), "lede fine-print"));
+      body.append(tuningPanel());
       draw();
     },
     async trash(body) {
@@ -1300,7 +1453,7 @@
       let data = await request("connections");
       if (!active(body)) return;
       body.classList.add("models-simple");
-      const subscriptions = ["chatgpt", "codex", "claude"];
+      const subscriptions = ["chatgpt", "codex", "claude", "claude-code"];
       const ordered = [...data.presets.filter((p) => subscriptions.includes(p.id)),
         ...data.presets.filter((p) => ![...subscriptions, "custom", "ollama", "lmstudio"].includes(p.id)),
         ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
@@ -1308,7 +1461,7 @@
       // the endpoint left beside it
       const serviceOf = (p) => p.config.gateway ? null : subscriptions.includes(p.config.auth)
         ? data.presets.find((x) => x.id === p.config.auth)
-        : data.presets.find((x) => x.name === p.name && !["codex", "claude"].includes(x.id))
+        : data.presets.find((x) => x.name === p.name && !["codex", "claude", "claude-code"].includes(x.id))
         || data.presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config.api_base || "")
           && x.config.provider === p.config.provider
           && !subscriptions.includes(x.config.auth));
@@ -1438,11 +1591,19 @@
             button(tr("Sign in with GitHub", "使用 GitHub 登录"), () => signIn(() => request("connections")
               .then((d) => { data = d; if (active(body)) draw(); }), "copilot"), "ink"));
           }
-          if (["codex", "claude"].includes(p.config.auth)) {
+          if (["codex", "claude", "claude-code"].includes(p.config.auth)) {
             const service = p.config.auth, label = serviceOf(p).name;
             const refresh = async () => { data = await request("connections"); if (active(body)) draw(); };
             if (!p.credential?.ready) return sub(label, tr("Sign in to use this connection.", "登录后使用此连接。"),
               button(tr("Sign in", "登录"), () => signIn(refresh, service), "ink"));
+            if (service === "claude-code") return sub(label, tr("Linked to Claude Code.", "已连接 Claude Code。"),
+              button(tr("Disconnect", "断开连接"), async () => {
+                if (!await danger(tr("Disconnect Claude Code?", "断开 Claude Code？"),
+                  tr("Claude Code stays signed in. Freehand will stop using it.", "Claude Code 仍会保持登录，Freehand 将不再使用它。"),
+                  tr("Disconnect", "断开连接"))) return;
+                await api("/api/logout", { service });
+                await refresh();
+              }, "quiet-btn"));
             return sub(label, tr("Signed in", "已登录"), button(tr("Sign out", "退出登录"), async () => {
               if (!await danger(tr(`Sign out of ${label}?`, `退出 ${label}？`),
                 tr("Removes the local sign-in for all connections using this account.", "删除此账户的本地登录。"),
@@ -1732,6 +1893,7 @@
             tile.dataset.service = preset.id;
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
               : preset.id === "codex" ? tr("OpenAI subscription, no key", "OpenAI 订阅，无需密钥")
+              : preset.id === "claude-code" ? tr("Use the installed Claude Code CLI", "使用本机的 Claude Code 命令行工具")
               : preset.id === "claude" ? tr("Anthropic subscription, no key", "Anthropic 订阅，无需密钥")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
               : preset.id === "cliproxy" ? tr("Local model pool", "本机模型池")
@@ -1874,8 +2036,12 @@
             "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
           button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
             () => ready ? create() : signIn(create, "copilot"), "ink")));
-        } else if (["codex", "claude"].includes(preset.id)) {
-          nodes.push(actions(tr("Your browser will open for sign-in. No API key needed.", "在浏览器中登录，无需密钥。"),
+        } else if (["codex", "claude", "claude-code"].includes(preset.id)) {
+          const hint = preset.id === "claude-code"
+            ? tr("Uses Claude Code on this computer for sign-in and requests. It opens a browser if needed.",
+              "使用本机的 Claude Code 登录和发送请求。需要时会打开浏览器。")
+            : tr("Your browser will open for sign-in. No API key needed.", "在浏览器中登录，无需密钥。");
+          nodes.push(actions(hint,
             button(preset.ready ? tr("Add", "添加") : tr("Sign in", "登录"),
               () => preset.ready ? create() : signIn(create, preset.id), "ink")));
         } else if (preset.id === "chatgpt") {
@@ -1906,6 +2072,9 @@
         }
         let opened = false;
         const notice = el("div", "card", tr("Starting sign-in…", "正在启动登录…"));
+        if (service === "claude-code") notice.textContent = tr(
+          "Connecting to Claude Code. If a browser opens on this computer, finish signing in there.",
+          "正在连接 Claude Code。如果本机打开浏览器，请在其中完成登录。");
         notice.setAttribute("role", "status");
         body.prepend(notice);
         try {
@@ -1993,7 +2162,7 @@
       // what a row says under its name: the model, then whether it can be used yet
       const status = (p) => {
         const source = p.credential?.source;
-        const signs = ["chatgpt", "codex", "claude"].includes(p.config.auth) || p.config.provider === "copilot";
+        const signs = ["chatgpt", "codex", "claude", "claude-code"].includes(p.config.auth) || p.config.provider === "copilot";
         const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
           "client-key": tr("Local client key", "本机客户端密钥"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
@@ -2126,6 +2295,7 @@
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
         ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["codex", "Codex OAuth"], ["claude", "Claude OAuth"],
+        ["claude-code", "Claude Code OAuth"],
         ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
         ["none", tr("No authentication", "无需认证")]],
       values.auth || "auto");
@@ -2155,7 +2325,7 @@
       };
       const signInHint = text(tr("Save this connection, then sign in under Models. Use the official endpoint only.",
         "保存连接后，请在“模型”页面登录。仅限使用官方接口。"));
-      const showSignIn = () => { signInHint.hidden = !["chatgpt", "codex", "claude"].includes(authentication.value); };
+      const showSignIn = () => { signInHint.hidden = !["chatgpt", "codex", "claude", "claude-code"].includes(authentication.value); };
       authentication.addEventListener("change", showSignIn);
       showSignIn();
       const model = entry("model", profile ? tr("Model", "模型") : tr("Default model", "默认模型"),
@@ -2459,7 +2629,7 @@
           throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
             "请使用大写密钥变量名，例如 CUSTOM_API_KEY。"));
         }
-        if (["codex", "claude"].includes(next.auth) && (key.value || removeKey)) {
+        if (["codex", "claude", "claude-code"].includes(next.auth) && (key.value || removeKey)) {
           throw new Error(tr("Clear the API key change before switching to OAuth.", "请先清除密钥更改，再切换到 OAuth。"));
         }
         if (authentication.value === "chatgpt" && (next.provider !== "openai-responses" || next.gateway
@@ -2513,7 +2683,7 @@
       const forNew = profile && !profile.id ? [card(tr("Use for new conversations", "用于新会话"), "",
         toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations", "用于新会话")))] : [];
       const showKey = () => {
-        keyCard.hidden = provider.value === "copilot" || ["codex", "claude"].includes(authentication.value)
+        keyCard.hidden = provider.value === "copilot" || ["codex", "claude", "claude-code"].includes(authentication.value)
           || (Boolean(profile) && ["chatgpt", "none"].includes(authentication.value));
       };
       authentication.addEventListener("change", showKey);
@@ -2711,7 +2881,7 @@
   }
   document.addEventListener("keydown", (event) => {
     if (recordingKey || event.isComposing || dialog.open) return;
-    const bindings = { ...defaultKeys, ...recall("freehand.keybindings", {}) };
+    const bindings = cachedBindings;
     const combo = chord(event), found = Object.entries(bindings).find(([, key]) => key === combo);
     // in the terminal every key is the shell's, but the ones that hide it or the panel
     if (event.target.closest?.(".termdock") && !(found && ["terminal", "panel"].includes(found[0]))) return;

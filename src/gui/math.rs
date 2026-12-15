@@ -83,9 +83,22 @@ fn closing(text: &str, start: usize, open: &str, stop: usize) -> Option<usize> {
 
 /// The first pass only identifies literal regions. Private-use markers last for one parse, never on disk.
 pub fn protect(text: &str, opts: Options) -> (Cow<'_, str>, Vec<&str>) {
+    // Fast-reject replies without TeX delimiters before running regex or a full markdown scan.
+    let bytes = text.as_bytes();
+    let has_bs = bytes.contains(&b'\\');
+    let has_dollar = bytes.contains(&b'$');
+    if (!has_bs && !has_dollar) || text.contains(marker) {
+        return (Cow::Borrowed(text), vec![]);
+    }
+    if !has_bs
+        && !text.contains("$$")
+        && !text.lines().any(|l| l.as_bytes().iter().filter(|&&b| b == b'$').count() >= 2)
+    {
+        return (Cow::Borrowed(text), vec![]);
+    }
     static OPEN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\\(?:\(|\[|begin\{(?:align|equation|gather)\*?\})|\$\$?").unwrap());
-    if !OPEN.is_match(text) || text.contains(marker) {
+    if !OPEN.is_match(text) {
         return (Cow::Borrowed(text), vec![]);
     }
     let mut literals = Parser::new_ext(text, opts)

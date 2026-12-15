@@ -13,7 +13,7 @@ pub struct Options {
     /// service preset, e.g. gemini or deepseek
     #[arg(value_parser = clap::builder::PossibleValuesParser::new(KEY_SERVICES.iter().map(|s|s.0)))]
     service: Option<String>,
-    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude"])]
+    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude", "claude-code"])]
     provider: Option<String>,
     #[arg(long)]
     api_base: Option<String>,

@@ -523,7 +523,10 @@
         return tab;
       }));
     }
-    function draw() { T.render(screen, screenNode); }
+    let drawFrame = 0;
+    function draw() {
+      if (!drawFrame) drawFrame = requestAnimationFrame(() => { drawFrame = 0; T.render(screen, screenNode); });
+    }
     function choose(t) {
       current = t; cursor = 0; screen.reset(); draw(); drawTermTabs(); fit(true); poll();
       if (!dock.hidden && !dialog.open) keys.focus();
@@ -551,11 +554,13 @@
       const version = revision;
       poll().finally(() => {
         if (version === revision && !dock.hidden) {
-          timer = setTimeout(tick, Date.now() - lastOutput < 2000 ? 60 : 250);
+          const delay = document.hidden ? 1000 : Date.now() - lastOutput < 2000 ? 60 : 250;
+          timer = setTimeout(tick, delay);
         }
       });
     };
-    let cell = null;
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && !dock.hidden) tick(); });
+    let cell = null, fitFrame = 0, resizeTimer = 0;
     function fit(force = false) {
       if (dock.hidden) return;
       if (!cell) {
@@ -574,10 +579,18 @@
       screen.resize(rows, cols);
       draw();
       if (current && owner === view.session) {
-        post("terminal", { action: "resize", session: owner, id: current.id, rows, cols }).catch(() => {});
+        clearTimeout(resizeTimer);
+        const sid = owner, id = current.id;
+        resizeTimer = setTimeout(() => {
+          if (current?.id === id && owner === sid && !dock.hidden) {
+            post("terminal", { action: "resize", session: sid, id, rows: screen.rows, cols: screen.cols }).catch(() => {});
+          }
+        }, force ? 0 : 100);
       }
     }
-    new ResizeObserver(() => fit()).observe(screenNode);
+    new ResizeObserver(() => {
+      if (!fitFrame) fitFrame = requestAnimationFrame(() => { fitFrame = 0; fit(); });
+    }).observe(screenNode);
     async function load(version) {
       // a terminal belongs to a conversation: opened on the new-session page, it makes one (no model call)
       if (!view.session && view.cwd !== undefined) {

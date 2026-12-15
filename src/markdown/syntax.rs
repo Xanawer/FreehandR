@@ -1,14 +1,16 @@
 //! Translate syntax scopes to Freehand's terminal roles. Keep the original bytes in every run so
 //! highlighting never affects line wrapping or a copy from the log.
 use crate::rich::{seg, Line};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::LazyLock;
-use two_face::re_exports::syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
+use two_face::re_exports::syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
 // A scope can be nested inside a more important one, e.g. punctuation inside a string.
 // Earlier entries take precedence. Keep color names out of the parser so theme changes redraw old replies.
-static ROLES: LazyLock<Vec<(Scope, &str)>> = LazyLock::new(|| {
+static ROLES: LazyLock<Vec<(Scope, &'static str)>> = LazyLock::new(|| {
     [
         ("markup.inserted", "syntax.add"),
         ("markup.deleted", "syntax.del"),
@@ -45,23 +47,58 @@ static ROLES: LazyLock<Vec<(Scope, &str)>> = LazyLock::new(|| {
     .collect()
 });
 
-fn role(stack: &ScopeStack, text: &str) -> &'static str {
-    if matches!(text.trim(), "self" | "cls") && stack.scopes.iter().any(|s| PARAM.is_prefix_of(*s)) {
-        return "italic";
-    }
-    ROLES
-        .iter()
-        .find_map(|(prefix, style)| stack.scopes.iter().any(|s| prefix.is_prefix_of(*s)).then_some(*style))
-        .unwrap_or("")
-}
-
 static PARAM: LazyLock<Scope> = LazyLock::new(|| Scope::new("variable.parameter").unwrap());
 
-fn append(out: &mut Line, stack: &ScopeStack, text: &str) {
+thread_local! {
+    // Map each syntect Scope to (lowest matching index in ROLES or u8::MAX, is variable.parameter).
+    static SCOPE_CACHE: RefCell<HashMap<Scope, (u8, bool)>> = RefCell::new(HashMap::new());
+    static TOKEN_CACHE: RefCell<HashMap<String, Option<usize>>> = RefCell::new(HashMap::new());
+}
+
+fn scope_info(cache: &mut HashMap<Scope, (u8, bool)>, scope: Scope) -> (u8, bool) {
+    if let Some(&info) = cache.get(&scope) {
+        return info;
+    }
+    let idx = ROLES.iter().position(|(prefix, _)| prefix.is_prefix_of(scope)).map_or(u8::MAX, |i| i as u8);
+    let info = (idx, PARAM.is_prefix_of(scope));
+    cache.insert(scope, info);
+    info
+}
+
+fn stack_state(cache: &mut HashMap<Scope, (u8, bool)>, stack: &ScopeStack) -> (&'static str, bool) {
+    let mut best = u8::MAX;
+    let mut has_param = false;
+    for &s in &stack.scopes {
+        let (idx, param) = scope_info(cache, s);
+        if idx < best {
+            best = idx;
+        }
+        has_param |= param;
+    }
+    let style = if best == u8::MAX { "" } else { ROLES[best as usize].1 };
+    (style, has_param)
+}
+
+fn find_syntax(token: &str) -> Option<&'static SyntaxReference> {
+    let idx = TOKEN_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(&cached) = map.get(token) {
+            return cached;
+        }
+        let found = SYNTAXES
+            .find_syntax_by_token(token)
+            .and_then(|s| SYNTAXES.syntaxes().iter().position(|x| std::ptr::eq(x, s)));
+        map.insert(token.to_owned(), found);
+        found
+    });
+    idx.map(|i| &SYNTAXES.syntaxes()[i])
+}
+
+fn append(out: &mut Line, base_style: &'static str, has_param: bool, text: &str) {
     if text.is_empty() {
         return;
     }
-    let style = role(stack, text);
+    let style = if has_param && matches!(text.trim(), "self" | "cls") { "italic" } else { base_style };
     match out.last_mut() {
         Some(last) if last.style == style => last.text.push_str(text),
         _ => out.push(seg(text, style)),
@@ -79,24 +116,29 @@ pub(super) fn highlight(lang: &str, code: &str) -> Option<Line> {
         "patch" => "diff",
         other => other,
     };
-    let syntax = SYNTAXES.find_syntax_by_token(token)?;
+    let syntax = find_syntax(token)?;
     let mut parser = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut out = vec![];
-    for line in code.split_inclusive('\n') {
-        let mut start = 0;
-        for (at, op) in parser.parse_line(line, &SYNTAXES).ok()? {
-            append(&mut out, &stack, line.get(start..at)?);
-            stack.apply(&op).ok()?;
-            // Every span scans the active scopes. Avoid quadratic work on deeply nested generated code.
-            if stack.len() > 96 {
-                return None;
+    let mut state = ("", false);
+    SCOPE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for line in code.split_inclusive('\n') {
+            let mut start = 0;
+            for (at, op) in parser.parse_line(line, &SYNTAXES).ok()? {
+                append(&mut out, state.0, state.1, line.get(start..at)?);
+                stack.apply(&op).ok()?;
+                // Every span scans the active scopes. Avoid quadratic work on deeply nested generated code.
+                if stack.len() > 96 {
+                    return None;
+                }
+                state = stack_state(&mut cache, &stack);
+                start = at;
             }
-            start = at;
+            append(&mut out, state.0, state.1, line.get(start..)?);
         }
-        append(&mut out, &stack, line.get(start..)?);
-    }
-    Some(out)
+        Some(out)
+    })
 }
 
 #[cfg(test)]

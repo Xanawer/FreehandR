@@ -6,6 +6,7 @@ mod harbor;
 mod mac_update;
 mod maintenance;
 mod stats;
+mod tuning;
 pub(crate) mod workbench;
 
 use crate::render::{self, JsonEvents, Renderer, JSON_SCHEMA};
@@ -78,8 +79,8 @@ pub struct Cli {
     /// reasoning effort for this session (none turns thinking off, persistent follows long-running tasks)
     #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(crate::modelmetadata::LEVELS.iter().copied()))]
     pub effort: Option<String>,
-    /// the model API: OpenAI Responses (default), Anthropic, Chat Completions, Copilot, or OAuth (codex, claude)
-    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude"])]
+    /// model API: OpenAI Responses (default), Anthropic, Chat Completions, Copilot, or OAuth
+    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude", "claude-code"])]
     pub provider: Option<String>,
     /// API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat
     #[arg(long)]
@@ -99,13 +100,13 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Sign in with ChatGPT, Codex, Claude or Copilot, or save a service API key
+    /// Sign in with ChatGPT, Codex, Claude, Claude Code or Copilot, or save a service API key
     Login {
-        /// chatgpt, codex, claude or copilot for sign-in; openai or anthropic for keys; cliproxy for the local pool
+        /// chatgpt, codex, claude, claude-code or copilot to sign in; openai or anthropic for keys; cliproxy for a pool
         #[arg(default_value = "chatgpt")]
         service: String,
         /// OAuth provider instead of a service name (openai = codex, anthropic = claude)
-        #[arg(long, value_parser = ["openai", "codex", "anthropic", "claude"],
+        #[arg(long, value_parser = ["openai", "codex", "anthropic", "claude", "claude-code"],
               conflicts_with_all = ["service", "key_env"])]
         provider: Option<String>,
         /// save a key under this variable's name instead, for a gateway or another service that config.json names
@@ -133,14 +134,14 @@ pub enum Cmd {
         /// local callback port
         #[arg(long, default_value_t = auth::DEFAULT_PORT)]
         port: u16,
-        /// print the link instead of opening a browser; for codex/claude, paste the callback at the prompt
+        /// do not open a browser; for claude-code, require an existing Claude Code sign-in
         #[arg(long)]
         no_browser: bool,
         /// Copilot only: agree to keep the GitHub sign-in in a file under the private Freehand home
         #[arg(long)]
         allow_plaintext: bool,
     },
-    /// revoke ChatGPT sign-in or remove a saved login (codex, claude, copilot) or API key
+    /// revoke ChatGPT sign-in or remove a saved login (codex, claude, claude-code, copilot) or API key
     Logout {
         #[arg(default_value = "chatgpt")]
         service: String,
@@ -153,7 +154,7 @@ pub enum Cmd {
     /// list the models you can use
     Models {
         /// default: the provider of new sessions
-        #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude"])]
+        #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude", "claude-code"])]
         provider: Option<String>,
         /// refresh model capabilities and pricing from the catalog
         #[arg(long)]
@@ -240,6 +241,8 @@ pub enum Cmd {
     },
     /// offline environment and private file permission checks
     Doctor,
+    /// Show or change FreehandR-only output filters. Both are off by default.
+    Tuning(tuning::Options),
     /// reclaim space under FREEHAND_HOME
     Gc {
         /// remove trash and tool outputs older than this many days
@@ -275,7 +278,7 @@ pub enum Cmd {
 
 const COMMANDS: &[&str] = &[
     "login", "logout", "status", "models", "sessions", "trace", "web", "acp", "mcp", "skills", "stats", "doctor", "gc",
-    "update", "check", "app", "run", "help",
+    "update", "check", "app", "run", "help", "tuning",
 ];
 const VALUE_OPTIONS: &[&str] = &["-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"];
 
@@ -431,6 +434,7 @@ pub fn main(argv: Vec<String>) -> i32 {
                 match provider.as_deref() {
                     Some("openai" | "codex") => "codex",
                     Some("anthropic" | "claude") => "claude",
+                    Some("claude-code") => "claude-code",
                     _ => &service,
                 },
                 key_env,
@@ -465,6 +469,7 @@ pub fn main(argv: Vec<String>) -> i32 {
             Cmd::Skills => cmd_skills(),
             Cmd::Check(opts) => check::run(opts, overrides),
             Cmd::Doctor => maintenance::doctor(),
+            Cmd::Tuning(opts) => tuning::run(opts),
             Cmd::Stats { days, by_model } => stats::report(days, by_model),
             Cmd::Gc { days, dry_run } => maintenance::gc(days, dry_run),
             Cmd::Update { check, all } => maintenance::update(check, all),
@@ -575,10 +580,7 @@ pub fn run_print(
                 return 2;
             }
             let trusted = session::trust(cwd) == Some(true);
-            if !trusted
-                && (!session::project_files(cwd).is_empty()
-                    || session::skills(cwd, true) != session::skills(cwd, false))
-            {
+            if !trusted && (!session::project_files(cwd).is_empty() || session::has_project_skills(cwd)) {
                 eprintln!("{UNTRUSTED_HEADLESS}");
             }
             let d = match session::create(Some(cwd), false, &overrides, true) {
@@ -588,10 +590,15 @@ pub fn run_print(
                     return 2;
                 }
             };
-            let mut probe = Agent::new(&d).expect("session directory");
-            probe.log_to_stderr = false;
-            probe.load_config();
-            if let Some(problem) = session::credentials_problem(&probe.cfg) {
+            let mut probe_cfg = agent::default_config();
+            if let Ok(Value::Object(saved)) = util::read_json(&d.join("config.json")) {
+                let names_a_key = util::truthy(saved.get("api_key_env"));
+                probe_cfg.extend(saved);
+                if !names_a_key {
+                    probe_cfg.insert("api_key_env".into(), Value::Null);
+                }
+            }
+            if let Some(problem) = session::credentials_problem(&probe_cfg) {
                 // before any request: the service would only answer 401
                 let _ = std::fs::remove_dir_all(&d);
                 let _ = std::fs::remove_dir_all(calltrace::trace_dir(&d));
@@ -941,7 +948,8 @@ fn cmd_login(
     };
     if target.is_none() && service != "chatgpt" {
         eprintln!(
-            "Unknown service '{service}'. Try chatgpt, codex, claude, cliproxy, copilot, vertex, vertex-claude, {}.",
+            "Unknown service '{service}'. Try chatgpt, codex, claude, claude-code, cliproxy, copilot, \
+                vertex, vertex-claude, {}.",
             KEY_SERVICES.iter().map(|s| s.0).collect::<Vec<_>>().join(", ")
         );
         return 2;
@@ -1072,21 +1080,32 @@ fn login_oauth(p: OAuth, default: bool, no_browser: bool, port: u16) -> Result<(
         && !OAuth::ALL.iter().any(|&q| store.has_oauth(q))
         && !KEY_SERVICES.iter().any(|s| providers::api_key(s.3).is_some());
     let manual = no_browser || remote_sign_in(port).is_some();
-    let login = p.begin(port, manual).map_err(|e| e.to_string())?;
-    let input = if manual {
-        eprintln!("Open this link to sign in with {}:\n{}", p.label(), login.url);
-        let prompt = if p == OAuth::Codex {
-            "Paste the full localhost URL from the address bar, even if the page cannot load: "
-        } else {
-            "Paste the Claude authorization code or callback URL: "
-        };
-        Some(read_secret(prompt).map_err(|e| e.to_string())?)
+    if p == OAuth::ClaudeCode {
+        if !manual {
+            eprintln!("Checking Claude Code. If a browser opens, finish signing in there.");
+        }
+        auth::claude_code::login(!manual, &|| false).map_err(|e| e.to_string())?;
     } else {
-        eprintln!("Finish signing in with {} in the browser. If it does not open, visit:\n{}", p.label(), login.url);
-        auth::open_browser(&login.url);
-        None
-    };
-    login.finish(&store, input.as_deref(), &|| false).map_err(|e| e.to_string())?;
+        let login = p.begin(port, manual).map_err(|e| e.to_string())?;
+        let input = if manual {
+            eprintln!("Open this link to sign in with {}:\n{}", p.label(), login.url);
+            let prompt = if p == OAuth::Codex {
+                "Paste the full localhost URL from the address bar, even if the page cannot load: "
+            } else {
+                "Paste the Claude authorization code or callback URL: "
+            };
+            Some(read_secret(prompt).map_err(|e| e.to_string())?)
+        } else {
+            eprintln!(
+                "Finish signing in with {} in the browser. If it does not open, visit:\n{}",
+                p.label(),
+                login.url
+            );
+            auth::open_browser(&login.url);
+            None
+        };
+        login.finish(&store, input.as_deref(), &|| false).map_err(|e| e.to_string())?;
+    }
     println!("Signed in with {}.", p.label());
     if first || default {
         session::default_oauth(p)?;
@@ -1149,6 +1168,10 @@ fn login_copilot(default: bool, no_browser: bool, allow_plaintext: bool) -> i32 
 fn cmd_logout(service: &str, key_env: Option<String>) -> i32 {
     if let Some(p) = oauth_service(service).filter(|_| key_env.is_none()) {
         return match auth::Store::default().remove_oauth(p) {
+            Ok(()) if p == OAuth::ClaudeCode => {
+                println!("Disconnected Claude Code. Its own sign-in was not changed.");
+                0
+            }
             Ok(()) => {
                 println!("Removed {} locally. Revoke access in your provider's account settings.", p.label());
                 0
@@ -1232,7 +1255,15 @@ fn cmd_status() -> i32 {
     }
     let mut oauth_ready = false;
     for p in OAuth::ALL {
-        if store.has_oauth(p) {
+        if p == OAuth::ClaudeCode && store.has_oauth(p) {
+            match auth::claude_code::connected() {
+                Ok(_) => {
+                    println!("Claude Code OAuth: linked (sign-in managed by Claude Code).");
+                    oauth_ready = true;
+                }
+                Err(e) => println!("Claude Code OAuth: {e}"),
+            }
+        } else if store.has_oauth(p) {
             println!("{}: signed in (refreshed automatically).", p.label());
             oauth_ready = true;
         }

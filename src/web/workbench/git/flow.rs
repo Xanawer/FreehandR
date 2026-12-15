@@ -27,10 +27,12 @@ impl PullRequests {
     }
 }
 
+static WEB_URL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^(?:[\w.-]+@([\w.-]+):|(?:https|ssh)://(?:[^@/]+@)?([\w.-]+)(?::\d+)?/)([\w./-]+)$").unwrap()
+});
+
 fn web_url(remote: &str) -> Option<String> {
-    let re = regex::Regex::new(r"^(?:[\w.-]+@([\w.-]+):|(?:https|ssh)://(?:[^@/]+@)?([\w.-]+)(?::\d+)?/)([\w./-]+)$")
-        .unwrap();
-    let groups = re.captures(remote.trim())?;
+    let groups = WEB_URL_RE.captures(remote.trim())?;
     let host = groups.get(1).or_else(|| groups.get(2))?.as_str();
     let path = groups[3].trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
@@ -99,15 +101,17 @@ fn pick_remote(text: &str) -> &str {
 }
 
 pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> {
+    if !session::may_be_git_repo(cwd) {
+        return Ok(json!({"repo":false}));
+    }
     let Ok(dir) = root(cwd) else {
         return Ok(json!({"repo":false}));
     };
     let root = &dir;
-    let branch = query(root, &["branch", "--show-current"]);
-    let files = porcelain(root)?;
+    let st = status_v2(root)?;
+    let (branch, files, upstream, mut ahead, behind) = (st.branch, st.files, st.upstream, st.ahead, st.behind);
     let remotes = query(root, &["remote"]);
-    let (upstream, mut ahead, behind) = counts(root);
-    if upstream.is_empty() && !branch.is_empty() {
+    if upstream.is_empty() && !branch.is_empty() && !st.initial {
         ahead = query(root, &["rev-list", "--count", "HEAD"]).parse().unwrap_or(0);
     }
     let remote = upstream.split_once('/').map(|(r, _)| r).unwrap_or_else(|| pick_remote(&remotes));

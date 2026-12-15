@@ -287,3 +287,10 @@ HTML and omits images reached through symbolic links or viewed outside the proje
 8. The terminal uses syntect and the two-face syntax definitions. Python uses Pygments, so the colors
    of individual tokens can differ. Unrecognized languages and very large or deeply nested code blocks
    fall back to plain text. Resizing the terminal reuses the parsed reply.
+9. [RTK and PXPipe](README.md#rtk-and-pxpipe) are optional FreehandR integrations. Both default to off.
+   Their [preferences](src/runtime/tuning.rs) are separate from the shared Python and session configs.
+   [RTK](src/runtime/rtk.rs) filters the returned Bash text after capture. [PXPipe](src/runtime/providers/responses/pxpipe.rs)
+   compacts exit and timing lines on the outgoing Responses request, not in the transcript.
+   [Local helper statistics](src/runtime/telemetry.rs) and [proof references](src/runtime/telemetry/proof.rs)
+   live in a private SQLite file. Verification uses the bundled `o200k_base` tokenizer and reads the session’s
+   logs and call trace without changing their format. See [Check token savings](README.md#check-token-savings).

@@ -61,7 +61,25 @@ fn status_path() -> PathBuf {
 }
 
 pub fn cached_status() -> Value {
-    util::read_json(&status_path()).ok().filter(Value::is_object).unwrap_or_else(|| json!({}))
+    type StatusCache = Option<(PathBuf, Option<util::FileStamp>, Value)>;
+    static CACHE: OnceLock<Mutex<StatusCache>> = OnceLock::new();
+    let path = status_path();
+    let stamp = util::FileStamp::path(&path);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(st) = stamp {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cp, Some(cs), val)) = guard.as_ref() {
+                if *cp == path && *cs == st {
+                    return val.clone();
+                }
+            }
+        }
+    }
+    let val = util::read_json(&path).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((path, stamp, val.clone()));
+    }
+    val
 }
 
 fn remember(status: &Value) -> Result<(), String> {

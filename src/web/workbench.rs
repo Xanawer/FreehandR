@@ -157,6 +157,18 @@ impl Hub {
             "trash" => Ok(folders::trash()),
             "workspaces" => folders::workspaces(),
             "usage" | "tasks" => self.activity(),
+            "tuning-stats" => {
+                let days = s(d, "days")
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=30).contains(n))
+                    .ok_or_else(|| problem(400, "Choose 1 to 30 days."))?;
+                let dir = match s(d, "session") {
+                    "" => None,
+                    id => Some(self.controller(id)?.dir.clone()),
+                };
+                crate::runtime::telemetry::report(days, dir.as_deref()).map_err(|e| problem(500, e))
+            }
             "model-metadata" => {
                 let model = s(d, "model");
                 if model.chars().count() > 500 {
@@ -179,11 +191,22 @@ impl Hub {
 
     pub(super) fn workbench_post(&self, action: &str, d: &Value) -> Result<Value> {
         match action {
+            "tuning-proof" => {
+                let chat = self.controller(s(d, "session"))?;
+                let show = d["preview"] == true;
+                let audit =
+                    crate::runtime::telemetry::proof::verify(&chat.dir, 30, show).map_err(|e| problem(409, e))?;
+                return Ok(json!({"report":audit.report,"previews":audit.previews}));
+            }
             "limits-install" => return self.limits.install(d),
             "connection-models" => return connections::discover(d, &self.cwd),
             "connection" => return connections::mutate(d),
             "advanced" => return advanced::save(d),
             "endpoint-key" => return advanced::key(d),
+            "terminal" if s(d, "action") != "start" => {
+                let (_, cwd) = self.context(d)?;
+                return self.terminals.action(&cwd, s(d, "session"), d);
+            }
             _ => {}
         }
         let _lock = self.workbench_lock.lock().unwrap();

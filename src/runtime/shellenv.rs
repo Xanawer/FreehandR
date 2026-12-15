@@ -23,44 +23,146 @@ pub const CORE_ENV: &[&str] = &[
 ];
 pub const DEFAULT_ENV_EXCLUDES: &[&str] = &["*KEY*", "*SECRET*", "*TOKEN*"];
 
-/// `fnmatch.fnmatchcase`: `*`, `?`, `[seq]` and `[!seq]`.
+/// `fnmatch.fnmatchcase`: `*`, `?`, `[seq]` and `[!seq]`. Iterative O(N*M) matcher with ASCII zero-alloc fast path.
 pub fn fnmatch(name: &str, pat: &str) -> bool {
+    if name.is_ascii() && pat.is_ascii() {
+        return fnmatch_bytes(name.as_bytes(), pat.as_bytes());
+    }
     let n: Vec<char> = name.chars().collect();
     let p: Vec<char> = pat.chars().collect();
-    matches(&n, &p)
+    fnmatch_slice(&n, &p)
 }
 
-fn matches(n: &[char], p: &[char]) -> bool {
-    if p.is_empty() {
-        return n.is_empty();
-    }
-    match p[0] {
-        '*' => (0..=n.len()).any(|i| matches(&n[i..], &p[1..])),
-        '?' => !n.is_empty() && matches(&n[1..], &p[1..]),
-        '[' => {
-            if let Some(end) = p.iter().skip(2).position(|&c| c == ']').map(|i| i + 2) {
-                if n.is_empty() {
-                    return false;
+fn fnmatch_bytes(n: &[u8], p: &[u8]) -> bool {
+    let (mut ni, mut pi) = (0usize, 0usize);
+    let (mut star_p, mut star_n) = (None, 0usize);
+    while ni < n.len() {
+        if pi < p.len() {
+            match p[pi] {
+                b'*' => {
+                    star_p = Some(pi);
+                    star_n = ni;
+                    pi += 1;
+                    continue;
                 }
-                let (neg, set) = if p[1] == '!' { (true, &p[2..end]) } else { (false, &p[1..end]) };
-                let mut hit = false;
-                let mut i = 0;
-                while i < set.len() {
-                    if i + 2 < set.len() && set[i + 1] == '-' {
-                        hit |= set[i] <= n[0] && n[0] <= set[i + 2];
-                        i += 3;
-                    } else {
-                        hit |= set[i] == n[0];
-                        i += 1;
+                b'?' => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                b'[' => {
+                    if let Some(rel) = p.get(pi + 2..).and_then(|s| s.iter().position(|&c| c == b']')) {
+                        let end = pi + 2 + rel;
+                        let (neg, set) =
+                            if p[pi + 1] == b'!' { (true, &p[pi + 2..end]) } else { (false, &p[pi + 1..end]) };
+                        let mut hit = false;
+                        let mut k = 0;
+                        while k < set.len() {
+                            if k + 2 < set.len() && set[k + 1] == b'-' {
+                                hit |= set[k] <= n[ni] && n[ni] <= set[k + 2];
+                                k += 3;
+                            } else {
+                                hit |= set[k] == n[ni];
+                                k += 1;
+                            }
+                        }
+                        if hit != neg {
+                            ni += 1;
+                            pi = end + 1;
+                            continue;
+                        }
+                    } else if n[ni] == b'[' {
+                        ni += 1;
+                        pi += 1;
+                        continue;
                     }
                 }
-                hit != neg && matches(&n[1..], &p[end + 1..])
-            } else {
-                !n.is_empty() && n[0] == '[' && matches(&n[1..], &p[1..])
+                c if n[ni] == c => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
             }
         }
-        c => !n.is_empty() && n[0] == c && matches(&n[1..], &p[1..]),
+        if let Some(sp) = star_p {
+            star_n += 1;
+            ni = star_n;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
     }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn fnmatch_slice(n: &[char], p: &[char]) -> bool {
+    let (mut ni, mut pi) = (0usize, 0usize);
+    let (mut star_p, mut star_n) = (None, 0usize);
+    while ni < n.len() {
+        if pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    star_p = Some(pi);
+                    star_n = ni;
+                    pi += 1;
+                    continue;
+                }
+                '?' => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                '[' => {
+                    if let Some(rel) = p.get(pi + 2..).and_then(|s| s.iter().position(|&c| c == ']')) {
+                        let end = pi + 2 + rel;
+                        let (neg, set) =
+                            if p[pi + 1] == '!' { (true, &p[pi + 2..end]) } else { (false, &p[pi + 1..end]) };
+                        let mut hit = false;
+                        let mut k = 0;
+                        while k < set.len() {
+                            if k + 2 < set.len() && set[k + 1] == '-' {
+                                hit |= set[k] <= n[ni] && n[ni] <= set[k + 2];
+                                k += 3;
+                            } else {
+                                hit |= set[k] == n[ni];
+                                k += 1;
+                            }
+                        }
+                        if hit != neg {
+                            ni += 1;
+                            pi = end + 1;
+                            continue;
+                        }
+                    } else if n[ni] == '[' {
+                        ni += 1;
+                        pi += 1;
+                        continue;
+                    }
+                }
+                c if n[ni] == c => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_p {
+            star_n += 1;
+            ni = star_n;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn strings(v: Option<&Value>) -> Vec<String> {

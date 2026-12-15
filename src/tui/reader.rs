@@ -3,14 +3,25 @@
 //! Use the same key mapping with an incremental parser so reports can span reads and picker changes.
 use super::{appearance, key_of, terminal, Event, Key};
 use crate::theme;
-use nix::sys::{
-    select::{select, FdSet},
-    time::{TimeVal, TimeValLike},
-};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+fn sigwinch_rx() -> Option<&'static UnixStream> {
+    static RX: OnceLock<Option<UnixStream>> = OnceLock::new();
+    RX.get_or_init(|| {
+        let (rx, tx) = UnixStream::pair().ok()?;
+        rx.set_nonblocking(true).ok()?;
+        tx.set_nonblocking(true).ok()?;
+        signal_hook::low_level::pipe::register(signal_hook::consts::SIGWINCH, tx).ok()?;
+        Some(rx)
+    })
+    .as_ref()
+}
 
 const ESC_DELAY: Duration = Duration::from_millis(30);
 const RESIZE: Duration = Duration::from_millis(100);
@@ -162,8 +173,9 @@ impl Reader {
                 }
             }
             let now = Instant::now();
-            let until = self.escape.into_iter().chain(end).min().map_or(RESIZE, |t| t.saturating_duration_since(now));
-            match self.fill(until.min(RESIZE)) {
+            let until = self.escape.into_iter().chain(end).min().map(|t| t.saturating_duration_since(now));
+            let wait = if sigwinch_rx().is_some() { until } else { Some(until.map_or(RESIZE, |d| d.min(RESIZE))) };
+            match self.fill(wait) {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -179,7 +191,7 @@ impl Reader {
     pub(super) fn background(&mut self, wait: Duration) -> io::Result<()> {
         let end = Instant::now() + wait;
         while let Some(left) = end.checked_duration_since(Instant::now()) {
-            if !self.read(left, &mut [0])? {
+            if !self.read(Some(left), &mut [0], false)? {
                 break;
             }
             if let Some(Input::Background(value)) = self.next() {
@@ -190,17 +202,33 @@ impl Reader {
         Ok(())
     }
 
-    fn fill(&mut self, wait: Duration) -> io::Result<bool> {
-        self.read(wait, &mut [0; 8192])
+    fn fill(&mut self, wait: Option<Duration>) -> io::Result<bool> {
+        self.read(wait, &mut [0; 8192], true)
     }
 
-    fn read(&mut self, wait: Duration, buf: &mut [u8]) -> io::Result<bool> {
+    fn read(&mut self, wait: Option<Duration>, buf: &mut [u8], watch_resize: bool) -> io::Result<bool> {
         let stdin = io::stdin();
-        let mut set = FdSet::new();
-        set.insert(stdin.as_fd());
-        let mut timeout = TimeVal::microseconds(wait.as_micros() as i64);
-        if select(None, &mut set, None, None, &mut timeout)? == 0 {
-            return Ok(false);
+        let timeout = match wait {
+            Some(d) => PollTimeout::from(d.as_millis().min(u16::MAX as u128) as u16),
+            None => PollTimeout::NONE,
+        };
+        if let Some(rx) = watch_resize.then(sigwinch_rx).flatten() {
+            let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN), PollFd::new(rx.as_fd(), PollFlags::POLLIN)];
+            if poll(&mut fds, timeout)? == 0 {
+                return Ok(false);
+            }
+            if fds[1].revents().is_some_and(|r| r.contains(PollFlags::POLLIN)) {
+                let mut drain = [0u8; 64];
+                while (&*rx).read(&mut drain).is_ok_and(|n| n > 0) {}
+                if !fds[0].revents().is_some_and(|r| r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP)) {
+                    return Ok(true);
+                }
+            }
+        } else {
+            let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+            if poll(&mut fds, timeout)? == 0 {
+                return Ok(false);
+            }
         }
         let n = nix::unistd::read(stdin, &mut *buf)?;
         if n == 0 {

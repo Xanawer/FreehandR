@@ -1,12 +1,14 @@
 //! Private, user-operated terminals. Output stays in a bounded in-memory scrollback, separate from the agent.
 use super::{workbench::problem, Error, Result};
 use crate::util::{self, s};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::pty::{openpty, Winsize};
 use rustix::io::{fcntl_setfd, FdFlags};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -18,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
-pub(super) struct Terminals(Mutex<Vec<Terminal>>);
+pub(super) struct Terminals(Mutex<Vec<Arc<Mutex<Terminal>>>>);
 
 struct Terminal {
     id: String,
@@ -161,12 +163,16 @@ impl Terminal {
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         while !data.is_empty() {
-            if Instant::now() >= deadline {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(problem(400, "Terminal input is blocked; only part of the paste may have been accepted."));
-            }
+            };
             match self.master.write(data) {
                 Ok(n) if n > 0 => data = &data[n..],
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let ms = rem.as_millis().clamp(1, 200) as u16;
+                    let mut fds = [PollFd::new(self.master.as_fd(), PollFlags::POLLOUT)];
+                    let _ = poll(&mut fds, PollTimeout::from(ms));
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 _ => return Err(problem(400, "This terminal has closed.")),
             }
@@ -195,6 +201,7 @@ impl Drop for Terminal {
             // The shell is the leader of a private session, and hasn't been reaped.
             crate::platform::signal_group(&self.child, rustix::process::Signal::HUP);
             let deadline = Instant::now() + Duration::from_secs(2);
+            let mut wait_ms = 2u64;
             while self.running() {
                 if Instant::now() >= deadline {
                     // The same process group is still owned by this live child.
@@ -202,7 +209,8 @@ impl Drop for Terminal {
                     let _ = self.child.wait();
                     break;
                 }
-                thread::sleep(Duration::from_millis(15));
+                thread::sleep(Duration::from_millis(wait_ms));
+                wait_ms = (wait_ms * 2).min(15);
             }
         }
         self.stop.store(true, Ordering::Release);
@@ -213,20 +221,30 @@ impl Drop for Terminal {
 }
 
 impl Terminals {
+    fn snapshot(&self) -> Vec<Arc<Mutex<Terminal>>> {
+        self.0.lock().unwrap().clone()
+    }
     pub fn active(&self) -> bool {
-        self.0.lock().unwrap().iter_mut().any(Terminal::running)
+        self.snapshot().into_iter().any(|t| t.lock().unwrap().running())
     }
     pub fn owns(&self, sid: &str) -> bool {
-        self.0.lock().unwrap().iter_mut().any(|t| t.owner == sid && t.running())
+        self.snapshot().into_iter().any(|t| {
+            let mut t = t.lock().unwrap();
+            t.owner == sid && t.running()
+        })
     }
     pub fn count(&self) -> usize {
         self.0.lock().unwrap().len()
     }
     pub fn close(&self) {
-        self.0.lock().unwrap().clear();
+        let removed = std::mem::take(&mut *self.0.lock().unwrap());
+        drop(removed);
     }
     pub fn movable(&self, cwd: &Path) -> Result<()> {
-        if self.0.lock().unwrap().iter_mut().any(|t| t.cwd == cwd && t.running()) {
+        if self.snapshot().into_iter().any(|t| {
+            let mut t = t.lock().unwrap();
+            t.cwd == cwd && t.running()
+        }) {
             return Err(problem(409, "Close terminals in this working folder before moving or removing it."));
         }
         Ok(())
@@ -235,21 +253,20 @@ impl Terminals {
         let id = s(d, "id");
         let after = s(d, "after").parse().unwrap_or(0);
         let items = self
-            .0
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .filter(|t| t.owner == sid && (id.is_empty() || id == t.id))
-            .map(|t| t.read(after))
+            .snapshot()
+            .into_iter()
+            .filter_map(|t| {
+                let mut t = t.lock().unwrap();
+                (t.owner == sid && (id.is_empty() || id == t.id)).then(|| t.read(after))
+            })
             .collect::<Vec<_>>();
         json!({"items":items})
     }
 
     pub fn action(&self, cwd: &Path, sid: &str, d: &Value) -> Result<Value> {
-        let mut terminals = self.0.lock().unwrap();
         let op = s(d, "action");
         if op == "start" {
-            if terminals.len() >= 12 {
+            if self.0.lock().unwrap().len() >= 12 {
                 return Err(problem(409, "Close a terminal before opening another (maximum 12)."));
             }
             if !d["command"].is_null() && !d["command"].as_str().is_some_and(|s| s.chars().count() <= 4000) {
@@ -262,20 +279,44 @@ impl Terminals {
                 term.write(&format!("{}\r", command.trim()))?;
             }
             let result = term.read(0);
-            terminals.push(term);
+            let mut terminals = self.0.lock().unwrap();
+            if terminals.len() >= 12 {
+                return Err(problem(409, "Close a terminal before opening another (maximum 12)."));
+            }
+            terminals.push(Arc::new(Mutex::new(term)));
             return Ok(result);
         }
-        let index = terminals
-            .iter()
-            .position(|t| t.id == s(d, "id") && t.owner == sid)
+        let target_id = s(d, "id");
+        if op == "close" {
+            let removed = {
+                let mut terminals = self.0.lock().unwrap();
+                let index = terminals
+                    .iter()
+                    .position(|t| {
+                        let t = t.lock().unwrap();
+                        t.id == target_id && t.owner == sid
+                    })
+                    .ok_or_else(|| problem(404, "No such terminal in this session."))?;
+                terminals.remove(index)
+            };
+            // Drop outside the list mutex so SIGHUP/SIGKILL teardown doesn't stall other terminals.
+            drop(removed);
+            return Ok(json!({"ok":true}));
+        }
+        let term = self
+            .snapshot()
+            .into_iter()
+            .find(|t| {
+                let t = t.lock().unwrap();
+                t.id == target_id && t.owner == sid
+            })
             .ok_or_else(|| problem(404, "No such terminal in this session."))?;
         match op {
-            "input" => terminals[index]
+            "input" => term
+                .lock()
+                .unwrap()
                 .write(d["text"].as_str().ok_or_else(|| problem(400, "Terminal input must be text."))?)?,
-            "resize" => terminals[index].resize(d)?,
-            "close" => {
-                terminals.remove(index);
-            }
+            "resize" => term.lock().unwrap().resize(d)?,
             _ => return Err(problem(400, "Unknown terminal operation.")),
         }
         Ok(json!({"ok":true}))

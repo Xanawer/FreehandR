@@ -11,6 +11,7 @@ use crate::util::truthy;
 use serde_json::{json, Map, Value};
 
 mod pxpipe;
+pub(crate) use pxpipe::probe as probe_pxpipe;
 
 pub struct Responses;
 
@@ -108,7 +109,7 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
         if data.trim() == "[DONE]" {
             break;
         }
-        let d: Value = match serde_json::from_str(&data) {
+        let mut d: Value = match serde_json::from_str(&data) {
             Ok(d) => d,
             Err(_) => continue,
         };
@@ -117,10 +118,13 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
         match kind.as_str() {
             "response.output_item.done" if d.get("item").map(Value::is_object).unwrap_or(false) => {
                 let idx = d.get("output_index").and_then(Value::as_i64).unwrap_or(items.len() as i64);
-                items.push((idx, d["item"].clone()));
+                items.push((idx, d["item"].take()));
             }
             "response.completed" | "response.incomplete" => {
-                let mut fin = d.get("response").and_then(Value::as_object).cloned().unwrap_or_default();
+                let mut fin = match d.get_mut("response").map(Value::take) {
+                    Some(Value::Object(m)) => m,
+                    _ => Map::new(),
+                };
                 if !items.is_empty() {
                     items.sort_by_key(|p| p.0); // stable, as Python's sorted
                     fin.insert("output".into(), Value::Array(items.into_iter().map(|p| p.1).collect()));
@@ -183,10 +187,10 @@ pub(crate) fn send_ws(
     shared: &crate::runtime::agent::Shared,
 ) -> Result<Result<Value, CallError>, String> {
     let (mut body, url, headers) = prepare(req, token, kind);
-    let ticket = pxpipe::apply(&mut body, &url, kind, req.cfg);
+    let ticket = pxpipe::apply(&mut body, &url, kind, req.cfg, hooks.tuning_session());
     let reply = crate::runtime::wsclient::exchange(&url, headers, body, hooks, shared);
     if let Ok(Ok(response)) = &reply {
-        pxpipe::completed(ticket, response);
+        pxpipe::completed(ticket, response, hooks.tuning_request());
     }
     reply
 }
@@ -335,7 +339,7 @@ impl Provider for Responses {
         hooks: &mut dyn Hooks,
     ) -> Result<Value, CallError> {
         let (mut body, url, headers) = prepare(req, token, kind);
-        let ticket = pxpipe::apply(&mut body, &url, kind, req.cfg);
+        let ticket = pxpipe::apply(&mut body, &url, kind, req.cfg, hooks.tuning_session());
         hooks.sending(&body, "input", &[]);
         let out = match post(hooks, &url, &headers, &body)? {
             Answer::Stream(mut s) => {
@@ -350,7 +354,7 @@ impl Provider for Responses {
             matches!(d.get("status").and_then(Value::as_str), Some("completed") | Some("incomplete"))
                 && d.get("output").map(Value::is_array).unwrap_or(true)
         })?;
-        pxpipe::completed(ticket, &response);
+        pxpipe::completed(ticket, &response, hooks.tuning_request());
         Ok(response)
     }
 }

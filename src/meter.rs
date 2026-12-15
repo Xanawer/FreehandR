@@ -172,12 +172,12 @@ fn oklch(c: &str) -> (f64, f64, f64) {
     (big_l, a.hypot(bb), bb.atan2(a))
 }
 
-/// The colour at this lightness, chroma and hue, or None outside what sRGB can show.
-fn hex(big_l: f64, c: f64, h: f64) -> Option<String> {
-    let (a, b) = (c * h.cos(), c * h.sin());
-    let l = (big_l + 0.3963377774 * a + 0.2158037573 * b).powf(3.0);
-    let m = (big_l - 0.1055613458 * a - 0.0638541728 * b).powf(3.0);
-    let s = (big_l - 0.0894841775 * a - 1.2914855480 * b).powf(3.0);
+/// Linear sRGB from OKLCH given precomputed `(cos h, sin h)`, or None outside sRGB gamut.
+fn oklch_to_rgb(big_l: f64, c: f64, cos_h: f64, sin_h: f64) -> Option<[f64; 3]> {
+    let (a, b) = (c * cos_h, c * sin_h);
+    let l = (big_l + 0.3963377774 * a + 0.2158037573 * b).powi(3);
+    let m = (big_l - 0.1055613458 * a - 0.0638541728 * b).powi(3);
+    let s = (big_l - 0.0894841775 * a - 1.2914855480 * b).powi(3);
     let rgb = [
         4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
         -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
@@ -186,12 +186,16 @@ fn hex(big_l: f64, c: f64, h: f64) -> Option<String> {
     if rgb.iter().any(|&v| v < -1e-4 || v > 1.0 + 1e-4) {
         return None;
     }
+    Some(rgb)
+}
+
+fn format_rgb(rgb: [f64; 3]) -> String {
     let enc = |v: f64| {
         let v = v.clamp(0.0, 1.0);
         let e = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055 };
         pyround(255.0 * e)
     };
-    Some(format!("#{:02x}{:02x}{:02x}", enc(rgb[0]), enc(rgb[1]), enc(rgb[2])))
+    format!("#{:02x}{:02x}{:02x}", enc(rgb[0]), enc(rgb[1]), enc(rgb[2]))
 }
 
 /// From *grey* (its lightness only) to *colour* along that colour's own hue, so every step in between is the same
@@ -200,11 +204,12 @@ fn hex(big_l: f64, c: f64, h: f64) -> Option<String> {
 pub fn tint(grey: &str, colour: &str, t: f64, lift: f64) -> String {
     let t = t.clamp(0.0, 1.0);
     let (l0, (l1, c1, h)) = (oklch(grey).0, oklch(colour));
+    let (cos_h, sin_h) = (h.cos(), h.sin());
     let (l, mut c) = (l0 + (l1 + lift - l0) * t, c1 * t);
-    while c > 0.0 && hex(l, c, h).is_none() {
+    while c > 0.0 && oklch_to_rgb(l, c, cos_h, sin_h).is_none() {
         c -= 0.005;
     }
-    hex(l, c.max(0.0), h).unwrap_or_else(|| blend(grey, colour, t))
+    oklch_to_rgb(l, c.max(0.0), cos_h, sin_h).map(format_rgb).unwrap_or_else(|| blend(grey, colour, t))
 }
 
 /// Colours for n letters with a band of light sweeping slowly along them: grey letters lit toward white on a dark
@@ -222,15 +227,12 @@ pub fn shimmer(n: usize, secs: f64, p: &Palette, dark: bool) -> Vec<String> {
 }
 
 pub fn is_dark(p: &Palette) -> bool {
-    oklch(p.text).0 > 0.6
-}
-
-/// What a flash of light heads for: white on a dark terminal; on a light one white would vanish, so the text.
-fn hot(p: &Palette) -> &'static str {
-    if is_dark(p) {
-        WHITE
+    if p.text == DARK.text {
+        true
+    } else if p.text == LIGHT.text {
+        false
     } else {
-        p.text
+        oklch(p.text).0 > 0.6
     }
 }
 
@@ -303,19 +305,56 @@ impl Cell {
 
 /// *cells* as text for the terminal, each run of one style painted once.
 pub fn paint(cells: &[Cell]) -> String {
-    let mut out = String::new();
+    use std::fmt::Write;
+    let same_hex = |a: Option<&str>, b: Option<&str>| match (a, b) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y) || channels(x) == channels(y),
+        (None, None) => true,
+        _ => false,
+    };
+    let same = |a: &Cell, b: &Cell| {
+        a.bold == b.bold && same_hex(a.fg.as_deref(), b.fg.as_deref()) && same_hex(a.bg.as_deref(), b.bg.as_deref())
+    };
+    let mut out = String::with_capacity(cells.len() * 2);
     let mut i = 0;
     while i < cells.len() {
-        let code = cells[i].sgr();
-        let mut text = String::new();
-        while i < cells.len() && cells[i].sgr() == code {
-            text.push(cells[i].ch);
+        let head = &cells[i];
+        let start = i;
+        i += 1;
+        while i < cells.len() && same(head, &cells[i]) {
             i += 1;
         }
-        if code.is_empty() {
-            out += &text;
+        let styled = head.bold || head.fg.is_some() || head.bg.is_some();
+        if styled {
+            out.push_str("\x1b[");
+            let mut sep = false;
+            if head.bold {
+                out.push('1');
+                sep = true;
+            }
+            if let Some(fg) = head.fg.as_deref() {
+                if sep {
+                    out.push(';');
+                }
+                let [r, g, b] = channels(fg);
+                let _ = write!(out, "38;2;{r};{g};{b}");
+                sep = true;
+            }
+            if let Some(bg) = head.bg.as_deref() {
+                if sep {
+                    out.push(';');
+                }
+                let [r, g, b] = channels(bg);
+                let _ = write!(out, "48;2;{r};{g};{b}");
+            }
+            out.push('m');
+            for cell in &cells[start..i] {
+                out.push(cell.ch);
+            }
+            out.push_str("\x1b[0m");
         } else {
-            out += &format!("\x1b[{code}m{text}\x1b[0m");
+            for cell in &cells[start..i] {
+                out.push(cell.ch);
+            }
         }
     }
     out
@@ -577,18 +616,20 @@ pub fn stage(
         }
     };
 
+    let dark = is_dark(p);
+    let hot_c = if dark { WHITE } else { p.text };
     let label = if f >= HIT {
         // the result line, the diamond flashing white as it lands
         let mut label = slam.line(p);
-        label[1] = Cell::bold('◆', blend(p.text, hot(p), (-(f - HIT) / 4.0).exp()), f - HIT < 12.0);
+        label[1] = Cell::bold('◆', blend(p.text, hot_c, (-(f - HIT) / 4.0).exp()), f - HIT < 12.0);
         label
     } else {
         // under way: a breathing diamond, the words shimmering
         let secs = g / FPS;
         let pulse = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * secs / PULSE).cos();
         let ch = ['◇', '◈', '◆'][2.min((pulse * 3.0) as usize)];
-        let mark = Cell::bold(ch, blend(p.dim, hot(p), 0.2 + 0.8 * pulse), pulse > 0.66);
-        let lit = shimmer(slam.doing.chars().count(), secs, p, is_dark(p));
+        let mark = Cell::bold(ch, blend(p.dim, hot_c, 0.2 + 0.8 * pulse), pulse > 0.66);
+        let lit = shimmer(slam.doing.chars().count(), secs, p, dark);
         let mut label = vec![Cell::blank(), mark, Cell::blank()];
         label.extend(slam.doing.chars().zip(lit).map(|(ch, c)| Cell::fg(ch, c)));
         label
@@ -607,10 +648,12 @@ pub fn stage(
         put(2, x + i as i64, cell);
     }
     let number = format!("{:>3}%", pyround(pct));
+    let num_color = blend(p.dim, hot_c, light.heat);
+    let num_bold = light.heat > 0.3;
     for (i, ch) in number.chars().enumerate() {
         let col = x + n + 1 + i as i64;
         if col < width as i64 {
-            put(2, col, Cell::bold(ch, blend(p.dim, hot(p), light.heat), light.heat > 0.3));
+            put(2, col, Cell::bold(ch, num_color.clone(), num_bold));
         }
     }
 
@@ -652,11 +695,12 @@ pub fn stage(
             }
         }
         let text_end = label.len() as i64 + 1;
+        let spark_base = blend(p.rule, p.accent, 0.4);
         for ((cx, cy), (lit, glyph)) in lit_at {
             let (row, col) = (cy as usize, cx as usize);
             // never between the label's words
             if rows[row][col].ch == ' ' && !(cy == 1 && cx < text_end) {
-                let c = blend(&blend(p.rule, p.accent, 0.4), &blend(p.accent, hot(p), lit), 0.3 + 0.7 * lit);
+                let c = blend(&spark_base, &blend(p.accent, hot_c, lit), 0.3 + 0.7 * lit);
                 rows[row][col] = Cell::bold(glyph, c, lit > 0.7);
             }
         }
@@ -687,7 +731,8 @@ struct Random {
 
 impl Random {
     fn new(seed: u64) -> Random {
-        let key: Vec<u32> = if seed >> 32 != 0 { vec![seed as u32, (seed >> 32) as u32] } else { vec![seed as u32] };
+        let key_buf = [seed as u32, (seed >> 32) as u32];
+        let key = if seed >> 32 != 0 { &key_buf[..2] } else { &key_buf[..1] };
         let mut mt = [0u32; 624];
         mt[0] = 19650218;
         for i in 1..624 {

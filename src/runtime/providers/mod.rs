@@ -86,6 +86,16 @@ pub struct Request<'a> {
 
 /// What a provider needs from the agent while a call runs.
 pub trait Hooks {
+    /// Local-only scope for tuning metrics. One-shot diagnostics do not belong to a conversation.
+    fn tuning_session(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    /// Trace record assigned by sending(), including for retries.
+    fn tuning_request(&self) -> Option<i64> {
+        None
+    }
+
     /// The request exactly as it is about to go out.
     fn sending(&mut self, body: &Map<String, Value>, key: &str, cache_points: &[usize]);
     /// A streamed event, in the Responses API's event names. Err(Cancelled) stops the call.
@@ -164,9 +174,12 @@ pub fn get(name: Option<&str>) -> Result<Arc<dyn Provider>, String> {
 
 /// Default API base and key variable of a provider name, without building one.
 pub fn defaults(name: &str) -> (&'static str, &'static str) {
-    match get(Some(name)) {
-        Ok(p) => (p.api_base(), p.api_key_env()),
-        Err(_) => ("", "OPENAI_API_KEY"),
+    match name {
+        RESPONSES => ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+        ANTHROPIC => ("https://api.anthropic.com", "ANTHROPIC_API_KEY"),
+        CHAT => ("", "OPENAI_API_KEY"),
+        COPILOT => ("https://api.githubcopilot.com", "COPILOT_GITHUB_TOKEN"),
+        _ => ("", "OPENAI_API_KEY"),
     }
 }
 
@@ -287,21 +300,22 @@ impl<'a> Sse<'a> {
             return Ok(None);
         }
         let mut event: Option<String> = None;
-        let mut data: Vec<String> = vec![];
+        let mut data = String::new();
+        let mut has_data = false;
         loop {
             let raw = match self.stream.next_line() {
                 Ok(Some(l)) => l,
                 Ok(None) => {
                     self.ended = true;
-                    return Ok(if data.is_empty() { None } else { Some((event, data.join("\n"))) });
+                    return Ok(if has_data { Some((event, data)) } else { None });
                 }
                 Err(e) => return Err(read_failure(e)),
             };
             let line = String::from_utf8_lossy(&raw);
             let line = line.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
-                if !data.is_empty() {
-                    return Ok(Some((event, data.join("\n"))));
+                if has_data {
+                    return Ok(Some((event, data)));
                 }
                 event = None;
                 continue;
@@ -313,7 +327,13 @@ impl<'a> Sse<'a> {
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
                 "event" => event = Some(value.to_string()),
-                "data" => data.push(value.to_string()),
+                "data" => {
+                    if has_data {
+                        data.push('\n');
+                    }
+                    data.push_str(value);
+                    has_data = true;
+                }
                 _ => {}
             }
         }
@@ -379,7 +399,7 @@ pub fn post(
     headers: &[(String, String)],
     body: &Map<String, Value>,
 ) -> Result<Answer, CallError> {
-    let raw = pyjson::dumps(&Value::Object(body.clone())).into_bytes();
+    let raw = pyjson::dumps_object(body).into_bytes();
     let mut headers = headers.to_vec();
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
         headers.push(("User-Agent".into(), format!("freehand/{}", super::agent::VERSION)));
@@ -466,6 +486,14 @@ mod tests {
         match CallError::stream_failure(None, r#"{"error": {"retry_after_ms": 1500}}"#.into()) {
             CallError::StreamFailure { retry_after, .. } => assert_eq!(retry_after, Some(1.5)),
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn defaults_match_provider_implementations() {
+        for &name in NAMES {
+            let p = get(Some(name)).unwrap();
+            assert_eq!(defaults(name), (p.api_base(), p.api_key_env()), "{name}");
         }
     }
 }

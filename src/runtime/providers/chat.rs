@@ -247,10 +247,17 @@ fn merge_stream_list(acc: &mut Vec<Value>, incoming: &Value) {
         if same {
             let cur = acc[idx.unwrap() as usize].as_object_mut().unwrap();
             for (k, v) in obj {
-                if ["text", "summary", "data", "signature"].contains(&k.as_str()) && v.is_string() {
-                    let prev = cur.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    cur.insert(k.clone(), json!(prev + v.as_str().unwrap()));
-                } else if !v.is_null() {
+                if ["text", "summary", "data", "signature"].contains(&k.as_str()) {
+                    if let Some(s) = v.as_str() {
+                        if let Some(Value::String(prev)) = cur.get_mut(k) {
+                            prev.push_str(s);
+                        } else {
+                            cur.insert(k.clone(), Value::String(s.to_owned()));
+                        }
+                        continue;
+                    }
+                }
+                if !v.is_null() {
                     cur.insert(k.clone(), v.clone());
                 }
             }
@@ -386,10 +393,13 @@ impl Chat {
         let mistral = host.ends_with("mistral.ai") || starts_any(&slug, MISTRAL_MODELS);
         let mut id_map = HashMap::new();
         let mut messages = vec![json!({"role": "system", "content": req.prompt})];
-        for it in normalize_parts(req.items) {
-            let role = it.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+        for mut it in normalize_parts(req.items) {
+            let role = it.get("role").and_then(Value::as_str).unwrap_or("");
             if role == "assistant" {
-                let mut m = it.as_object().cloned().unwrap_or_default();
+                let mut m = match it {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
                 if !send_reasoning {
                     for k in REASONING_KEYS {
                         m.remove(*k);
@@ -407,25 +417,20 @@ impl Chat {
                     m.insert("reasoning_content".into(), json!(r));
                 }
                 if mistral && truthy(m.get("tool_calls")) {
-                    let calls: Vec<Value> = m["tool_calls"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|mut tc| {
-                            let id = tc.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                            tc["id"] = json!(mistral_id(&id, &mut id_map));
-                            tc
-                        })
-                        .collect();
-                    m.insert("tool_calls".into(), Value::Array(calls));
+                    if let Some(Value::Array(calls)) = m.get_mut("tool_calls") {
+                        for tc in calls {
+                            let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                            let mapped = mistral_id(id, &mut id_map);
+                            tc["id"] = Value::String(mapped);
+                        }
+                    }
                 }
                 messages.push(Value::Object(m));
             } else if role == "tool" && mistral {
-                let mut m = it.clone();
-                let id = it.get("tool_call_id").and_then(Value::as_str).unwrap_or("").to_string();
-                m["tool_call_id"] = json!(mistral_id(&id, &mut id_map));
-                messages.push(m);
+                let id = it.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                let mapped = mistral_id(id, &mut id_map);
+                it["tool_call_id"] = Value::String(mapped);
+                messages.push(it);
             } else {
                 if mistral
                     && role == "user"
@@ -435,9 +440,9 @@ impl Chat {
                 }
                 if role == "tool" {
                     // A tool result the model wrote as content parts is refused by a gateway that wants a string.
-                    let mut m = it.clone();
-                    m["content"] = json!(plain(it.get("content").unwrap_or(&Value::Null)));
-                    messages.push(m);
+                    let text = plain(it.get("content").unwrap_or(&Value::Null));
+                    it["content"] = Value::String(text);
+                    messages.push(it);
                 } else {
                     messages.push(it);
                 }
@@ -559,62 +564,77 @@ impl Chat {
             if truthy(chunk.get("usage")) {
                 usage = chunk["usage"].clone();
             }
-            for choice in chunk.get("choices").and_then(Value::as_array).cloned().unwrap_or_default() {
-                let delta = choice.get("delta").cloned().unwrap_or(json!({}));
-                refused = refused || truthy(delta.get("refusal"));
-                if truthy(delta.get("reasoning_details")) {
-                    merge_stream_list(&mut reasoning_details, &delta["reasoning_details"]);
-                }
-                let piece = delta
-                    .get("reasoning_content")
-                    .filter(|v| truthy(Some(v)))
-                    .or_else(|| delta.get("reasoning").filter(|v| truthy(Some(v))));
-                if let Some(Value::String(p)) = piece {
-                    if !started_reasoning {
-                        started_reasoning = true;
-                        hooks.on_stream("response.reasoning_summary_part.added", &json!({}))?;
+            if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
+                for choice in choices {
+                    let Some(delta) = choice.get("delta") else {
+                        if let Some(f) = choice.get("finish_reason").and_then(Value::as_str).filter(|f| !f.is_empty()) {
+                            finish = Some(f.to_string());
+                        }
+                        continue;
+                    };
+                    refused = refused || truthy(delta.get("refusal"));
+                    if truthy(delta.get("reasoning_details")) {
+                        merge_stream_list(&mut reasoning_details, &delta["reasoning_details"]);
                     }
-                    reasoning += p;
-                    hooks.on_stream("response.reasoning_summary_text.delta", &json!({"delta": p}))?;
-                }
-                if let Some(c) = delta.get("content").and_then(Value::as_str).filter(|c| !c.is_empty()) {
-                    content += c;
-                    hooks.on_stream("response.output_text.delta", &json!({"delta": c}))?;
-                }
-                for tc in delta.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default() {
-                    let idx = tc.get("index").and_then(Value::as_i64).unwrap_or(calls.len() as i64);
-                    let slot = calls.entry(idx).or_insert_with(
-                        || json!({"id": null, "type": "function", "function": {"name": "", "arguments": ""}}),
-                    );
-                    if truthy(tc.get("id")) {
-                        slot["id"] = tc["id"].clone();
+                    let piece = delta
+                        .get("reasoning_content")
+                        .filter(|v| truthy(Some(v)))
+                        .or_else(|| delta.get("reasoning").filter(|v| truthy(Some(v))));
+                    if let Some(Value::String(p)) = piece {
+                        if !started_reasoning {
+                            started_reasoning = true;
+                            hooks.on_stream("response.reasoning_summary_part.added", &json!({}))?;
+                        }
+                        reasoning += p;
+                        hooks.on_stream("response.reasoning_summary_text.delta", &json!({"delta": p}))?;
                     }
-                    let f = tc.get("function").cloned().unwrap_or(json!({}));
-                    let name = slot["function"]["name"].as_str().unwrap_or("").to_string()
-                        + f.get("name").and_then(Value::as_str).unwrap_or("");
-                    let args = slot["function"]["arguments"].as_str().unwrap_or("").to_string()
-                        + f.get("arguments").and_then(Value::as_str).unwrap_or("");
-                    slot["function"]["name"] = json!(name);
-                    slot["function"]["arguments"] = json!(args);
-                    // Keep vendor tool-call fields (e.g. Gemini `extra_content.google.thought_signature`).
-                    if let Some(o) = tc.as_object() {
-                        for (k, v) in o {
-                            if ["index", "id", "type", "function"].contains(&k.as_str()) || v.is_null() {
-                                continue;
+                    if let Some(c) = delta.get("content").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+                        content += c;
+                        hooks.on_stream("response.output_text.delta", &json!({"delta": c}))?;
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let idx = tc.get("index").and_then(Value::as_i64).unwrap_or(calls.len() as i64);
+                            let slot = calls.entry(idx).or_insert_with(
+                                || json!({"id": null, "type": "function", "function": {"name": "", "arguments": ""}}),
+                            );
+                            if truthy(tc.get("id")) {
+                                slot["id"] = tc["id"].clone();
                             }
-                            match (v, slot.get(k)) {
-                                (Value::Object(new), Some(Value::Object(old))) => {
-                                    let mut merged = old.clone();
-                                    merged.extend(new.clone());
-                                    slot[k] = Value::Object(merged);
+                            if let Some(f) = tc.get("function") {
+                                if let Some(add) = f.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                    if let Some(Value::String(cur)) = slot["function"].get_mut("name") {
+                                        cur.push_str(add);
+                                    }
                                 }
-                                _ => slot[k] = v.clone(),
+                                if let Some(add) = f.get("arguments").and_then(Value::as_str).filter(|s| !s.is_empty())
+                                {
+                                    if let Some(Value::String(cur)) = slot["function"].get_mut("arguments") {
+                                        cur.push_str(add);
+                                    }
+                                }
+                            }
+                            // Keep vendor tool-call fields (e.g. Gemini `extra_content.google.thought_signature`).
+                            if let Some(o) = tc.as_object() {
+                                for (k, v) in o {
+                                    if ["index", "id", "type", "function"].contains(&k.as_str()) || v.is_null() {
+                                        continue;
+                                    }
+                                    match (v, slot.get_mut(k)) {
+                                        (Value::Object(new), Some(Value::Object(old))) => {
+                                            for (nk, nv) in new {
+                                                old.insert(nk.clone(), nv.clone());
+                                            }
+                                        }
+                                        _ => slot[k] = v.clone(),
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                if let Some(f) = choice.get("finish_reason").and_then(Value::as_str).filter(|f| !f.is_empty()) {
-                    finish = Some(f.to_string());
+                    if let Some(f) = choice.get("finish_reason").and_then(Value::as_str).filter(|f| !f.is_empty()) {
+                        finish = Some(f.to_string());
+                    }
                 }
             }
         }

@@ -280,6 +280,11 @@ fn http_failure(error: http::HttpError) -> DiscoveryError {
 pub(crate) type Catalog = Vec<(String, String, Option<i64>)>;
 
 pub(crate) fn oauth_models(p: OAuth) -> Result<Catalog, DiscoveryError> {
+    if p == OAuth::ClaudeCode {
+        return providers::anthropic::claude_code::models()
+            .map(|ids| ids.into_iter().map(|id| (id.clone(), id, None)).collect())
+            .map_err(|e| DiscoveryError::credentials(e.to_string()));
+    }
     let store = auth::Store::default();
     let mut retry = false;
     loop {
@@ -288,6 +293,7 @@ pub(crate) fn oauth_models(p: OAuth) -> Result<Catalog, DiscoveryError> {
         let base = providers::defaults(p.provider()).0;
         let url = match p {
             OAuth::Codex => format!("{CODEX_BASE}/models?client_version=1.0.0"),
+            OAuth::ClaudeCode => unreachable!(),
             OAuth::Claude => {
                 headers.push(("anthropic-version".into(), providers::anthropic::API_VERSION.into()));
                 format!("{base}/v1/models?limit=1000")

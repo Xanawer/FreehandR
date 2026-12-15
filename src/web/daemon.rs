@@ -50,8 +50,12 @@ fn valid_address(v: &Value) -> bool {
 
 fn call(v: &Value, shutdown: bool) -> io::Result<Option<Value>> {
     let Some((base, _)) = s(v, "url").split_once("/?") else { return Ok(None) };
-    let client =
-        ureq::AgentBuilder::new().redirects(0).try_proxy_from_env(false).timeout(Duration::from_secs(3)).build();
+    let client = ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout(Duration::from_secs(3))
+        .tls_config(crate::runtime::http::plain_tls_config())
+        .build();
     let req =
         if shutdown { client.post(&format!("{base}/api/shutdown")) } else { client.get(&format!("{base}/api/ping")) }
             .set("Authorization", &format!("Bearer {}", s(v, "token")))

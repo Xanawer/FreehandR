@@ -190,6 +190,8 @@ pub(super) struct Inbox {
     done: Receiver<Update>,
     items: Arc<[Item]>,
     unread: HashSet<PathBuf>,
+    running: HashSet<PathBuf>,
+    badge: String,
     undo: bool,
     filter: Option<Filter>,
 }
@@ -199,12 +201,34 @@ impl Inbox {
         let (work, rx) = mpsc::channel();
         let (out, done) = mpsc::channel();
         std::thread::spawn(move || worker(rx, out, notify));
-        Self { work, done, items: Arc::default(), unread: HashSet::new(), undo: false, filter: None }
+        Self {
+            work,
+            done,
+            items: Arc::default(),
+            unread: HashSet::new(),
+            running: HashSet::new(),
+            badge: String::new(),
+            undo: false,
+            filter: None,
+        }
+    }
+
+    fn rebuild_summary(&mut self) {
+        self.unread = self.items.iter().filter(|item| item.unread()).map(|i| i.dir.clone()).collect();
+        self.running = self.items.iter().filter(|i| i.busy()).map(|i| i.dir.clone()).collect();
+        let count = self.unread.len() + self.running.len();
+        self.badge = match count {
+            0 => String::new(),
+            1..=99 => count.to_string(),
+            _ => "99+".into(),
+        };
     }
 
     pub(super) fn poll(&mut self) -> Option<String> {
         let mut error = None;
+        let mut changed = false;
         while let Ok(update) = self.done.try_recv() {
+            changed = true;
             match update {
                 Update::Items(items) => self.items = items,
                 Update::Seen(map, undo) => {
@@ -217,13 +241,22 @@ impl Inbox {
                 }
                 Update::Error(message) => error = Some(message),
             }
-            self.unread = self.items.iter().filter(|item| item.unread()).map(|i| i.dir.clone()).collect();
+        }
+        if changed {
+            self.rebuild_summary();
         }
         error
     }
 
     pub(super) fn open(&mut self, dir: &Path) {
-        self.unread.remove(dir);
+        if self.unread.remove(dir) {
+            let count = self.unread.len() + self.running.len();
+            self.badge = match count {
+                0 => String::new(),
+                1..=99 => count.to_string(),
+                _ => "99+".into(),
+            };
+        }
         let _ = self.work.send(Request::Review(vec![dir.into()], false));
     }
 
@@ -235,17 +268,12 @@ impl Inbox {
         self.unread.contains(dir)
     }
 
-    pub(super) fn running(&self) -> HashSet<PathBuf> {
-        self.items.iter().filter(|i| i.busy()).map(|i| i.dir.clone()).collect()
+    pub(super) fn running(&self) -> &HashSet<PathBuf> {
+        &self.running
     }
 
-    pub(super) fn badge(&self) -> String {
-        let count = self.unread.len() + self.items.iter().filter(|item| item.busy()).count();
-        match count {
-            0 => String::new(),
-            1..=99 => count.to_string(),
-            _ => "99+".into(),
-        }
+    pub(super) fn badge(&self) -> &str {
+        &self.badge
     }
 }
 
@@ -352,7 +380,9 @@ impl App {
             self.show_session(&dir);
             return true;
         }
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        if self.inbox.items.iter().any(Item::busy) {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         close
     }
 }

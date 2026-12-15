@@ -63,8 +63,7 @@ const PATHS: &[(&str, &str)] = &[
     ("checkCircle", "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM8.5 12.5l2.5 2.5 4.5-5"),
 ];
 
-/// The icon as an SVG image in white, to be tinted; the dots of "more" are drawn heavier, as on the page.
-fn svg(name: &str) -> String {
+fn build_svg(name: &str) -> String {
     let d = PATHS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d).unwrap_or("");
     let width = if name.starts_with("more") { "2.6" } else { "1.7" };
     let fill = if name == "starFilled" { "#ffffff" } else { "none" };
@@ -75,15 +74,26 @@ fn svg(name: &str) -> String {
     )
 }
 
-fn source(uri: String, bytes: Vec<u8>) -> ImageSource<'static> {
-    ImageSource::Bytes { uri: uri.into(), bytes: bytes.into() }
+#[cfg(test)]
+fn svg(name: &str) -> String {
+    build_svg(name)
+}
+
+fn static_icon(name: &str) -> ImageSource<'static> {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    static TABLE: LazyLock<HashMap<&'static str, (String, Vec<u8>)>> = LazyLock::new(|| {
+        PATHS.iter().map(|&(n, _)| (n, (format!("bytes://icon/{n}.svg"), build_svg(n).into_bytes()))).collect()
+    });
+    if let Some((uri, bytes)) = TABLE.get(name) {
+        return ImageSource::Bytes { uri: uri.as_str().into(), bytes: bytes.as_slice().into() };
+    }
+    ImageSource::Bytes { uri: format!("bytes://icon/{name}.svg").into(), bytes: build_svg(name).into_bytes().into() }
 }
 
 /// An icon image of *size* points in *color*.
 pub fn image(name: &str, size: f32, color: Color32) -> Image<'static> {
-    Image::new(source(format!("bytes://icon/{name}.svg"), svg(name).into_bytes()))
-        .fit_to_exact_size(Vec2::splat(size))
-        .tint(color)
+    Image::new(static_icon(name)).fit_to_exact_size(Vec2::splat(size)).tint(color)
 }
 
 /// Draw an icon in a box of its own; the response is a hover/click area of the box.
@@ -115,21 +125,48 @@ pub fn tagline(height: f32) -> Image<'static> {
         .fit_to_exact_size(egui::vec2(height * 550.0 / 76.0, height))
 }
 
+struct ModelSvg {
+    uri: String,
+    bytes: std::sync::Arc<[u8]>,
+    colored: bool,
+}
+
 /// A model's brand icon, or None when the bundled index knows none. One-colour marks take *color*.
 pub fn model(name: &str, size: f32, color: Color32) -> Option<Image<'static>> {
-    let slug = models::icon_for(name);
-    let body = models::svg(&slug)?;
-    // the LobeHub files are sized "1em" for a page: give them a size the SVG renderer knows
-    let body = body.replace("height=\"1em\"", "height=\"24\"").replace("width=\"1em\"", "width=\"24\"");
-    let image = |body: String| {
-        Image::new(source(format!("bytes://model-icon/{slug}.svg"), body.into_bytes()))
-            .fit_to_exact_size(Vec2::splat(size))
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    type ModelCache = HashMap<String, Option<Arc<ModelSvg>>>;
+    static CACHE: OnceLock<Mutex<ModelCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let entry = {
+        let guard = cache.lock().unwrap();
+        guard.get(name).cloned()
     };
-    Some(if slug.ends_with("-color") {
-        image(body)
-    } else {
-        image(body.replace("currentColor", "#ffffff")).tint(color)
-    })
+    let item = match entry {
+        Some(cached) => cached,
+        None => {
+            let built = (|| {
+                let slug = models::icon_for(name);
+                let body = models::svg(&slug)?;
+                // the LobeHub files are sized "1em" for a page: give them a size the SVG renderer knows
+                let mut body = body.replace("height=\"1em\"", "height=\"24\"").replace("width=\"1em\"", "width=\"24\"");
+                let colored = slug.ends_with("-color");
+                if !colored {
+                    body = body.replace("currentColor", "#ffffff");
+                }
+                Some(Arc::new(ModelSvg {
+                    uri: format!("bytes://model-icon/{slug}.svg"),
+                    bytes: body.into_bytes().into(),
+                    colored,
+                }))
+            })();
+            cache.lock().unwrap().insert(name.to_owned(), built.clone());
+            built
+        }
+    }?;
+    let img = Image::new(ImageSource::Bytes { uri: item.uri.clone().into(), bytes: item.bytes.clone().into() })
+        .fit_to_exact_size(Vec2::splat(size));
+    Some(if item.colored { img } else { img.tint(color) })
 }
 
 #[cfg(test)]

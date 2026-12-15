@@ -19,6 +19,8 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+pub(crate) mod claude_code;
+
 pub struct Anthropic;
 
 pub(crate) fn vertex_base(base: &str) -> bool {
@@ -156,20 +158,21 @@ impl Anthropic {
                 _ => true,
             }
         };
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(items.len());
         for m in items {
             match m.get("content") {
                 Some(Value::Array(c)) => {
-                    let kept: Vec<Value> = c.iter().filter(|b| ok(b)).cloned().collect();
-                    if kept.is_empty() {
-                        continue;
-                    }
-                    if kept.len() == c.len() {
-                        out.push(m.clone());
+                    if c.iter().all(ok) {
+                        if !c.is_empty() {
+                            out.push(m.clone());
+                        }
                     } else {
-                        let mut m2 = m.clone();
-                        m2["content"] = Value::Array(kept);
-                        out.push(m2);
+                        let kept: Vec<Value> = c.iter().filter(|b| ok(b)).cloned().collect();
+                        if !kept.is_empty() {
+                            let mut m2 = m.clone();
+                            m2["content"] = Value::Array(kept);
+                            out.push(m2);
+                        }
                     }
                 }
                 c if !truthy(c) => continue,
@@ -188,13 +191,15 @@ impl Anthropic {
                 && matches!(m.get("content"), Some(Value::Array(c))
                     if !c.is_empty() && c.iter().all(|b| b.is_object() && ty(b) == "tool_result"))
         };
-        let mut out: Vec<Value> = vec![];
-        for m in messages {
+        let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+        for mut m in messages {
             match out.last_mut() {
                 Some(last) if results(&m) && results(last) => {
-                    let mut joined = last["content"].as_array().cloned().unwrap_or_default();
-                    joined.extend(m["content"].as_array().cloned().unwrap_or_default());
-                    last["content"] = Value::Array(joined);
+                    if let (Some(Value::Array(dst)), Some(Value::Array(src))) =
+                        (last.get_mut("content"), m.get_mut("content"))
+                    {
+                        dst.append(src);
+                    }
                 }
                 _ => out.push(m),
             }
@@ -298,6 +303,32 @@ impl Anthropic {
             .collect()
     }
 
+    fn materialize_images_in_place(items: &mut [Value], workdir: &str) {
+        fn materialize_block(block: &mut Value, workdir: &str) {
+            if ty(block) == "image" {
+                if !Anthropic::valid_image_source(block.get("source").unwrap_or(&Value::Null)) {
+                    let mut one = Anthropic::materialize_images(&[json!({"content": [block.clone()]})], workdir);
+                    if let Some(b) = one.first_mut().and_then(|m| m["content"].as_array_mut()).and_then(|a| a.pop()) {
+                        *block = b;
+                    }
+                }
+            } else if ty(block) == "tool_result" {
+                if let Some(Value::Array(inner)) = block.get_mut("content") {
+                    for b in inner {
+                        materialize_block(b, workdir);
+                    }
+                }
+            }
+        }
+        for m in items {
+            if let Some(Value::Array(c)) = m.get_mut("content") {
+                for b in c {
+                    materialize_block(b, workdir);
+                }
+            }
+        }
+    }
+
     pub fn params(req: &Request) -> Map<String, Value> {
         let cfg = req.cfg;
         let model = cfg.get("model").and_then(Value::as_str).unwrap_or("");
@@ -308,25 +339,17 @@ impl Anthropic {
             MAX_TOKENS
         });
         let workdir = cfg.get("workdir").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("/app");
-        let messages =
-            Anthropic::materialize_images(&Anthropic::joined_results(Anthropic::sendable(req.items)), workdir);
+        let mut messages = Anthropic::joined_results(Anthropic::sendable(req.items));
+        Anthropic::materialize_images_in_place(&mut messages, workdir);
         let system = takes_system(model);
         // A system message must precede an assistant message or end the list; one that does not, and every one on a
         // model that takes none, goes as user text on the wire. The transcript keeps it as it is.
         let n = messages.len();
-        let messages: Vec<Value> = messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                if role(m) == "system" && !(system && (i + 1 == n || role(&messages[i + 1]) == "assistant")) {
-                    let mut m2 = m.clone();
-                    m2["role"] = json!("user");
-                    m2
-                } else {
-                    m.clone()
-                }
-            })
-            .collect();
+        for i in 0..n {
+            if role(&messages[i]) == "system" && !(system && (i + 1 == n || role(&messages[i + 1]) == "assistant")) {
+                messages[i]["role"] = json!("user");
+            }
+        }
         let mut p = Map::new();
         p.insert("model".into(), json!(deployment(model, cfg.get("accounts"))));
         p.insert("max_tokens".into(), json!(max_tokens));
@@ -356,15 +379,23 @@ impl Anthropic {
 /// Assemble a streamed message from its events, the way the SDK's message stream does, passing the events on in the
 /// Responses event names the display understands.
 pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallError> {
+    assemble(hooks, || loop {
+        let Some((event, data)) = sse.next_event()? else { return Ok(None) };
+        if let Ok(d) = serde_json::from_str(&data) {
+            return Ok(Some((event, d)));
+        }
+    })
+}
+
+fn assemble(
+    hooks: &mut dyn Hooks,
+    mut next: impl FnMut() -> Result<Option<(Option<String>, Value)>, CallError>,
+) -> Result<Value, CallError> {
     let mut msg: Map<String, Value> = Map::new();
     let mut blocks: Vec<Value> = vec![];
     let mut json_acc: HashMap<usize, String> = HashMap::new();
     let mut kinds: HashMap<usize, String> = HashMap::new();
-    while let Some((event, data)) = sse.next_event()? {
-        let d: Value = match serde_json::from_str(&data) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
+    while let Some((event, d)) = next()? {
         let t = d.get("type").and_then(Value::as_str).map(str::to_string).or(event).unwrap_or_default();
         let index = d.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
         match t.as_str() {
@@ -385,13 +416,16 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
                 blocks[index] = block;
             }
             "content_block_delta" => {
-                let delta = d.get("delta").cloned().unwrap_or(json!({}));
+                let Some(delta) = d.get("delta") else { continue };
                 let Some(block) = blocks.get_mut(index) else { continue };
                 let append = |b: &mut Value, k: &str, s: &str| {
-                    let prev = b.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    b[k] = json!(prev + s);
+                    if let Some(Value::String(prev)) = b.get_mut(k) {
+                        prev.push_str(s);
+                    } else {
+                        b[k] = Value::String(s.to_owned());
+                    }
                 };
-                match ty(&delta) {
+                match ty(delta) {
                     "text_delta" => {
                         let s = delta.get("text").and_then(Value::as_str).unwrap_or("");
                         append(block, "text", s);
@@ -412,9 +446,12 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
                             .push_str(delta.get("partial_json").and_then(Value::as_str).unwrap_or(""));
                     }
                     "citations_delta" => {
-                        let mut list = block.get("citations").and_then(Value::as_array).cloned().unwrap_or_default();
-                        list.push(delta.get("citation").cloned().unwrap_or(Value::Null));
-                        block["citations"] = Value::Array(list);
+                        let cit = delta.get("citation").cloned().unwrap_or(Value::Null);
+                        if let Some(Value::Array(list)) = block.get_mut("citations") {
+                            list.push(cit);
+                        } else {
+                            block["citations"] = Value::Array(vec![cit]);
+                        }
                     }
                     _ => {}
                 }
@@ -460,7 +497,7 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
             "error" => {
                 let err = d.get("error").cloned().unwrap_or(json!({}));
                 let code = err.get("type").and_then(Value::as_str).map(str::to_string);
-                return Err(CallError::stream_failure(code, data));
+                return Err(CallError::stream_failure(code, d.to_string()));
             }
             _ => {}
         }
@@ -705,6 +742,10 @@ impl Provider for Anthropic {
         kind: &str,
         hooks: &mut dyn Hooks,
     ) -> Result<Value, CallError> {
+        if kind == OAuth::ClaudeCode.id() {
+            let data = claude_code::send(Anthropic::params(req), hooks)?;
+            return normalize(data);
+        }
         let Some(token) = token else {
             let need = match super::key_env(req.cfg, self.name()) {
                 Some(env) => format!("set {env}"),
@@ -716,13 +757,14 @@ impl Provider for Anthropic {
                 retry_after: None,
             });
         };
-        let params = Anthropic::params(req);
-        let messages: Vec<Value> = params["messages"].as_array().cloned().unwrap_or_default();
-        let points = Anthropic::cache_points(req.request_ends, &messages);
-        hooks.sending(&params, "messages", &points);
-        let mut wire = params.clone();
+        let mut wire = Anthropic::params(req);
+        let msg_count = wire["messages"].as_array().map_or(0, Vec::len);
+        let points =
+            Anthropic::cache_points(req.request_ends, wire["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+        hooks.sending(&wire, "messages", &points);
         if !points.is_empty() {
-            wire.insert("messages".into(), Value::Array(mark_cache_points(&messages, &points)));
+            let messages = wire.get("messages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+            wire.insert("messages".into(), Value::Array(mark_cache_points(messages, &points)));
         }
         wire.insert("stream".into(), json!(true));
         let (url, headers) = self.destination(req.cfg, token, kind, &mut wire)?;
@@ -740,40 +782,45 @@ impl Provider for Anthropic {
                 v
             }
         };
-        let stop = data.get("stop_reason").and_then(Value::as_str).unwrap_or("").to_string();
-        if stop.is_empty() {
-            // A stream cut before message_delta/message_stop yields a message with no stop reason, often a thinking
-            // block without its signature. It is not a reply; retry rather than keep it.
-            return Err(CallError::StreamInterrupted("the stream ended before message_stop (no stop_reason)".into()));
-        }
-        req.request_ends.push(messages.len());
+        let response = normalize(data)?;
+        req.request_ends.push(msg_count);
         let excess = req.request_ends.len().saturating_sub(3);
         req.request_ends.drain(..excess);
-        let u = data.get("usage").cloned().unwrap_or(json!({}));
-        let int = |k: &str| u.get(k).and_then(Value::as_i64).unwrap_or(0);
-        let (read, written) = (int("cache_read_input_tokens"), int("cache_creation_input_tokens"));
-        let mut details = json!({"reason": stop});
-        if truthy(data.get("stop_details")) {
-            details["stop_details"] = data["stop_details"].clone();
-        }
-        let incomplete = matches!(stop.as_str(), "max_tokens" | "model_context_window_exceeded");
-        Ok(json!({
-            "output": data.get("content").cloned().unwrap_or(json!([])),
-            "model": data.get("model").cloned().unwrap_or(Value::Null),
-            "stop_reason": stop,
-            "status": if incomplete { "incomplete" } else { "completed" },
-            "incomplete_details": if matches!(stop.as_str(),
-                "max_tokens" | "refusal" | "model_context_window_exceeded") { details } else { Value::Null },
-            "refusal": if stop == "refusal" {
-                data.get("stop_details").filter(|v| truthy(Some(v))).cloned().unwrap_or(json!({"type": "refusal"}))
-            } else { Value::Null },
-            "input_transformations": data.get("input_transformations").cloned().unwrap_or(Value::Null),
-            "usage": {"input_tokens": int("input_tokens") + read + written,
-                      "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-                      "output_tokens": int("output_tokens"),
-                      "output_tokens_details": {"reasoning_tokens": 0}},
-        }))
+        Ok(response)
     }
+}
+
+fn normalize(data: Value) -> Result<Value, CallError> {
+    let stop = data.get("stop_reason").and_then(Value::as_str).unwrap_or("").to_string();
+    if stop.is_empty() {
+        // A stream cut before message_delta/message_stop yields a message with no stop reason, often a thinking
+        // block without its signature. It is not a reply; retry rather than keep it.
+        return Err(CallError::StreamInterrupted("the stream ended before message_stop (no stop_reason)".into()));
+    }
+    let u = data.get("usage").cloned().unwrap_or(json!({}));
+    let int = |k: &str| u.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let (read, written) = (int("cache_read_input_tokens"), int("cache_creation_input_tokens"));
+    let mut details = json!({"reason": stop});
+    if truthy(data.get("stop_details")) {
+        details["stop_details"] = data["stop_details"].clone();
+    }
+    let incomplete = matches!(stop.as_str(), "max_tokens" | "model_context_window_exceeded");
+    Ok(json!({
+        "output": data.get("content").cloned().unwrap_or(json!([])),
+        "model": data.get("model").cloned().unwrap_or(Value::Null),
+        "stop_reason": stop,
+        "status": if incomplete { "incomplete" } else { "completed" },
+        "incomplete_details": if matches!(stop.as_str(),
+            "max_tokens" | "refusal" | "model_context_window_exceeded") { details } else { Value::Null },
+        "refusal": if stop == "refusal" {
+            data.get("stop_details").filter(|v| truthy(Some(v))).cloned().unwrap_or(json!({"type": "refusal"}))
+        } else { Value::Null },
+        "input_transformations": data.get("input_transformations").cloned().unwrap_or(Value::Null),
+        "usage": {"input_tokens": int("input_tokens") + read + written,
+                  "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+                  "output_tokens": int("output_tokens"),
+                  "output_tokens_details": {"reasoning_tokens": 0}},
+    }))
 }
 
 #[cfg(test)]

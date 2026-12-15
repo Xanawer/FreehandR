@@ -191,15 +191,20 @@ pub(super) fn serve(name: &str, spec: &Value, idle: Duration) -> Result<()> {
     server.set_nonblocking(true).map_err(io)?;
     let mut client = Client::direct(spec, timeout(TIMEOUT)?, Cancel::default(), true)?;
     let mut last = Instant::now();
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::os::fd::AsFd;
     while last.elapsed() < idle && client.transport.alive() {
         let (mut sock, _) = match server.accept() {
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(25));
+                let rem = idle.saturating_sub(last.elapsed()).min(Duration::from_millis(500));
+                let ms = rem.as_millis().clamp(1, u16::MAX as u128) as u16;
+                let _ = poll(&mut [PollFd::new(server.as_fd(), PollFlags::POLLIN)], PollTimeout::from(ms));
                 continue;
             }
             Err(e) => return Err(io(e)),
         };
+        sock.set_nonblocking(false).map_err(io)?;
         sock.set_read_timeout(Some(Duration::from_secs(10))).map_err(io)?;
         sock.set_write_timeout(Some(Duration::from_secs(10))).map_err(io)?;
         let mut buf = vec![];

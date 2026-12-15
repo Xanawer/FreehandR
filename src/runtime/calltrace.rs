@@ -100,21 +100,52 @@ impl Trace {
         let requests = dir.join("requests.jsonl");
         let mut seen = HashSet::new();
         if let Ok(f) = std::fs::File::open(&blobs) {
-            for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-                if let Some((hash, _)) = line.strip_prefix("{\"h\":\"").and_then(|s| s.split_once("\",\"v\":")) {
-                    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && line.ends_with('}') {
-                        seen.insert(hash.to_owned());
+            let mut reader = std::io::BufReader::with_capacity(64 * 1024, f);
+            let mut buf = Vec::with_capacity(4096);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+                        let line = line.strip_suffix(b"\r").unwrap_or(line);
+                        // Format: {"h":"<64 hex>","v":...}
+                        if line.len() >= 78
+                            && line.starts_with(b"{\"h\":\"")
+                            && &line[70..76] == b"\",\"v\":"
+                            && line.ends_with(b"}")
+                            && line[6..70].iter().all(|b| b.is_ascii_hexdigit())
+                        {
+                            if let Ok(hash) = std::str::from_utf8(&line[6..70]) {
+                                seen.insert(hash.to_owned());
+                            }
+                        }
                     }
                 }
             }
         }
         let (mut n, mut last) = (0, Vec::new());
-        for rec in lines(&requests) {
-            if rec.get("kind").and_then(Value::as_str) == Some("request") {
-                n = rec.get("n").and_then(Value::as_i64).unwrap_or(n);
-                let keep = rec.get("keep").and_then(Value::as_u64).unwrap_or(0) as usize;
-                last.truncate(keep);
-                last.extend(hashes(rec.get("add")));
+        if let Ok(f) = std::fs::File::open(&requests) {
+            let mut reader = std::io::BufReader::with_capacity(64 * 1024, f);
+            let mut line = String::with_capacity(4096);
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if !line.contains("\"kind\":\"request\"") && !line.contains("\"kind\": \"request\"") {
+                            continue;
+                        }
+                        if let Ok(rec) = serde_json::from_str::<Value>(&line) {
+                            if rec.get("kind").and_then(Value::as_str) == Some("request") {
+                                n = rec.get("n").and_then(Value::as_i64).unwrap_or(n);
+                                let keep = rec.get("keep").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                last.truncate(keep);
+                                last.extend(hashes(rec.get("add")));
+                            }
+                        }
+                    }
+                }
             }
         }
         Trace { dir: dir.to_path_buf(), blobs, requests, seen, n, last }
@@ -125,10 +156,16 @@ impl Trace {
     }
 
     pub fn put(&mut self, value: &Value) -> String {
-        let text = pyjson::to_string(value, COMPACT);
-        let h = sha(&text);
+        let (h, _) = pyjson::hash_value(value, COMPACT);
         if !self.seen.contains(&h) {
-            let _ = util::append_line(&self.blobs, &format!("{{\"h\":\"{h}\",\"v\":{text}}}"));
+            let text = pyjson::to_string(value, COMPACT);
+            let mut line = String::with_capacity(78 + text.len());
+            line.push_str("{\"h\":\"");
+            line.push_str(&h);
+            line.push_str("\",\"v\":");
+            line.push_str(&text);
+            line.push('}');
+            let _ = util::append_line(&self.blobs, &line);
             self.seen.insert(h.clone());
         }
         h
@@ -136,20 +173,19 @@ impl Trace {
 
     /// Record a request about to be sent (its items unmarked, `cache_points` beside them); returns its number.
     pub fn request(&mut self, body: &Map<String, Value>, key: &str, turn: i64, cache_points: &[usize]) -> i64 {
-        let items: Vec<Value> = body.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let items = body.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let hs: Vec<String> = items.iter().map(|it| self.put(it)).collect();
         let mut keep = 0;
         while keep < hs.len().min(self.last.len()) && hs[keep] == self.last[keep] {
             keep += 1;
         }
-        let sent = if cache_points.is_empty() {
-            Value::Object(body.clone())
+        let (req_sha, req_bytes) = if cache_points.is_empty() {
+            pyjson::hash_object(body, pyjson::DEFAULT)
         } else {
             let mut b = body.clone();
-            b.insert(key.into(), Value::Array(mark_cache_points(&items, cache_points)));
-            Value::Object(b)
+            b.insert(key.into(), Value::Array(mark_cache_points(items, cache_points)));
+            pyjson::hash_object(&b, pyjson::DEFAULT)
         };
-        let raw = pyjson::dumps(&sent);
         let frame: Map<String, Value> =
             body.iter().map(|(k, v)| (k.clone(), if k == key { json!(HOLE) } else { v.clone() })).collect();
         let frame_h = self.put(&Value::Object(frame));
@@ -164,8 +200,8 @@ impl Trace {
         rec.insert("keep".into(), json!(keep));
         rec.insert("add".into(), json!(hs[keep..].to_vec()));
         rec.insert("items".into(), json!(hs.len()));
-        rec.insert("sha".into(), json!(sha(&raw)));
-        rec.insert("bytes".into(), json!(raw.len()));
+        rec.insert("sha".into(), json!(req_sha));
+        rec.insert("bytes".into(), json!(req_bytes));
         if !cache_points.is_empty() {
             rec.insert("cache_points".into(), json!(cache_points));
         }
@@ -226,15 +262,19 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(dir: &Path) -> Reader {
+        Self::from_records(lines(&dir.join("blobs.jsonl")), lines(&dir.join("requests.jsonl")))
+    }
+
+    pub(super) fn from_records(values: Vec<Value>, records: Vec<Value>) -> Reader {
         let mut blobs = HashMap::new();
-        for mut rec in lines(&dir.join("blobs.jsonl")) {
+        for mut rec in values {
             if let (Some(h), Some(v)) = (rec.get("h").and_then(Value::as_str).map(str::to_owned), rec.get_mut("v")) {
                 blobs.insert(h, v.take());
             }
         }
         let (mut requests, mut responses, mut edits, mut notes) = (BTreeMap::new(), BTreeMap::new(), vec![], vec![]);
         let mut last: Vec<String> = vec![];
-        for mut rec in lines(&dir.join("requests.jsonl")) {
+        for mut rec in records {
             match rec.get("kind").and_then(Value::as_str) {
                 Some("request") => {
                     let keep = rec.get("keep").and_then(Value::as_u64).unwrap_or(0) as usize;

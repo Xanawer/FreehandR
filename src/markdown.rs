@@ -69,19 +69,36 @@ fn is_inline(ev: &Event) -> bool {
 struct Reader<'a> {
     events: Peekable<Parser<'a>>,
     color: bool,
-    /// rich's style stack: the styles entered so far, outermost first.
-    styles: Vec<String>,
+    /// rich's style stack flattened into one buffer, with previous byte lengths for O(1) push/pop.
+    style_buf: String,
+    style_lens: Vec<usize>,
 }
 
 impl Reader<'_> {
-    fn style(&self) -> String {
-        self.styles.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+    fn style(&self) -> &str {
+        &self.style_buf
+    }
+
+    fn push_style(&mut self, name: &str) {
+        self.style_lens.push(self.style_buf.len());
+        if !name.is_empty() {
+            if !self.style_buf.is_empty() {
+                self.style_buf.push(' ');
+            }
+            self.style_buf.push_str(name);
+        }
+    }
+
+    fn pop_style(&mut self) {
+        if let Some(len) = self.style_lens.pop() {
+            self.style_buf.truncate(len);
+        }
     }
 
     fn with<T>(&mut self, name: &str, f: impl FnOnce(&mut Self) -> T) -> T {
-        self.styles.push(name.to_string());
+        self.push_style(name);
         let out = f(self);
-        self.styles.pop();
+        self.pop_style();
         out
     }
 
@@ -97,15 +114,22 @@ impl Reader<'_> {
             }
             match self.events.next().unwrap() {
                 Event::End(_) => break,
-                Event::Rule => out.push(Block::Rule(under(&self.style(), "markdown.hr"))),
+                Event::Rule => out.push(Block::Rule(under(self.style(), "markdown.hr"))),
                 Event::Start(tag) => match tag {
                     Tag::Paragraph => out.push(Block::Text(self.with("markdown.paragraph", |r| r.inline(false)))),
                     Tag::Heading { level, .. } => {
-                        let name = format!("markdown.h{}", level as usize);
-                        out.push(Block::Text(self.with(&name, |r| r.inline(false))));
+                        let name = match level as usize {
+                            1 => "markdown.h1",
+                            2 => "markdown.h2",
+                            3 => "markdown.h3",
+                            4 => "markdown.h4",
+                            5 => "markdown.h5",
+                            _ => "markdown.h6",
+                        };
+                        out.push(Block::Text(self.with(name, |r| r.inline(false))));
                     }
                     Tag::BlockQuote(_) => {
-                        let (style, blocks) = self.with("markdown.block_quote", |r| (r.style(), r.blocks()));
+                        let (style, blocks) = self.with("markdown.block_quote", |r| (r.style().to_owned(), r.blocks()));
                         out.push(Block::Quote { style, blocks });
                     }
                     Tag::CodeBlock(kind) => {
@@ -166,7 +190,7 @@ impl Reader<'_> {
         loop {
             match self.events.next() {
                 Some(Event::Start(Tag::Item)) => {
-                    let (style, blocks) = self.with("markdown.item", |r| (r.style(), r.blocks()));
+                    let (style, blocks) = self.with("markdown.item", |r| (r.style().to_owned(), r.blocks()));
                     items.push(Item { style, blocks });
                 }
                 Some(Event::End(_)) | None => break,
@@ -205,17 +229,17 @@ impl Reader<'_> {
             match self.events.next().unwrap() {
                 Event::Text(t) => self.text(&mut out, &mut links, &t),
                 Event::Code(t) => {
-                    self.styles.push("markdown.code".into());
+                    self.push_style("markdown.code");
                     self.text(&mut out, &mut links, &t);
-                    self.styles.pop();
+                    self.pop_style();
                 }
                 Event::SoftBreak => self.text(&mut out, &mut links, " "),
                 Event::HardBreak => self.text(&mut out, &mut links, "\n"),
-                Event::Start(Tag::Emphasis) => self.styles.push("markdown.em".into()),
-                Event::Start(Tag::Strong) => self.styles.push("markdown.strong".into()),
-                Event::Start(Tag::Strikethrough) => self.styles.push("markdown.s".into()),
+                Event::Start(Tag::Emphasis) => self.push_style("markdown.em"),
+                Event::Start(Tag::Strong) => self.push_style("markdown.strong"),
+                Event::Start(Tag::Strikethrough) => self.push_style("markdown.s"),
                 Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {
-                    self.styles.pop();
+                    self.pop_style();
                 }
                 Event::Start(Tag::Link { dest_url, .. }) => links.push((String::new(), dest_url.to_string())),
                 Event::End(TagEnd::Link) => {
@@ -272,7 +296,12 @@ pub(crate) struct Document(Vec<Block>);
 
 pub(crate) fn parse(text: &str, color: bool) -> Document {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let mut reader = Reader { events: Parser::new_ext(text, opts).peekable(), color, styles: vec![] };
+    let mut reader = Reader {
+        events: Parser::new_ext(text, opts).peekable(),
+        color,
+        style_buf: String::with_capacity(48),
+        style_lens: Vec::with_capacity(8),
+    };
     Document(reader.blocks())
 }
 
@@ -419,14 +448,16 @@ fn table(head: &[Cell], rows: &[Vec<Cell>], width: usize) -> Vec<Line> {
     let parts: Vec<_> = widths.iter().map(|&w| "─".repeat(w)).collect();
     let rule =
         |l: &str, m: &str, r: &str| -> Line { vec![seg(format!("{l}{}{r}", parts.join(m)), "markdown.table.border")] };
-    let mut out = vec![rule("┌", "┬", "┐")];
+    let mid = (!head.is_empty() || rows.len() > 1).then(|| rule("├", "┼", "┤"));
+    let mut out = Vec::with_capacity(rows.len() * 2 + 4);
+    out.push(rule("┌", "┬", "┐"));
     if !head.is_empty() {
         out.extend(table_row(head, &widths, true));
-        out.push(rule("├", "┼", "┤"));
+        out.push(mid.clone().unwrap());
     }
     for (i, row) in rows.iter().enumerate() {
         if i > 0 {
-            out.push(rule("├", "┼", "┤"));
+            out.push(mid.clone().unwrap());
         }
         out.extend(table_row(row, &widths, false));
     }
