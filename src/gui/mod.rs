@@ -592,7 +592,7 @@ impl App {
                     let text = if query.is_empty() { "Add a folder with + to start." } else { "Nothing found." };
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(text).font(theme::font(13.0)).color(p.faint));
+                        ui.label(RichText::new(text).font(theme::secondary_font()).color(p.secondary));
                     });
                 }
                 let state = |row: &store::Row| RowState {
@@ -782,12 +782,12 @@ impl App {
             })
         });
         let crumb = (started && !project.is_empty())
-            .then(|| ui.fonts_mut(|f| f.layout_job(view::line(&project, theme::font(11.0), p.muted, width))));
+            .then(|| ui.fonts_mut(|f| f.layout_job(view::line(&project, theme::secondary_font(), p.secondary, width))));
         let height = title_g.size().y + crumb.as_ref().map_or(0.0, |c| c.size().y + 2.0);
         let mut y = rect.center().y - height / 2.0;
         if let Some(c) = crumb {
             let h = c.size().y;
-            ui.painter().galley(egui::pos2(left, y), c, p.muted);
+            ui.painter().galley(egui::pos2(left, y), c, p.secondary);
             y += h + 2.0;
         }
         ui.painter().galley(egui::pos2(left, y), title_g, p.ink);
@@ -835,6 +835,8 @@ impl App {
         let bold = ui.fonts_mut(|f| f.layout_no_wrap(name, theme::font_semibold(14.5), p.ink));
         let w = 16.0 + 8.0 + lead.size().x + bold.size().x + 8.0 + 13.0 + 28.0;
         let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("Work in {}", bold.text())));
+        view::focus_ring(ui, &r, p);
         if r.hovered() {
             ui.painter().rect_filled(rect, 8.0, p.hover);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -869,28 +871,46 @@ impl App {
         });
         let current = (!loose).then(|| chat.cwd.clone());
         let projects = store::projects(&self.sessions, &self.settings.projects, current.as_deref());
-        view::menu(&r, p).width(280.0).show(|ui| {
+        let menu = view::menu(&r, p).width(280.0);
+        // The toggle takes effect in show. Focus the checked choice once, not as the user scrolls away.
+        let opening = !menu.is_open();
+        menu.show(|ui| {
+            let choice = |ui: &mut Ui, name: &str, selected: bool| {
+                let row = view::menu_row(ui, name, selected, p.ink);
+                if opening && selected {
+                    row.request_focus();
+                }
+                row.widget_info(|| egui::WidgetInfo::selected(egui::Role::MenuItemRadio, true, selected, name));
+                row
+            };
             let room = (ui.ctx().content_rect().height() - 130.0).clamp(64.0, 300.0);
-            overlay_scroll(room).show(ui, |ui| {
+            overlay_scroll(room).animated(false).show(ui, |ui| {
                 for g in projects.iter().filter(|g| !g.missing) {
                     let Some(path) = &g.path else { continue };
-                    if view::menu_row(ui, &g.name, current.as_ref() == Some(path), p.ink)
-                        .on_hover_text(path.display().to_string())
-                        .clicked()
-                    {
+                    let row = choice(ui, &g.name, current.as_ref() == Some(path));
+                    if row.gained_focus() {
+                        row.scroll_to_me(None);
+                    }
+                    if row.on_hover_text(path.display().to_string()).clicked() {
                         actions.push(Action::WorkIn(Some(path.clone())));
                         ui.close();
                     }
                 }
             });
-            if view::menu_row(ui, "No project", loose, p.ink).clicked() {
+            if choice(ui, "No project", loose).clicked() {
                 actions.push(Action::WorkIn(None));
                 ui.close();
             }
             hairline(ui, p);
-            if view::menu_row(ui, "Choose a folder…", false, p.soft).clicked() {
+            let label = "Choose a folder…";
+            let choose = view::menu_row(ui, label, false, p.soft);
+            choose.widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, true, label));
+            if choose.clicked() {
                 actions.push(Action::AddFolder);
                 ui.close();
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                r.request_focus();
             }
         });
     }
@@ -1494,7 +1514,8 @@ fn nav_row(ui: &mut Ui, icon: &str, text: &str, kbd: &str, look: NavLook, p: &Pa
         (theme::font(13.0), if r.hovered() { p.ink } else { p.soft })
     };
     ui.painter().text(egui::pos2(rect.left() + 36.0, cy), egui::Align2::LEFT_CENTER, text, font, color);
-    ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, kbd, theme::mono(11.0), p.faint);
+    let right = egui::pos2(rect.right() - 10.0, cy);
+    ui.painter().text(right, egui::Align2::RIGHT_CENTER, kbd, theme::mono(12.5), p.secondary);
     r
 }
 
@@ -1503,7 +1524,7 @@ fn projects_heading(ui: &mut Ui, p: &Palette) -> Option<Click> {
     ui.horizontal(|ui| {
         ui.set_height(30.0);
         ui.add_space(8.0);
-        ui.label(RichText::new("Projects").font(theme::font_medium(11.5)).color(p.faint));
+        ui.label(RichText::new("Projects").font(theme::font_medium(13.0)).color(p.secondary));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             let add = view::icon_button(ui, "plus", 15.0, 24.0, p.muted, "Add projects");
             view::menu(&add, p).width(224.).align(egui::RectAlign::BOTTOM_END).show(|ui| {
@@ -1536,7 +1557,7 @@ fn project_filter(ui: &mut Ui, query: &mut String, p: &Palette) -> bool {
                 ui.add(
                     egui::TextEdit::singleline(query)
                         .id(Id::unique("search"))
-                        .hint_text(RichText::new("Search projects and threads").color(p.faint))
+                        .hint_text(RichText::new("Search projects and threads").color(p.secondary))
                         .font(theme::font(13.))
                         .frame(Frame::new())
                         .desired_width(ui.available_width() - 26.),
@@ -1623,7 +1644,14 @@ fn session_row(
     project: Option<&str>,
 ) -> Option<Click> {
     let height = if project.is_some() { 44. } else { 29. };
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+    // Keep keyboard focus on the same conversation when the working list reorders.
+    let r = ui.interact(rect, Id::unique(("session-row", &row.dir)), Sense::click());
+    let title = if row.title.is_empty() { "New conversation" } else { row.title.as_str() };
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, s.current, title));
+    if r.gained_focus() {
+        r.scroll_to_me(None);
+    }
     // Keep drawing the anchor when the pointer moves onto the popup, even if the list reorders.
     let menu_id = Id::unique(("session-menu", &row.dir));
     let hot = r.hovered() || ui.rect_contains_pointer(rect) || egui::Popup::is_id_open(ui.ctx(), menu_id);
@@ -1634,9 +1662,9 @@ fn session_row(
     }
     let cy = rect.top() + 14.5;
     if let Some(name) = project {
-        let label = view::line(name, theme::font(11.5), p.muted, rect.width() - 35.);
+        let label = view::line(name, theme::secondary_font(), p.secondary, rect.width() - 35.);
         let galley = ui.fonts_mut(|f| f.layout_job(label));
-        ui.painter().galley(rect.min + egui::vec2(24., 23.), galley, p.muted);
+        ui.painter().galley(rect.min + egui::vec2(24., 23.), galley, p.secondary);
     }
     let dot = egui::pos2(rect.left() + 12.5, cy);
     if s.busy {
@@ -1652,13 +1680,11 @@ fn session_row(
     } else if s.draft {
         icons::paint(ui, Rect::from_center_size(dot, egui::vec2(12.0, 12.0)), "pencil", 12.0, p.muted);
     }
-    let title = if row.title.is_empty() { "New conversation" } else { row.title.as_str() };
+    view::focus_ring(ui, &r, p);
     let (font, color) = if s.current { (theme::font_medium(13.5), p.ink) } else { (theme::font(13.5), p.soft) };
-    let job = egui::text::LayoutJob {
-        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0 - 44.0),
-        ..egui::text::LayoutJob::single_section(title.to_string(), egui::TextFormat::simple(font, color))
-    };
+    let job = view::line(title, font, color, rect.width() - 24.0 - 44.0);
     let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let clipped = galley.elided;
     ui.painter().galley(egui::pos2(rect.left() + 24.0, cy - galley.size().y / 2.0), galley, color);
     let mut out = None;
     if hot {
@@ -1676,15 +1702,19 @@ fn session_row(
             egui::pos2(rect.right() - 8.0, cy),
             egui::Align2::RIGHT_CENTER,
             age,
-            theme::font(11.5),
-            p.faint,
+            theme::secondary_font(),
+            p.secondary,
         );
     }
     if out.is_none() && r.clicked() {
         out = Some(Click::Open(row.dir.clone()));
     }
-    if r.secondary_clicked() {
-        r.on_hover_text(&row.title);
+    if clipped && ui.is_rect_visible(rect) && !egui::Popup::is_any_open(ui.ctx()) {
+        let tip = if r.has_focus() { egui::Tooltip::for_widget(&r) } else { egui::Tooltip::for_enabled(&r) };
+        tip.show(|ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.add(egui::Label::new(title).wrap());
+        });
     }
     out
 }
@@ -1692,12 +1722,12 @@ fn session_row(
 /// "No sessions yet", "Show all 80" (`.proj .none`, `.proj .all`).
 fn note_row(ui: &mut Ui, text: &str, p: &Palette) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 23.0), Sense::click());
-    let color = if r.hovered() && text.starts_with("Show") { p.ink } else { p.faint };
+    let color = if r.hovered() && text.starts_with("Show") { p.ink } else { p.secondary };
     ui.painter().text(
         rect.left_center() + egui::vec2(24.0, 0.0),
         egui::Align2::LEFT_CENTER,
         text,
-        theme::font(12.0),
+        theme::secondary_font(),
         color,
     );
     r

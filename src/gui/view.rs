@@ -155,8 +155,8 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                     }
                     Entry::Note { text, error } => {
                         ui.add_space(8.0);
-                        let color = if *error { p.red } else { p.faint };
-                        ui.add(egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap());
+                        let color = if *error { p.red } else { p.secondary };
+                        ui.add(egui::Label::new(RichText::new(text).font(theme::secondary_font()).color(color)).wrap());
                         ui.add_space(8.0);
                     }
                 });
@@ -171,7 +171,8 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
             }
             if !busy && !chat.status.is_empty() {
                 ui.add_space(10.0);
-                ui.add(egui::Label::new(RichText::new(&chat.status).font(theme::font(12.0)).color(p.faint)).wrap());
+                let status = RichText::new(&chat.status).font(theme::secondary_font()).color(p.secondary);
+                ui.add(egui::Label::new(status).wrap());
             }
             ui.add_space(32.0);
         });
@@ -204,7 +205,7 @@ fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, p: &Palette) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(tag) = tag {
-                ui.label(RichText::new(tag).font(theme::font(12.0)).color(p.faint));
+                ui.label(RichText::new(tag).font(theme::secondary_font()).color(p.secondary));
             }
             let mut job = LayoutJob::default();
             job.wrap.max_width = ui.available_width();
@@ -287,7 +288,7 @@ fn reply_foot(
         }
         if let Some(t) = ended {
             ui.add_space(6.0);
-            ui.label(RichText::new(clock(t)).font(theme::font(12.0)).color(p.faint));
+            ui.label(RichText::new(clock(t)).font(theme::secondary_font()).color(p.secondary));
         }
     });
 }
@@ -299,12 +300,12 @@ fn work(ui: &mut Ui, w: &Work, id: Id, thinking: &str, now: f64, p: &Palette) {
     ui.add_space(12.0);
     let mut open = running || ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     if !running {
-        let font = theme::font(13.0);
+        let font = theme::secondary_font();
         let label = w.label(now);
-        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label, font, p.muted));
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label, font, p.secondary));
         let size = egui::vec2(galley.size().x + 18.0, 22.0);
         let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-        let color = if r.hovered() { p.ink } else { p.muted };
+        let color = if r.hovered() { p.ink } else { p.secondary };
         if r.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -377,8 +378,8 @@ fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, p: &Palette) {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add_space(18.0);
-                    let color = if *warn { p.amber } else { p.faint };
-                    ui.add(egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap());
+                    let color = if *warn { p.amber } else { p.secondary };
+                    ui.add(egui::Label::new(RichText::new(text).font(theme::secondary_font()).color(color)).wrap());
                 });
                 ui.add_space(4.0);
             }
@@ -434,9 +435,9 @@ fn command_step(
     } else if failed {
         p.red
     } else {
-        p.faint
+        p.secondary
     };
-    let status_galley = ui.fonts_mut(|f| f.layout_no_wrap(shown, theme::font(12.0), status_color));
+    let status_galley = ui.fonts_mut(|f| f.layout_no_wrap(shown, theme::secondary_font(), status_color));
     let right = rect.right() - 16.0;
     let sx = right - status_galley.size().x;
     let text_left = rect.left() + 18.0;
@@ -549,7 +550,7 @@ pub fn composer(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             media::strip(ui, draft, loading);
-            let hint = RichText::new(question.unwrap_or("Ask anything, or describe a task")).color(p.faint);
+            let hint = RichText::new(question.unwrap_or("Ask anything, or describe a task")).color(p.secondary);
             let mut max = (ui.ctx().content_rect().height() * 0.4).max(80.0);
             if chat.dir.is_none() {
                 // The welcome screen shares its space with the editor. Leave the toolbar and hint visible.
@@ -610,7 +611,7 @@ pub fn composer(
     };
     ui.horizontal(|ui| {
         ui.add_space(6.0);
-        ui.label(RichText::new(hint).font(theme::font(11.5)).color(p.faint));
+        ui.label(RichText::new(hint).font(theme::secondary_font()).color(p.secondary));
     });
 }
 
@@ -729,11 +730,19 @@ pub fn popup_frame(p: &Palette) -> Frame {
         })
 }
 
+/// Keyboard focus must stand out even on the current (already tinted) row.
+pub(super) fn focus_ring(ui: &Ui, r: &egui::Response, p: &Palette) {
+    if r.has_focus() {
+        ui.painter().rect_stroke(r.rect, 6.0, Stroke::new(1.5, p.violet), egui::StrokeKind::Inside);
+    }
+}
+
 /// A row of a popup menu (`.pop button`): text and a tint when hovered; the one in use (*on*) in bold, tinted and
 /// checked in violet, as the models panel marks the current model.
 pub fn menu_row(ui: &mut Ui, text: &str, on: bool, color: Color32) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
     paint_menu_row(ui, rect, &r, text, on, color);
+    focus_ring(ui, &r, &theme::pal(ui));
     r
 }
 

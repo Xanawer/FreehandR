@@ -18,6 +18,8 @@ pub struct Palette {
     pub ink: Color32,
     pub soft: Color32,
     pub muted: Color32,
+    /// Small text on the page, composer and sidebar, including the selected row.
+    pub secondary: Color32,
     pub faint: Color32,
     pub hair: Color32,
     pub hover: Color32,
@@ -56,6 +58,7 @@ pub fn palette(dark: bool) -> Palette {
             ink: hex(0xededef),
             soft: hex(0xc9c9cf),
             muted: hex(0x9b9ba4),
+            secondary: hex(0xa1a1aa),
             faint: hex(0x6b6b75),
             hair: hex(0x27272d),
             hover: rgba(255, 255, 255, 0.06),
@@ -83,6 +86,7 @@ pub fn palette(dark: bool) -> Palette {
             ink: hex(0x18181b),
             soft: hex(0x3f3f46),
             muted: hex(0x71717a),
+            secondary: hex(0x60606b),
             faint: hex(0xa1a1aa),
             hair: hex(0xe4e4e7),
             hover: rgba(24, 24, 27, 0.05),
@@ -132,6 +136,10 @@ pub fn semibold() -> FontFamily {
 
 pub fn font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
+}
+
+pub fn secondary_font() -> FontId {
+    font(13.0)
 }
 
 pub fn font_medium(size: f32) -> FontId {
