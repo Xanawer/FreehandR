@@ -222,6 +222,8 @@
     if (destination) { await post("save-as", { path, destination }, sid); toast("Copy saved"); }
   }
   // where Models is: a connection open, adding one, or one's advanced settings; forgotten when Settings opens
+  const oauthServices = ["codex", "claude", "claude-code", "opencode"];
+  const subscriptions = ["chatgpt", ...oauthServices];
   const modelsView = {};
   let settingsHost = null, settingsKey = "";
   // A page of the settings window, drawn into *host*; open() of the same page later draws it there again.
@@ -1453,7 +1455,7 @@
       let data = await request("connections");
       if (!active(body)) return;
       body.classList.add("models-simple");
-      const subscriptions = ["chatgpt", "codex", "claude", "claude-code"];
+
       const ordered = [...data.presets.filter((p) => subscriptions.includes(p.id)),
         ...data.presets.filter((p) => ![...subscriptions, "custom", "ollama", "lmstudio"].includes(p.id)),
         ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
@@ -1461,7 +1463,7 @@
       // the endpoint left beside it
       const serviceOf = (p) => p.config.gateway ? null : subscriptions.includes(p.config.auth)
         ? data.presets.find((x) => x.id === p.config.auth)
-        : data.presets.find((x) => x.name === p.name && !["codex", "claude", "claude-code"].includes(x.id))
+        : data.presets.find((x) => x.name === p.name && !oauthServices.includes(x.id))
         || data.presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config.api_base || "")
           && x.config.provider === p.config.provider
           && !subscriptions.includes(x.config.auth));
@@ -1591,7 +1593,7 @@
             button(tr("Sign in with GitHub", "使用 GitHub 登录"), () => signIn(() => request("connections")
               .then((d) => { data = d; if (active(body)) draw(); }), "copilot"), "ink"));
           }
-          if (["codex", "claude", "claude-code"].includes(p.config.auth)) {
+          if (oauthServices.includes(p.config.auth)) {
             const service = p.config.auth, label = serviceOf(p).name;
             const refresh = async () => { data = await request("connections"); if (active(body)) draw(); };
             if (!p.credential?.ready) return sub(label, tr("Sign in to use this connection.", "登录后使用此连接。"),
@@ -1893,6 +1895,7 @@
             tile.dataset.service = preset.id;
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
               : preset.id === "codex" ? tr("OpenAI subscription, no key", "OpenAI 订阅，无需密钥")
+              : preset.id === "opencode" ? tr("OpenCode Go subscription, no key", "OpenCode Go 订阅，无需密钥")
               : preset.id === "claude-code" ? tr("Use the installed Claude Code CLI", "使用本机的 Claude Code 命令行工具")
               : preset.id === "claude" ? tr("Anthropic subscription, no key", "Anthropic 订阅，无需密钥")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
@@ -2036,7 +2039,7 @@
             "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
           button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
             () => ready ? create() : signIn(create, "copilot"), "ink")));
-        } else if (["codex", "claude", "claude-code"].includes(preset.id)) {
+        } else if (oauthServices.includes(preset.id)) {
           const hint = preset.id === "claude-code"
             ? tr("Uses Claude Code on this computer for sign-in and requests. It opens a browser if needed.",
               "使用本机的 Claude Code 登录和发送请求。需要时会打开浏览器。")
@@ -2162,7 +2165,7 @@
       // what a row says under its name: the model, then whether it can be used yet
       const status = (p) => {
         const source = p.credential?.source;
-        const signs = ["chatgpt", "codex", "claude", "claude-code"].includes(p.config.auth) || p.config.provider === "copilot";
+        const signs = subscriptions.includes(p.config.auth) || p.config.provider === "copilot";
         const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
           "client-key": tr("Local client key", "本机客户端密钥"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
@@ -2295,7 +2298,7 @@
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
         ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["codex", "Codex OAuth"], ["claude", "Claude OAuth"],
-        ["claude-code", "Claude Code OAuth"],
+        ["claude-code", "Claude Code OAuth"], ["opencode", "OpenCode Go"],
         ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
         ["none", tr("No authentication", "无需认证")]],
       values.auth || "auto");
@@ -2325,7 +2328,7 @@
       };
       const signInHint = text(tr("Save this connection, then sign in under Models. Use the official endpoint only.",
         "保存连接后，请在“模型”页面登录。仅限使用官方接口。"));
-      const showSignIn = () => { signInHint.hidden = !["chatgpt", "codex", "claude", "claude-code"].includes(authentication.value); };
+      const showSignIn = () => { signInHint.hidden = !subscriptions.includes(authentication.value); };
       authentication.addEventListener("change", showSignIn);
       showSignIn();
       const model = entry("model", profile ? tr("Model", "模型") : tr("Default model", "默认模型"),
@@ -2629,7 +2632,7 @@
           throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
             "请使用大写密钥变量名，例如 CUSTOM_API_KEY。"));
         }
-        if (["codex", "claude", "claude-code"].includes(next.auth) && (key.value || removeKey)) {
+        if (oauthServices.includes(next.auth) && (key.value || removeKey)) {
           throw new Error(tr("Clear the API key change before switching to OAuth.", "请先清除密钥更改，再切换到 OAuth。"));
         }
         if (authentication.value === "chatgpt" && (next.provider !== "openai-responses" || next.gateway
@@ -2683,7 +2686,7 @@
       const forNew = profile && !profile.id ? [card(tr("Use for new conversations", "用于新会话"), "",
         toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations", "用于新会话")))] : [];
       const showKey = () => {
-        keyCard.hidden = provider.value === "copilot" || ["codex", "claude", "claude-code"].includes(authentication.value)
+        keyCard.hidden = provider.value === "copilot" || oauthServices.includes(authentication.value)
           || (Boolean(profile) && ["chatgpt", "none"].includes(authentication.value));
       };
       authentication.addEventListener("change", showKey);

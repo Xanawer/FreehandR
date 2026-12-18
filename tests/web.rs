@@ -1424,10 +1424,20 @@ fn oauth_presets_are_separate_from_keys_and_never_expose_tokens() {
     let a = App::start(None);
     let overview = "/api/workbench/connections";
     let path = "/api/workbench/connection";
-    for (id, provider) in [("codex", "openai-responses"), ("claude", "anthropic")] {
-        let v = a.get(overview);
-        let preset = v["presets"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap();
-        assert_eq!(preset["config"], json!({"auth":id,"provider":provider}));
+    let v = a.get(overview);
+    let presets = v["presets"].as_array().unwrap();
+    let api = &presets.iter().find(|v| v["id"] == "abliteration").unwrap()["config"];
+    assert_eq!(api["api_key_env"], "ABLITERATION_API_KEY");
+    assert_eq!(api["api_base"], "https://api.abliteration.ai/v1");
+    assert_eq!(api["auth"], "api_key");
+    for (id, provider) in [("codex", "openai-responses"), ("claude", "anthropic"), ("opencode", "openai-chat")] {
+        let preset = presets.iter().find(|v| v["id"] == id).unwrap();
+        let mut expected = json!({"auth":id,"provider":provider});
+        if id == "opencode" {
+            expected["api_base"] = json!("https://opencode.ai/inference/go/openai/v1");
+            expected["model"] = json!("deepseek-v4.1-flash");
+        }
+        assert_eq!(preset["config"], expected);
         let mut profile = json!({"name":id,"default":true,"config":preset["config"]});
         profile["config"]["api_base"] = json!("https://proxy.example/v1");
         assert_eq!(a.post(path, profile.clone()).0, 400);
@@ -1501,4 +1511,52 @@ fn proof_needs_an_existing_session_and_explicit_preview() {
     assert_eq!(result["report"]["status"], "empty");
     assert_eq!(result["previews"], json!([]));
     assert!(!result.to_string().contains(&id));
+}
+
+#[test]
+fn ongoing_chat_switches_connection_without_changing_defaults_or_losing_history() {
+    let first = serve(vec![responses_text("first reply"), responses_text("back again")]);
+    let chunk = json!({"model":"second", "choices":[{"index":0,"delta":{"content":"second reply"},
+        "finish_reason":"stop"}]});
+    let other = serve(vec![Reply::Sse(sse(&[chunk]) + "data: [DONE]\n\n")]);
+    let a = App::start(Some(&first));
+    let api = "/api/workbench/connection";
+    let config = json!({"provider":"openai-chat","model":"second","api_base":other.base,"auth":"none",
+        "model_options":{"second":{"context_window":123456}}});
+    let id = a.ok(api, json!({"name":"Second","config":config}))["id"].as_str().unwrap().to_owned();
+    for (cid, model) in [(&*id, "second"), ("current", "offline")] {
+        a.ok(api, json!({"operation":"models","id":cid,"models":[model]}));
+    }
+    let path = format!("/api/sessions/{}", a.create());
+    let message = format!("{path}/message");
+    let change = format!("{path}/config");
+    let settings = a.get("/api/workbench/connections");
+    a.ok(&message, json!({"text":"first question"}));
+    a.wait_idle(&path);
+    let choose = |cid: &str, model: &str| {
+        let scope = a.get(&format!("/api/models?connection={cid}"))["models_scope"].clone();
+        json!({"key":"connection_model","value":{"id":cid,"model":model,"scope":scope}})
+    };
+    let mut stale = choose(&id, "second");
+    stale["value"]["scope"] = json!("different address");
+    assert!(a.post(&change, stale).0 >= 400);
+    assert_eq!(a.get(&path)["state"]["model"], "offline");
+    let switched = a.ok(&change, choose(&id, "second"));
+    assert_eq!(switched["state"]["connection"], id);
+    assert_eq!(switched["state"]["context_window"], 123456);
+    assert_eq!(switched["state"]["provider"], "openai-chat");
+    assert!(other.requests.lock().unwrap().is_empty(), "switching should not submit anything");
+    a.ok(&message, json!({"text":"continue"}));
+    a.wait_idle(&path);
+    let request = other.requests.lock().unwrap()[0].clone();
+    assert_eq!(request.body["model"], "second");
+    assert!(request.body["messages"].to_string().contains("first reply"));
+    a.ok(&change, choose("current", "offline"));
+    assert_eq!(settings, a.get("/api/workbench/connections"));
+    let a = a.restart();
+    a.ok(&message, json!({"text":"and back"}));
+    a.wait_idle(&path);
+    let request = first.requests.lock().unwrap()[1].clone();
+    assert_eq!(request.body["model"], "offline");
+    assert!(request.body["input"].to_string().contains("second reply"));
 }

@@ -72,6 +72,7 @@ pub fn target(api_base: &str, model: &str) -> (String, String, String) {
 pub fn sends_reasoning(setting: &Value, host: &str, slug: &str, items: &[Value]) -> (bool, bool) {
     let interleaved = ends_any(host, INTERLEAVED_HOSTS)
         || interleaved_re().is_match(slug)
+        || (host.ends_with("opencode.ai") && starts_any(slug, &["hy4", "step-", "longcat", "mimo", "beam"]))
         || items.iter().any(|i| truthy(i.get("reasoning_details")));
     static FILL: OnceLock<Regex> = OnceLock::new();
     let fill_empty = ends_any(host, FILL_EMPTY_HOSTS)
@@ -106,6 +107,9 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
     if host.contains("openrouter.ai") {
         put(&mut out, "reasoning", json!({"effort": if off { "none" } else { &eff }}));
     } else if host.ends_with(".mistral.ai") && slug.starts_with("deepseek-v4") {
+        put(&mut out, "reasoning_effort", json!(if off { "none" } else { &eff }));
+    } else if host.ends_with("opencode.ai") {
+        // OpenCode Go exposes OpenAI-compatible effort levels for every model it routes.
         put(&mut out, "reasoning_effort", json!(if off { "none" } else { &eff }));
     } else if host.ends_with("deepseek.com") || starts_any(slug, &["deepseek-reasoner", "deepseek-v3.2", "deepseek-v4"])
     {
@@ -178,6 +182,9 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
         } else if starts_any(slug, &["mistral-medium-26", "mistral-medium-3"]) {
             put(&mut out, "reasoning_effort", json!(if off { "none" } else { &eff }));
         }
+    } else if host.ends_with("abliteration.ai") || starts_any(slug, &["abliterated-model"]) {
+        // Abliterated AI takes OpenAI's reasoning_effort, "none" included.
+        put(&mut out, "reasoning_effort", json!(if off { "none" } else { &eff }));
     } else if host.ends_with("groq.com") && starts_any(slug, &["gpt-oss", "qwen3"]) {
         if off {
             if slug.starts_with("qwen3") {
@@ -897,8 +904,12 @@ impl Provider for Chat {
         if let Some(t) = token {
             headers.push(("Authorization".into(), format!("Bearer {t}")));
         }
-        if host_of(&base).contains("openrouter.ai") {
+        let host = host_of(&base);
+        if host.contains("openrouter.ai") {
             headers.push(("x-session-id".into(), super::responses::uuid_form(req.session_id)));
+        }
+        if host.ends_with("opencode.ai") {
+            headers.push(("x-opencode-session".into(), super::responses::uuid_form(req.session_id)));
         }
         let url = format!("{}/chat/completions", base.trim_end_matches('/'));
         match self.post_once(req, &url, &headers, hooks) {
@@ -935,6 +946,22 @@ mod tests {
         assert_eq!(
             effort_fields(&e, "api.z.ai", "glm-5.3"),
             json!({"thinking": {"type": "enabled"}, "reasoning_effort": "high"}).as_object().unwrap().clone()
+        );
+        assert_eq!(
+            effort_fields(&e, "api.abliteration.ai", "abliterated-model-large-flash-v2"),
+            json!({"reasoning_effort": "high"}).as_object().unwrap().clone()
+        );
+        assert_eq!(
+            effort_fields(&json!("none"), "api.abliteration.ai", "abliterated-model"),
+            json!({"reasoning_effort": "none"}).as_object().unwrap().clone()
+        );
+        assert_eq!(
+            effort_fields(&e, "opencode.ai", "deepseek-v4.1-flash"),
+            json!({"reasoning_effort": "high"}).as_object().unwrap().clone()
+        );
+        assert_eq!(
+            effort_fields(&json!("none"), "opencode.ai", "glm-5.4"),
+            json!({"reasoning_effort": "none"}).as_object().unwrap().clone()
         );
         assert!(effort_fields(&json!("none"), "generativelanguage.googleapis.com", "gemini-4-neon").is_empty());
         assert!(effort_fields(&Value::Null, "x", "gpt-6").is_empty());

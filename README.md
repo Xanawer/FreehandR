@@ -104,8 +104,18 @@ With `~/.local/bin` on your PATH, use `freehandr` in place of `freehand` in the 
 The launcher preserves an existing `freehand` installation. Both use the same sign-in, provider defaults
 and sessions in `~/.freehand` unless you set `FREEHAND_HOME`.
 
-In the native model picker, click a star to keep a model at the top of the list. Click **Set default**
-to use that model for new chats on the active connection. Clicking the model name only changes the current chat.
+In the native app, click the model name, then **Switch connection** to browse saved providers. Or type a
+provider name or model ID to search across saved lists. Picking a different connection keeps an unsent new
+chat's draft. In an existing conversation, confirm **Switch in this chat** to keep the conversation, draft and
+folder. Your next message shares the conversation history, including tool results and images, with that provider.
+Choose **New chat** instead to start without that history.
+
+You can pick a model while a reply is running. The current turn finishes on its original model, then your choice
+takes effect. Pick the current model again to cancel the pending switch.
+
+Click a star to pin a model to the top of its connection's list. Choosing a model does not change your default.
+To change the default provider and model for future chats, start a new chat, pick a connection, and click
+**Set default** beside the model. **Refresh the list** checks only the current connection.
 
 ### Get fixes from `main`
 
@@ -162,6 +172,35 @@ FreehandR stores each sign-in separately in `auth.json` and refreshes it automat
 from other apps. These connections use the provider's own endpoint, never a gateway or a fallback API key.
 Access depends on your account and the provider's OAuth permissions. `freehand logout codex` and
 `freehand logout claude` remove the local sign-in. To revoke access, use the provider's account settings.
+
+### Abliteration AI
+
+Add an **Abliteration AI** API key in Settings or use the terminal. The preset uses
+`https://api.abliteration.ai/v1` and reads `ABLITERATION_API_KEY` from the environment or the saved key.
+
+```sh
+freehand login abliteration              # enter the key at the hidden prompt
+freehand models --provider abliteration  # list models without sending a prompt
+freehand --provider abliteration         # use the saved profile for one session
+```
+
+### OpenCode Go
+
+Choose **Continue with OpenCode Go** in `/login`, **OpenCode Go** under **Settings → Models → Add a connection**
+in Workbench, or **OpenCode Go** under **Subscription sign-in** in the native app. In the terminal:
+
+```sh
+freehand login opencode --default      # approve the device sign-in in the browser
+freehand models --provider opencode    # list the Go models
+freehand --provider opencode           # use it for one session
+freehand logout opencode               # remove the local sign-in
+```
+
+The sign-in uses OpenCode's device flow: FreehandR prints and opens a link, and polls until you approve it in the
+Console. Requests go to `https://opencode.ai/inference/go/openai/v1` with your OpenCode Go account and carry a stable
+`x-opencode-session` header per conversation. FreehandR stores this sign-in separately in `auth.json` and refreshes
+it automatically; use counts toward your OpenCode Go plan. Without `--default` your current default connection stays
+as it is.
 
 ### Use an installed Claude Code instead
 

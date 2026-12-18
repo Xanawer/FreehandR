@@ -1,5 +1,5 @@
 //! Model lists follow the session's connection even if another one is now active.
-use crate::runtime::auth::oauth::{OAuth, CODEX_BASE};
+use crate::runtime::auth::oauth::{OAuth, CODEX_BASE, OPENCODE_BASE};
 use crate::runtime::{agent, auth, cliproxy, http, providers};
 use crate::{pyjson, session, util};
 use serde_json::{json, Map, Value};
@@ -290,7 +290,7 @@ pub(crate) fn oauth_models(p: OAuth) -> Result<Catalog, DiscoveryError> {
     loop {
         let token = store.oauth_token(p, retry).map_err(sign_in_failure)?;
         let mut headers = p.headers(&token);
-        let base = providers::defaults(p.provider()).0;
+        let base = p.api_base().unwrap_or(providers::defaults(p.provider()).0);
         let url = match p {
             OAuth::Codex => format!("{CODEX_BASE}/models?client_version=1.0.0"),
             OAuth::ClaudeCode => unreachable!(),
@@ -298,6 +298,7 @@ pub(crate) fn oauth_models(p: OAuth) -> Result<Catalog, DiscoveryError> {
                 headers.push(("anthropic-version".into(), providers::anthropic::API_VERSION.into()));
                 format!("{base}/v1/models?limit=1000")
             }
+            OAuth::OpenCode => format!("{base}/models"),
         };
         let borrowed = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>();
         match http::get_json_with(&url, &borrowed, Duration::from_secs(5)) {
@@ -308,7 +309,7 @@ pub(crate) fn oauth_models(p: OAuth) -> Result<Catalog, DiscoveryError> {
     }
 }
 
-/// A plain API list contains IDs only. Only a plan, Anthropic or an explicit refresh supplies shared metadata.
+/// A plain API list contains IDs only. Known services and explicit refreshes can supply shared metadata.
 pub(crate) fn query(
     provider: &str,
     token: &str,
@@ -332,7 +333,8 @@ pub(crate) fn query(
 }
 
 fn catalog(data: Value, provider: &str, base: &str, refresh: bool) -> Catalog {
-    let rows = service_rows(data, provider == providers::ANTHROPIC, refresh);
+    let refresh = refresh || (provider == providers::CHAT && base == session::ABLITERATION_BASE);
+    let rows = service_rows(data, provider == providers::ANTHROPIC, refresh, base == OPENCODE_BASE);
     if refresh {
         let responses = (provider == providers::RESPONSES).then_some(base);
         let _ = session::remember_metadata(&rows, responses);
@@ -347,7 +349,7 @@ fn catalog(data: Value, provider: &str, base: &str, refresh: bool) -> Catalog {
         .collect()
 }
 
-fn service_rows(mut data: Value, anthropic: bool, refresh: bool) -> Vec<Value> {
+fn service_rows(mut data: Value, anthropic: bool, refresh: bool, opencode: bool) -> Vec<Value> {
     if !anthropic {
         if let Some(rows) = data.get_mut("models").and_then(Value::as_array_mut) {
             return std::mem::take(rows);
@@ -357,6 +359,7 @@ fn service_rows(mut data: Value, anthropic: bool, refresh: bool) -> Vec<Value> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .filter(|row| !opencode || row["type"].as_str().is_none_or(|t| t == "chat"))
         .map(|row| {
             if anthropic {
                 return json!({"slug":row["id"], "display_name":row["display_name"],
@@ -369,7 +372,8 @@ fn service_rows(mut data: Value, anthropic: bool, refresh: bool) -> Vec<Value> {
             let window = ["context_window", "context_length", "max_model_len", "input_token_limit"]
                 .iter()
                 .find_map(|k| row[k].as_i64().filter(|n| *n > 0))
-                .or_else(|| row["top_provider"]["context_length"].as_i64());
+                .or_else(|| row["top_provider"]["context_length"].as_i64())
+                .or_else(|| row["limit"]["context"].as_i64().filter(|n| *n > 0));
             json!({"slug":row["id"], "display_name":label, "context_window":window})
         })
         .collect()
@@ -431,6 +435,29 @@ mod tests {
         assert!(list(&first).unwrap().is_empty());
         warm(&other);
         assert_eq!(list(&other).unwrap(), ["other"]);
+    }
+
+    #[test]
+    fn catalog_other_services_keep_their_own_model_types() {
+        let data = json!({"data":[{"id":"ordinary-model", "type":"model"}]});
+        for provider in [providers::ANTHROPIC, providers::CHAT] {
+            let rows = catalog(data.clone(), provider, "https://example.invalid", false);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, "ordinary-model");
+        }
+    }
+
+    #[test]
+    fn opencode_go_catalog_keeps_chat_models_and_reads_their_limits() {
+        let data = json!({"data":[
+            {"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","type":"chat","limit":{"context":1000000}},
+            {"id":"jev-1.14","name":"Jev","type":"decision"},
+            {"id":"text-embedding-3-small","name":"Embedding","type":"embedding"}
+        ]});
+        let rows = service_rows(data, false, true, true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["slug"], "deepseek-v4.1-flash");
+        assert_eq!(rows[0]["context_window"], 1000000);
     }
 
     #[test]

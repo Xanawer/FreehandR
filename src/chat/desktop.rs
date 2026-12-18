@@ -104,6 +104,11 @@ impl Chat {
                         .collect();
                     if kind == "hello" {
                         self.started = state["since"].as_f64().or(self.started);
+                        let next = &state["pending"];
+                        if self.next_model.is_none() {
+                            let name = next["connection_model"]["model"].as_str().or_else(|| next["model"].as_str());
+                            self.next_model = name.map(|name| NextModel::Here(name.into()));
+                        }
                         if event["resumed"] != true {
                             if state["busy"] != true {
                                 break;
@@ -148,13 +153,20 @@ impl Chat {
                         }
                     }
                 }
-                "idle" => break,
+                "idle" => {
+                    if let Some(problem) = event["problem"].as_str() {
+                        bg.error = Some(problem.into());
+                    }
+                    break;
+                }
                 _ => {}
             }
         }
         self.started = None;
         self.queued.clear();
         self.options.clear();
+        // The service applies its pending selection before idle; do not apply it twice on reopen.
+        self.next_model = None;
         // Re-read full tool output, attachments, settings, and the final reply, even if the stream was truncated.
         match Self::open(dir) {
             Ok(chat) => {

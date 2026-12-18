@@ -1,6 +1,6 @@
 //! Explicit subscription logins, independent of Freehand's dynamically registered ChatGPT account and API keys.
 use super::{b64url, error_code, http, query_params, random_token, AuthError, Callback, HttpError, Store};
-use crate::runtime::providers::{self, ANTHROPIC, RESPONSES};
+use crate::runtime::providers::{self, ANTHROPIC, CHAT, RESPONSES};
 use crate::util;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -9,6 +9,10 @@ use std::time::Duration;
 type Obj = Map<String, Value>;
 
 pub const CODEX_BASE: &str = "https://chatgpt.com/backend-api/codex";
+pub const OPENCODE_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
+const OPENCODE_CONSOLE: &str = "https://opencode.ai/console";
+const OPENCODE_TOKEN_URL: &str = "https://opencode.ai/console/auth/device/token";
+const OPENCODE_CLIENT: &str = "opencode-cli";
 const CLAUDE_BETA: &str = "oauth-2025-04-20,claude-code-20250219";
 const CLAUDE_MANUAL: &str = "https://platform.claude.com/oauth/code/callback";
 
@@ -17,10 +21,11 @@ pub enum OAuth {
     Codex,
     Claude,
     ClaudeCode,
+    OpenCode,
 }
 
 impl OAuth {
-    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::ClaudeCode];
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::ClaudeCode, Self::OpenCode];
 
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.id() == id)
@@ -31,6 +36,7 @@ impl OAuth {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::ClaudeCode => "claude-code",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -39,6 +45,7 @@ impl OAuth {
             Self::Codex => "Codex OAuth",
             Self::Claude => "Claude OAuth",
             Self::ClaudeCode => "Claude Code OAuth",
+            Self::OpenCode => "OpenCode Go",
         }
     }
 
@@ -46,7 +53,17 @@ impl OAuth {
         match self {
             Self::Codex => RESPONSES,
             Self::Claude | Self::ClaudeCode => ANTHROPIC,
+            Self::OpenCode => CHAT,
         }
+    }
+
+    /// The official endpoint when it is not the provider's default one.
+    pub fn api_base(self) -> Option<&'static str> {
+        (self == Self::OpenCode).then_some(OPENCODE_BASE)
+    }
+
+    pub fn default_model(self) -> Option<&'static str> {
+        (self == Self::OpenCode).then_some("deepseek-v4.1-flash")
     }
 
     // Public PKCE client identifiers. The verifier is generated for each attempt and never appears in the URL.
@@ -55,6 +72,7 @@ impl OAuth {
             Self::ClaudeCode => unreachable!("Claude Code handles its own token exchange"),
             Self::Codex => "app_EMoamEEZ73f0CkXaXp7hrann",
             Self::Claude => "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            Self::OpenCode => OPENCODE_CLIENT,
         }
     }
 
@@ -63,6 +81,7 @@ impl OAuth {
             Self::ClaudeCode => unreachable!("Claude Code handles its own token exchange"),
             Self::Codex => "https://auth.openai.com/oauth/token",
             Self::Claude => "https://platform.claude.com/v1/oauth/token",
+            Self::OpenCode => OPENCODE_TOKEN_URL,
         }
     }
 
@@ -71,9 +90,15 @@ impl OAuth {
     pub fn selected(cfg: &Obj) -> Result<Option<Self>, AuthError> {
         let text = |k: &str| cfg.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
         let Some(p) = text("auth").and_then(Self::from_id) else { return Ok(None) };
-        let (base, env) = providers::defaults(p.provider());
+        let (default_base, env) = providers::defaults(p.provider());
+        let base = p.api_base().unwrap_or(default_base);
+        let configured = text("api_base").unwrap_or(default_base);
+        let base_ok = match p.api_base() {
+            Some(official) => configured.trim_end_matches('/') == official,
+            None => configured.trim_end_matches('/') == base.trim_end_matches('/'),
+        };
         if text("provider").unwrap_or(RESPONSES) != p.provider()
-            || text("api_base").unwrap_or(base).trim_end_matches('/') != base
+            || !base_ok
             || text("api_key_env").is_some_and(|v| v != env)
             || util::truthy(cfg.get("gateway"))
         {
@@ -100,6 +125,7 @@ impl OAuth {
             }
             Self::ClaudeCode => return vec![],
             Self::Claude => headers.push(("anthropic-beta".into(), CLAUDE_BETA.into())),
+            Self::OpenCode => {}
         }
         headers
     }
@@ -111,6 +137,9 @@ impl OAuth {
     pub fn begin(self, port: u16, manual: bool) -> Result<Login, AuthError> {
         if self == Self::ClaudeCode {
             return Err(self.need_login());
+        }
+        if self == Self::OpenCode {
+            return self.begin_device(OPENCODE_CONSOLE);
         }
         let state = random_token(32);
         let verifier = random_token(32);
@@ -136,6 +165,7 @@ impl OAuth {
             Self::Codex => ("https://auth.openai.com/oauth/authorize", "openid profile email offline_access"),
             Self::ClaudeCode => return Err(self.need_login()),
             Self::Claude => ("https://claude.com/cai/oauth/authorize", "user:profile user:inference"),
+            Self::OpenCode => unreachable!("device flow returns above"),
         };
         let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
         let mut params = url::form_urlencoded::Serializer::new(String::new());
@@ -156,15 +186,54 @@ impl OAuth {
             ]),
             Self::ClaudeCode => return Err(self.need_login()),
             Self::Claude => params.append_pair("code", "true"),
+            Self::OpenCode => unreachable!("device flow returns above"),
         };
         let url = format!("{base}?{}", params.finish());
-        Ok(Login { provider: self, callback, redirect, url, state, verifier })
+        Ok(Login { provider: self, callback, redirect, url, state, verifier, device: None })
+    }
+
+    /// OpenCode Console device sign-in: the browser authorizes a code while this process polls for the token.
+    fn begin_device(self, console: &str) -> Result<Login, AuthError> {
+        let url = format!("{}/auth/device/code", console.trim_end_matches('/'));
+        let body = json!({"client_id": OPENCODE_CLIENT, "supports_org_scope": true});
+        let reply = http::post_json(&url, &body, Duration::from_secs(30)).map_err(|e| match e {
+            HttpError::Status { status, .. } => {
+                AuthError::Temporary(format!("{} sign-in failed to start (HTTP {status}).", self.label()))
+            }
+            _ => AuthError::Temporary(format!("{} sign-in failed to start. Check your connection.", self.label())),
+        })?;
+        let field = |name: &str| reply[name].as_str().filter(|s| !s.is_empty());
+        let code =
+            field("device_code").ok_or_else(|| AuthError::Temporary("Incomplete device sign-in response.".into()))?;
+        let relative = field("verification_uri_complete")
+            .or_else(|| field("verification_uri"))
+            .ok_or_else(|| AuthError::Temporary("Incomplete device sign-in response.".into()))?;
+        let base = url::Url::parse(console).map_err(|e| AuthError::Temporary(e.to_string()))?;
+        let url = base
+            .join(relative)
+            .map_err(|e| AuthError::Temporary(format!("Invalid device sign-in URL: {e}")))?
+            .to_string();
+        let expires = reply["expires_in"].as_u64().filter(|n| *n > 0).unwrap_or(600) as f64;
+        let interval = reply["interval"].as_u64().unwrap_or(5).clamp(0, 60);
+        Ok(Login {
+            provider: self,
+            callback: None,
+            url,
+            redirect: String::new(),
+            state: String::new(),
+            verifier: String::new(),
+            device: Some(DeviceLogin {
+                code: code.to_string(),
+                interval: Duration::from_secs(interval),
+                expires_at: util::now() + expires,
+            }),
+        })
     }
 
     fn request(self, url: &str, fields: &[(&str, &str)]) -> Result<Value, AuthError> {
         let timeout = Duration::from_secs(30);
         let result = match self {
-            Self::Codex => http::post_form(url, fields, timeout),
+            Self::Codex | Self::OpenCode => http::post_form(url, fields, timeout),
             Self::ClaudeCode => return Err(self.need_login()),
             Self::Claude => http::post_json(url, &Value::from_iter(fields.iter().copied()), timeout),
         };
@@ -201,6 +270,12 @@ fn io_error(e: std::io::Error) -> AuthError {
     AuthError::Temporary(e.to_string())
 }
 
+struct DeviceLogin {
+    code: String,
+    interval: Duration,
+    expires_at: f64,
+}
+
 pub struct Login {
     provider: OAuth,
     callback: Option<Callback>,
@@ -208,6 +283,7 @@ pub struct Login {
     redirect: String,
     state: String,
     verifier: String,
+    device: Option<DeviceLogin>,
 }
 
 impl Login {
@@ -237,8 +313,69 @@ impl Login {
     }
 
     pub fn finish(self, store: &Store, input: Option<&str>, cancelled: &dyn Fn() -> bool) -> Result<(), AuthError> {
+        if self.provider == OAuth::OpenCode {
+            return self.finish_device(store, cancelled, OPENCODE_TOKEN_URL);
+        }
         let url = self.provider.token_url();
         self.finish_at(store, input, cancelled, url)
+    }
+
+    fn finish_device(self, store: &Store, cancelled: &dyn Fn() -> bool, url: &str) -> Result<(), AuthError> {
+        let p = self.provider;
+        let device = self.device.ok_or_else(|| AuthError::Temporary("Incomplete device sign-in attempt.".into()))?;
+        let mut interval = device.interval;
+        loop {
+            if cancelled() {
+                return Err(AuthError::Temporary("Sign-in cancelled.".into()));
+            }
+            if util::now() >= device.expires_at {
+                return Err(AuthError::NeedLogin(format!("{} sign-in timed out. Try again.", p.label())));
+            }
+            let fields = [
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", device.code.as_str()),
+                ("client_id", p.client()),
+            ];
+            match http::post_form(url, &fields, Duration::from_secs(30)) {
+                Ok(reply) => {
+                    let record = p.record(&reply, None)?;
+                    return store.save_oauth(p, record, cancelled);
+                }
+                Err(HttpError::Status { status, body }) => {
+                    let data: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    match data["error"].as_str() {
+                        Some("authorization_pending") => {}
+                        Some("slow_down") => interval += Duration::from_secs(5),
+                        Some("expired_token") => {
+                            return Err(AuthError::NeedLogin(format!("{} sign-in timed out. Try again.", p.label())))
+                        }
+                        Some("access_denied") => {
+                            return Err(AuthError::NeedLogin(format!("{} sign-in declined.", p.label())))
+                        }
+                        _ if status == 400 && error_code(&body).is_some_and(|c| c == "invalid_grant") => {
+                            return Err(AuthError::NeedLogin(format!(
+                                "{} sign-in expired. Run `freehand login {}` again.",
+                                p.label(),
+                                p.id()
+                            )))
+                        }
+                        _ => {
+                            return Err(AuthError::Temporary(format!("{} sign-in failed (HTTP {status}).", p.label())))
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Err(AuthError::Temporary(format!("{} sign-in failed. Check your connection.", p.label())))
+                }
+            }
+            let wait_until = util::now() + interval.as_secs_f64();
+            while util::now() < wait_until {
+                if cancelled() {
+                    return Err(AuthError::Temporary("Sign-in cancelled.".into()));
+                }
+                std::thread::sleep(Duration::from_millis(100).min(interval));
+            }
+        }
     }
 
     fn finish_at(
@@ -379,7 +516,7 @@ mod tests {
             assert!(login.pasted(&callback.replace(&login.redirect, "https://example.org")).is_err());
             assert!(provider.begin(1455, true).unwrap().pasted(&callback).is_err());
             match provider {
-                OAuth::ClaudeCode => unreachable!(),
+                OAuth::ClaudeCode | OAuth::OpenCode => unreachable!(),
                 OAuth::Claude => {
                     assert_eq!(base, "https://claude.com/cai/oauth/authorize");
                     assert_eq!(params["redirect_uri"], CLAUDE_MANUAL);
@@ -477,7 +614,7 @@ mod tests {
             let first = &requests[0];
             let content = first.header("content-type").unwrap();
             match p {
-                OAuth::ClaudeCode => unreachable!(),
+                OAuth::ClaudeCode | OAuth::OpenCode => unreachable!(),
                 OAuth::Claude => {
                     assert!(content.starts_with("application/json"));
                     assert!(first.body["state"] == state);
@@ -506,10 +643,14 @@ mod tests {
     #[test]
     fn explicit_oauth_refuses_mixed_credentials_and_endpoints() {
         for p in OAuth::ALL {
-            let cfg = json!({"provider":p.provider(), "auth":p.id()});
+            let mut cfg = json!({"provider":p.provider(), "auth":p.id()});
+            if let Some(base) = p.api_base() {
+                cfg["api_base"] = json!(base);
+            }
             assert_eq!(OAuth::selected(cfg.as_object().unwrap()).unwrap(), Some(p));
+            let wrong_provider = if p.provider() == "anthropic" { "openai-responses" } else { "anthropic" };
             for (k, v) in [
-                ("provider", json!("openai-chat")),
+                ("provider", json!(wrong_provider)),
                 ("api_base", json!("https://proxy.example/v1")),
                 ("api_key_env", json!("OTHER_KEY")),
                 ("gateway", json!({"api_base":"https://proxy.example"})),
@@ -519,5 +660,40 @@ mod tests {
                 assert!(OAuth::selected(invalid.as_object().unwrap()).is_err());
             }
         }
+        let missing_base = json!({"provider":"openai-chat", "auth":"opencode"});
+        assert!(OAuth::selected(missing_base.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn opencode_device_login_polls_until_approved_and_saves_rotating_tokens() {
+        let fake = serve(vec![
+            reply(json!({"device_code":"dev-code","user_code":"ABCD-EFGH",
+                "verification_uri_complete":"/console/device?user_code=ABCD-EFGH","expires_in":600,"interval":0})),
+            Reply::Status(400, json!({"error":"authorization_pending"}).to_string()),
+            reply(json!({"access_token":"st_test","refresh_token":"rt_test","expires_in":3600})),
+            reply(json!({"access_token":"st_next","refresh_token":"rt_next","expires_in":3600})),
+            Reply::Status(400, json!({"error":"invalid_grant","error_description":"expired"}).to_string()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(dir.path()));
+        let login = OAuth::OpenCode.begin_device(&fake.base).unwrap();
+        assert_eq!(login.url, format!("{}/console/device?user_code=ABCD-EFGH", fake.base));
+        login.finish_device(&store, &|| false, &format!("{}/auth/device/token", fake.base)).unwrap();
+        assert!(store.has_oauth(OAuth::OpenCode));
+        assert_eq!(store.oauth_token_at(OAuth::OpenCode, false, &fake.base).unwrap(), "st_test");
+        assert_eq!(store.oauth_token_at(OAuth::OpenCode, true, &fake.base).unwrap(), "st_next");
+        assert!(matches!(store.oauth_token_at(OAuth::OpenCode, true, &fake.base), Err(AuthError::NeedLogin(_))));
+        assert!(!store.has_oauth(OAuth::OpenCode));
+        let requests = fake.requests.lock().unwrap();
+        assert_eq!(requests[0].path, "/auth/device/code");
+        assert_eq!(requests[0].body["client_id"], "opencode-cli");
+        assert_eq!(requests[0].body["supports_org_scope"], true);
+        assert_eq!(requests[1].path, "/auth/device/token");
+        assert_eq!(requests[1].body["grant_type"], "urn:ietf:params:oauth:grant-type:device_code");
+        assert_eq!(requests[1].body["device_code"], "dev-code");
+        assert_eq!(requests[1].body["client_id"], "opencode-cli");
+        assert_eq!(requests[3].body["grant_type"], "refresh_token");
+        assert_eq!(requests[3].body["refresh_token"], "rt_test");
+        assert_eq!(requests[3].body["client_id"], "opencode-cli");
     }
 }

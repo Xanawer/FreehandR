@@ -102,6 +102,7 @@ enum Dialog {
     Settings,
     Rename { dir: PathBuf, text: String },
     Trust { cwd: PathBuf },
+    Switch { dir: PathBuf, target: crate::chat::connection::Target },
     Delete { dir: PathBuf, title: String },
 }
 
@@ -155,7 +156,7 @@ struct App {
     md: MdCache,
     models: HashMap<String, ModelList>,
     model_preferences: model_preferences::ModelPreferences,
-    model_jobs: HashMap<String, Job>,
+    model_jobs: HashMap<String, std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     dialog: Option<Dialog>,
     toast: Option<Toast>,
     status: Option<Job>,
@@ -362,6 +363,10 @@ impl App {
         if o.imports.busy() || o.draft.is_empty() {
             return;
         }
+        if o.chat.pending_model().is_some() {
+            self.say("Wait for the model switch or stop this reply. Your draft is still here.", false);
+            return;
+        }
         if o.chat.dir.is_none() && !o.chat.is_loose() && session::trust(&o.chat.cwd).is_none() {
             self.dialog = Some(Dialog::Trust { cwd: o.chat.cwd.clone() });
             return;
@@ -382,27 +387,31 @@ impl App {
     }
 
     fn model_source(&self) -> String {
-        if let Ok(Some(p)) = auth::oauth::OAuth::selected(&self.chat().cfg) {
-            p.id().into()
-        } else if crate::runtime::cliproxy::active(&self.chat().cfg) {
-            "cliproxy".into()
-        } else {
-            self.chat().provider()
-        }
+        crate::models::scope(&self.chat().cfg)
     }
 
-    fn models_for(&mut self, provider: &str, force: bool) {
-        if !force && (self.models.contains_key(provider) || self.model_jobs.contains_key(provider)) {
+    fn models_for(&mut self, source: &str, force: bool) {
+        if self.model_jobs.contains_key(source) || (!force && self.models.contains_key(source)) {
             return;
         }
-        let ctx = self.notify.clone();
-        let args: &[&str] =
-            if provider == "cliproxy" { &["models", "--cliproxy"] } else { &["models", "--provider", provider] };
-        let job = Job::run(args, None, move || ctx());
-        self.model_jobs.insert(provider.to_string(), job);
-        let list = self.models.entry(provider.to_string()).or_default();
+        let cfg = self.chat().cfg.clone();
+        let list = self.models.entry(source.to_owned()).or_default();
+        if !force {
+            if let Some(saved) = session::saved_models(&cfg) {
+                list.models = saved;
+                return;
+            }
+        }
+        // The protocol alone (e.g. openai-chat) doesn't identify the endpoint, key or OAuth subscription.
+        let notify = self.notify.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.model_jobs.insert(source.to_owned(), rx);
         list.loading = true;
         list.error = None;
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::models::discover(&cfg).map_err(|e| e.message));
+            notify();
+        });
     }
 
     fn check_status(&mut self) {
@@ -457,19 +466,21 @@ impl App {
         } else if util::now() - self.refreshed > 5.0 {
             self.start_bg_refresh();
         }
-        let done: Vec<String> =
-            self.model_jobs.iter().filter(|(_, j)| j.finished().is_some()).map(|(p, _)| p.clone()).collect();
-        for p in done {
-            let Some(out) = self.model_jobs.remove(&p).and_then(|j| j.finished()) else { continue };
-            let list = self.models.entry(p).or_default();
+        self.model_jobs.retain(|source, rx| {
+            let result = match rx.try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Err(_) => Err("Could not load models. Refresh the list to retry.".into()),
+            };
+            let list = self.models.entry(source.clone()).or_default();
             list.loading = false;
-            if out.ok {
-                list.models = jobs::parse_models(&out.stdout);
-                list.error = None;
-            } else {
-                list.error = Some(out.text());
+            match result {
+                Ok(names) if !names.is_empty() => list.models = names,
+                Ok(_) => list.error = Some("No models listed by this connection.".into()),
+                Err(e) => list.error = Some(e),
             }
-        }
+            false
+        });
         if self.status.as_ref().and_then(Job::finished).is_some() {
             self.status = None;
             self.signed_in = auth::Store::default().has_login();
@@ -481,7 +492,7 @@ impl App {
             self.login = None;
             self.settings_cache = None;
             if out.ok
-                && matches!(what, "CLIProxy" | "Codex OAuth" | "Claude OAuth" | "Claude Code OAuth")
+                && matches!(what, "CLIProxy" | "Codex OAuth" | "Claude OAuth" | "Claude Code OAuth" | "OpenCode Go")
                 && self.chat().dir.is_none()
             {
                 let chat = self.chat();
@@ -494,6 +505,7 @@ impl App {
             }
             self.say(if out.text().is_empty() { format!("{what}: done") } else { out.text() }, !out.ok);
             self.models.clear();
+            self.model_jobs.clear();
             self.check_status();
         }
     }
@@ -515,20 +527,36 @@ impl App {
                         self.say(e, true);
                     }
                 }
+                Action::Connection(id, model) => {
+                    if let Some(dir) = self.chat().dir.clone() {
+                        match crate::chat::connection::Target::prepare(&id, &model) {
+                            Ok(target) => self.dialog = Some(Dialog::Switch { dir, target }),
+                            Err(e) => self.say(e, true),
+                        }
+                    } else {
+                        match self.open[i].chat.choose_connection(&id, &model) {
+                            Ok(()) => ctx.memory_mut(|m| m.request_focus(view::composer_id())),
+                            Err(e) => self.say(e, true),
+                        }
+                    }
+                }
                 Action::Model(m) => {
+                    if m == self.chat().model() && self.chat().pending_model().is_none() {
+                        continue;
+                    }
                     if let Err(e) = self.open[i].chat.set_model(&m) {
                         self.say(e, true);
                     }
                 }
                 Action::FavoriteModel(model, on) => {
-                    let source = self.model_source();
-                    if let Err(e) = self.model_preferences.set_favorite(&source, &model, on) {
+                    let cfg = &self.open[i].chat.cfg;
+                    if let Err(e) = self.model_preferences.set_favorite(cfg, &model, on) {
                         self.say(e, true);
                     }
                 }
                 Action::DefaultModel(model) => {
                     let cfg = &self.open[i].chat.cfg;
-                    match self.model_preferences.set_default(cfg, &model) {
+                    match self.model_preferences.set_default(cfg, &model, self.open[i].chat.dir.is_none()) {
                         Ok(()) => {
                             for open in &mut self.open {
                                 open.chat.refresh_default();
@@ -544,6 +572,7 @@ impl App {
                     }
                 }
                 Action::RefreshModels => {
+                    self.model_preferences = model_preferences::ModelPreferences::load();
                     let p = self.model_source();
                     self.models_for(&p, true);
                 }
@@ -565,11 +594,7 @@ impl App {
                 Action::WorkIn(dir) => {
                     let previous = &mut self.open[i];
                     if previous.chat.dir.is_none() && !previous.chat.busy() {
-                        previous.chat = if let Some(dir) = dir {
-                            Chat::new_in(&dir, true)
-                        } else {
-                            Chat::new_loose(Default::default())
-                        };
+                        previous.chat.change_project(dir.as_deref());
                         ctx.memory_mut(|m| m.request_focus(view::composer_id()));
                     } else {
                         self.new_conversation(dir.as_deref(), ctx);
@@ -1148,6 +1173,53 @@ impl App {
                 }
                 Dialog::Delete { dir, title: name }
             }
+            Dialog::Switch { dir, target } => {
+                let mut switch = false;
+                let mut new = false;
+                let r = modal.show(&ctx, |ui| {
+                    ui.set_width(436.0);
+                    title(ui, &format!("Switch to {}?", target.name), p);
+                    body(ui, &format!("{} · {}", target.host, target.model), p);
+                    ui.add_space(8.0);
+                    body(
+                        ui,
+                        "Your next message will share this chat’s history, including tool results and images, \
+                        with this connection. Start a new chat instead to keep the history here.",
+                        p,
+                    );
+                    if self.chat().busy() {
+                        ui.add_space(6.0);
+                        body(ui, "The current reply will finish on the original connection.", p);
+                    }
+                    ui.add_space(16.0);
+                    button_row(ui, |ui| {
+                        switch = button(ui, "Switch in this chat", true, p);
+                        new = button(ui, "New chat", false, p);
+                        if button(ui, "Cancel", false, p) {
+                            keep = false;
+                        }
+                    });
+                });
+                if r.should_close() || self.chat().dir.as_ref() != Some(&dir) {
+                    keep = false;
+                } else if switch || new {
+                    keep = false;
+                    let result = if new {
+                        let mut chat = match self.here() {
+                            Some(cwd) => Chat::new_in(&cwd, true),
+                            None => Chat::new_loose(Default::default()),
+                        };
+                        chat.choose_connection(&target.id, &target.model).map(|()| self.show(Open::new(chat)))
+                    } else {
+                        self.open[self.current].chat.switch_connection(target.clone())
+                    };
+                    match result {
+                        Ok(()) => ctx.memory_mut(|m| m.request_focus(view::composer_id())),
+                        Err(e) => self.say(e, true),
+                    }
+                }
+                Dialog::Switch { dir, target }
+            }
             Dialog::Trust { cwd } => {
                 let mut answer: Option<bool> = None;
                 let r = modal.show(&ctx, |ui| {
@@ -1414,8 +1486,10 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 ui.add(egui::Spinner::new().size(12.0).color(p.faint));
-                let text = if matches!(*what, "ChatGPT sign-in" | "Codex OAuth" | "Claude OAuth" | "Claude Code OAuth")
-                {
+                let text = if matches!(
+                    *what,
+                    "ChatGPT sign-in" | "Codex OAuth" | "Claude OAuth" | "Claude Code OAuth" | "OpenCode Go"
+                ) {
                     "Finish the sign-in in your browser…"
                 } else {
                     "Working…"
@@ -2191,6 +2265,9 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.viewport().focused != Some(false));
         if focused && !self.was_focused && util::now() - self.refreshed > 5.0 {
             self.start_bg_refresh();
+        }
+        if focused && !self.was_focused {
+            self.model_preferences = model_preferences::ModelPreferences::load();
         }
         self.was_focused = focused;
         // Pick up turns from other Freehand processes even without local mouse or keyboard input.

@@ -5,6 +5,7 @@
 //! it. While a turn runs, a message is queued for the model (the runtime delivers it at the next step) and Stop
 //! cancels the turn. Nothing here draws; src/gui shows a `Chat`.
 
+pub(crate) mod connection;
 mod desktop;
 mod draft;
 mod recovery;
@@ -51,7 +52,7 @@ pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), St
     change_model(agent, dir, model, true)
 }
 
-fn change_model(agent: &mut Agent, dir: &Path, model: &str, save_default: bool) -> Result<(), String> {
+pub(crate) fn change_model(agent: &mut Agent, dir: &Path, model: &str, save_default: bool) -> Result<(), String> {
     let _lock = agent.session_lock().map_err(|e| e.to_string())?;
     agent.sync();
     let (provider, settings) = model_settings(agent, model);
@@ -136,6 +137,12 @@ pub(crate) fn set_option(agent: &mut Agent, key: &str, value: Value) -> Result<(
     session::save_setting(key, value)
 }
 
+enum NextModel {
+    Here(String),
+    #[cfg(feature = "gui")]
+    Other(connection::Target),
+}
+
 pub struct Chat {
     /// The session folder; None for a new conversation until its first message.
     pub dir: Option<PathBuf>,
@@ -152,6 +159,7 @@ pub struct Chat {
     titling: crate::background::Titling,
     question: Option<suggestion::Question>,
     options: Map<String, Value>,
+    next_model: Option<NextModel>,
     named: Option<Receiver<String>>,
     /// Messages queued while the model works, until the runtime delivers them.
     pub queued: Vec<String>,
@@ -167,6 +175,8 @@ pub struct Chat {
     background: Option<desktop::Background>,
     /// Model and effort chosen before the session exists.
     overrides: Map<String, Value>,
+    /// A desktop draft can choose a profile without activating it for other chats.
+    draft_connection: Option<String>,
     /// The next message is the session's first: it carries the context block.
     fresh: bool,
     /// In no folder: the first message gives the session a workspace of its own.
@@ -191,6 +201,7 @@ impl Chat {
             title: String::new(),
             question: None,
             options: Map::new(),
+            next_model: None,
             titling: Default::default(),
             named: None,
             queued: vec![],
@@ -203,6 +214,7 @@ impl Chat {
             rx: None,
             background: None,
             overrides,
+            draft_connection: None,
             fresh: true,
             loose: false,
         }
@@ -247,6 +259,7 @@ impl Chat {
             title,
             question: suggestion::Question::load(dir),
             options: Map::new(),
+            next_model: None,
             titling: Default::default(),
             named: None,
             queued: vec![],
@@ -259,6 +272,7 @@ impl Chat {
             rx: None,
             background: None,
             overrides: Map::new(),
+            draft_connection: None,
             fresh,
             loose: false,
         })
@@ -279,7 +293,7 @@ impl Chat {
     /// A new default can follow an unsent draft, but a started conversation owns its connection.
     #[cfg(feature = "gui")]
     pub(crate) fn refresh_default(&mut self) {
-        if self.dir.is_none() && !self.overrides.contains_key("provider") {
+        if self.dir.is_none() && self.draft_connection.is_none() && !self.overrides.contains_key("provider") {
             self.cfg = session::new_config(&self.cwd, true, &self.overrides);
         }
     }
@@ -334,11 +348,54 @@ impl Chat {
         }
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn change_project(&mut self, dir: Option<&Path>) {
+        self.loose = dir.is_none();
+        self.project = dir.is_some();
+        self.cwd = dir.map(Path::to_path_buf).unwrap_or_else(util::home_dir);
+        self.cfg.insert("workdir".into(), json!(self.cwd.to_string_lossy()));
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn choose_connection(&mut self, id: &str, model: &str) -> Result<(), String> {
+        if self.dir.is_some() || self.busy() {
+            return Err("Choose another connection in a new chat.".into());
+        }
+        let mut settings = session::read_settings()?;
+        if !settings.get("connections").is_some_and(|c| c[id]["config"].is_object()) {
+            return Err("Connection no longer available. Refresh the list.".into());
+        }
+        session::activate(&mut settings, id);
+        let mut overrides = self.overrides.clone();
+        for k in session::connection_settings() {
+            overrides.remove(k);
+        }
+        if !model.is_empty() {
+            overrides.insert("model".into(), json!(model));
+        }
+        self.cfg = session::config_from_settings(&self.cwd, true, &overrides, &settings);
+        self.overrides = overrides;
+        self.draft_connection = Some(id.into());
+        Ok(())
+    }
+
+    fn draft_settings(&self) -> Result<Map<String, Value>, String> {
+        let mut settings = session::read_settings()?;
+        if let Some(id) = &self.draft_connection {
+            if session::profile_id(&self.cfg, &settings) != Some(id.as_str()) {
+                return Err("This connection changed. Pick the connection again before sending.".into());
+            }
+            session::activate(&mut settings, id);
+        }
+        Ok(settings)
+    }
+
     fn ensure_session(&mut self) -> Result<(), String> {
         if self.dir.is_none() {
             let cwd = (!self.loose).then_some(self.cwd.as_path());
-            let d =
-                session::create_for(cwd, true, &self.overrides, self.project, true, None).map_err(|e| e.to_string())?;
+            let settings = self.draft_settings()?;
+            let d = session::create_with_settings(cwd, true, &self.overrides, self.project, true, None, &settings)
+                .map_err(|e| e.to_string())?;
             let opened = Chat::open(&d)?;
             let conv = std::mem::take(&mut self.conv);
             *self = opened;
@@ -463,6 +520,19 @@ impl Chat {
 
     /// Take what the worker reported. True when something changed.
     pub fn poll(&mut self) -> bool {
+        let changed = self.poll_turn();
+        if !self.busy() {
+            if let Some(next) = self.next_model.take() {
+                if let Err(text) = self.select_model(next) {
+                    self.conv.entries.push(crate::conversation::Entry::Note { text, error: true });
+                }
+                return true;
+            }
+        }
+        changed
+    }
+
+    fn poll_turn(&mut self) -> bool {
         if self.background.is_some() {
             return self.poll_background();
         }
@@ -603,19 +673,56 @@ impl Chat {
         result
     }
 
-    pub fn set_model(&mut self, model: &str) -> Result<(), String> {
-        match (self.agent.as_mut(), &self.dir) {
-            (Some(agent), Some(dir)) => {
-                self.question = None;
-                change_model(agent, dir, model, false)?;
-                self.cfg = agent.cfg.clone();
-            }
-            (None, Some(_)) => return Err("Wait until the model has finished, or stop it.".into()),
-            (_, None) => {
-                self.overrides.insert("model".into(), json!(model));
-                self.cfg = session::new_config(&self.cwd, true, &self.overrides);
-            }
+    pub fn pending_model(&self) -> Option<&str> {
+        match self.next_model.as_ref()? {
+            NextModel::Here(model) => Some(model),
+            #[cfg(feature = "gui")]
+            NextModel::Other(target) => Some(&target.model),
         }
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn switch_connection(&mut self, target: connection::Target) -> Result<(), String> {
+        self.select_model(NextModel::Other(target))
+    }
+
+    pub fn set_model(&mut self, model: &str) -> Result<(), String> {
+        if self.dir.is_none() {
+            let settings = self.draft_settings()?;
+            self.overrides.insert("model".into(), json!(model));
+            self.cfg = session::config_from_settings(&self.cwd, true, &self.overrides, &settings);
+            return Ok(());
+        }
+        self.select_model(NextModel::Here(model.into()))
+    }
+
+    fn select_model(&mut self, next: NextModel) -> Result<(), String> {
+        // The service owns its pending choice even if the window closes before this turn finishes.
+        if let Some(bg) = &self.background {
+            let request = match &next {
+                NextModel::Here(model) => json!({"key":"model","value":model}),
+                #[cfg(feature = "gui")]
+                NextModel::Other(target) => json!({"key":"connection_model","value":{
+                    "id":target.id,"model":target.model,"scope":target.scope}}),
+            };
+            bg.client.post("config", request)?;
+        }
+        if self.busy() {
+            self.next_model = match next {
+                NextModel::Here(ref model) if *model == self.model() => None,
+                change => Some(change),
+            };
+            return Ok(());
+        }
+        let agent = self.agent.as_mut().ok_or("Reopen this chat to change models.")?;
+        match next {
+            NextModel::Here(model) => change_model(agent, self.dir.as_deref().unwrap(), &model, false)?,
+            #[cfg(feature = "gui")]
+            NextModel::Other(target) => target.apply(agent)?,
+        }
+        self.question = None;
+        self.status = render::status_text(agent);
+        self.cfg = agent.cfg.clone();
         Ok(())
     }
 
@@ -629,10 +736,43 @@ impl Chat {
             }
             (None, Some(_)) => return Err("Wait until the model has finished, or stop it.".into()),
             (_, None) => {
+                let settings = self.draft_settings()?;
                 self.overrides.insert("reasoning_effort".into(), json!(level));
-                self.cfg = session::new_config(&self.cwd, true, &self.overrides);
+                self.cfg = session::config_from_settings(&self.cwd, true, &self.overrides, &settings);
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod catalog_tests {
+    use super::*;
+    use crate::runtime::{auth::oauth::OAuth, providers};
+
+    #[test]
+    fn catalog_draft_pins_the_route_until_session_creation_and_rejects_a_changed_host() {
+        let Some(home) = crate::common::isolated(|_| {}) else { return };
+        let extra = session::service_settings("abliteration", &[], None).unwrap();
+        session::set_default_provider(providers::CHAT, &extra).unwrap();
+        let abl = session::load_settings()["active_connection"].as_str().unwrap().to_owned();
+        session::default_oauth(OAuth::OpenCode).unwrap();
+        let mut draft = Chat::new_in(&home, true);
+        draft.choose_connection(&abl, "abliterated-model-large-v2").unwrap();
+        draft.set_effort("high").unwrap();
+        draft.ensure_session().unwrap();
+        assert_eq!(draft.cfg["connection_id"], abl);
+        assert_eq!(draft.cfg["model"], "abliterated-model-large-v2");
+        assert_eq!(draft.cfg["api_key_env"], "ABLITERATION_API_KEY");
+        assert_eq!(draft.cfg["auth"], "api_key");
+        assert_eq!(session::load_settings()["auth"], "opencode");
+        assert!(draft.choose_connection(&abl, "").is_err());
+        let mut other = Chat::new_loose(Default::default());
+        other.choose_connection(&abl, "").unwrap();
+        let mut settings = session::load_settings();
+        settings["connections"][&abl]["config"]["api_base"] = json!("https://changed.example/v1");
+        session::write_settings(&settings).unwrap();
+        assert!(other.ensure_session().is_err());
+        assert!(other.dir.is_none());
     }
 }

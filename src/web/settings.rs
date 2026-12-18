@@ -118,8 +118,7 @@ fn current(cfg: &Obj) -> Option<&'static str> {
 fn builtin(service: &str) -> Result<(&'static str, Obj)> {
     let mut extra = Obj::new();
     if let Some(p) = OAuth::from_id(service) {
-        extra.insert("auth".into(), json!(p.id()));
-        return Ok((p.provider(), extra));
+        return Ok((p.provider(), session::oauth_settings(p)));
     }
     match service {
         "copilot" => Ok((providers::COPILOT, extra)),

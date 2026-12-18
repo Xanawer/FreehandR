@@ -2824,11 +2824,14 @@ function drawModel() {
   const chip = $("model");
   // what was chosen while the model works shows as what the next message gets
   const next = (view.state ? view.state.pending : view.next) || {};
-  const model = next.model || from.model || "", effort = next.reasoning_effort || from.reasoning_effort;
+  const model = next.connection_model?.model || next.model || from.model || "";
+  const effort = !next.connection_model && (next.reasoning_effort || from.reasoning_effort);
   chip.replaceChildren(modelName(model, modelLabel(model)));
+  if (next.connection_model) chip.prepend("Next: ");
   const offered = effortsFor(model);
   if (effort && offered.length) chip.append(el("span", "effort", effortName(effort, offered)));
-  chip.title = [model, !(next.model || next.reasoning_effort) ? "Model and reasoning effort"
+  const changing = next.connection_model || next.model || next.reasoning_effort;
+  chip.title = [next.connection_model?.name, model, !changing ? "Model and reasoning effort"
     : view.state ? "Set when the model is done, for your next message" : "For the session your message starts",
   view.state?.account || ""].filter(Boolean).join("\n");          // which key and endpoint: asked, not always said
   chip.append(icon("down"));
@@ -2842,6 +2845,7 @@ function hint() {
   const stopping = busy && view.state && view.state.stopping;
   const steer = view.state && view.state.steer;
   const left = stopping ? "Stopping…"
+    : view.state?.pending?.connection_model ? "Switching after this reply · Your draft stays here"
     : busy && touchScreen.matches ? (steer ? "A message sent now steers the model as it works"
       : "A message sent now waits for the model's next step")
     : busy ? (steer ? `Enter steers · ${MOD}Enter queues · Esc stops`
@@ -4186,6 +4190,10 @@ function syncWaiting(state) {
 
 async function send(mode = "steer") {
   if (view.sending) return;                           // prevent duplicate turns on rapid double-Enter
+  if (view.state?.pending?.connection_model) {
+    toast("Wait for the connection switch or stop this reply. Your draft is still here.");
+    return;
+  }
   if (pendingAttachments().length) { toast("Wait for the attached files to finish reading"); return; }
   if (attachmentReads.some((r) => r.key === draftKey() && r.error)) {
     notice("Some attachments could not be added. Remove or reattach the failed files before sending.");
@@ -4535,7 +4543,7 @@ const chooseModel = guard(async (picked) => {
     const fitted = fitEffort(before, effortsFor(picked));
     if (fitted !== before) chooseNext("reasoning_effort", fitted);
     toast(`model: ${picked}, for this new session${effortChange(before, picked)}`);
-  } else if (picked !== modelNow() || view.state.pending?.model) {
+  } else if (picked !== modelNow() || view.state.pending?.model || view.state.pending?.connection_model) {
     setState((await api(at("config"), { key: "model", value: picked })).state);
     toast((view.state.busy ? `model: ${picked}, from your next message` : `model: ${picked}`)
       + (view.state.busy ? "" : effortChange(before, picked)));
@@ -4548,6 +4556,23 @@ const chooseModel = guard(async (picked) => {
 // model (the server's own rule: its saved model, or the provider's default) is activated with the picked model in
 // one request; the server sets only the model on the stored profile, so edits made elsewhere are never overwritten.
 const chooseConnectionModel = guard(async (connection, model) => {
+  if (view.session) {
+    const sid = view.session, context = modelsContext();
+    closeMenus();
+    const timing = view.state.busy ? "The current reply will finish first. " : "";
+    const sure = await confirmDialog(`Switch to ${connection.name}?`,
+      `${model}\n${timing}Your next message will share this chat’s history, including tool results and images, `
+        + "with this connection. Your default for new chats stays the same.", "Switch in this chat");
+    if (!sure || modelsContext() !== context) return;
+    const value = { id: connection.id, model, scope: connection.modelsScope };
+    const reply = await api(at("config"), { key: "connection_model", value });
+    if (sid !== view.session) return;
+    setState(reply.state);
+    rememberModel(model, connection.id);
+    toast(`${reply.state.busy ? "After this reply: " : ""}${connection.name} · ${model}`);
+    input.focus();
+    return;
+  }
   const hasDefault = Boolean(connection.config.model || connection.default_model);
   await api("/api/workbench/connection", { operation: "activate", id: connection.id,
     ...(hasDefault ? {} : { model }) });
@@ -4699,12 +4724,14 @@ function pickModelAndEffort() {
     const grouped = groupOrder.length > 0;
     if (grouped) {
       const heading = el("h3", "model-heading");
-      heading.append(mainName, " · ", el("span", "", "Default"));
+      heading.append(mainName, " · ", el("span", "", view.session ? "This chat" : "Default"));
       list.append(heading);
     }
     if (!view.models) list.append(el("p", "empty", view.modelsError || "Loading models…"));
     shown = ordered(null, available).filter(matches).map((name) => ({ name, connection: null }));
-    if (typed && !shown.length) shown.push({ name: typed, connection: null });
+    const otherMatch = view.session && groupOrder.some((c) => groupData.get(c.id)?.models?.some(
+      (name) => c.name.toLowerCase().includes(q) || matches(name)));
+    if (typed && !shown.length && !otherMatch) shown.push({ name: typed, connection: null });
     // A deliberate custom ID, never an advertised service model, still applies to the default connection.
     let section = "";
     shown.forEach((row, i) => {
@@ -4737,7 +4764,8 @@ function pickModelAndEffort() {
       } else {
         const listed = new Set(data.models);
         if (!listed.size && data.current) listed.add(data.current);
-        group.append(...ordered(connection, listed).filter(matches).map((name) => {
+        const providerMatches = connection.name.toLowerCase().includes(q);
+        group.append(...ordered(connection, listed).filter((name) => providerMatches || matches(name)).map((name) => {
           const index = shown.length;
           shown.push({ name, connection });
           return modelRow(name, listed.has(name), connection, index);
@@ -4836,7 +4864,7 @@ function pickModelAndEffort() {
   if (!touchScreen.matches) search.focus({ preventScroll: true });
   watchMenu(pop, anchor);
   prefetchModels().then(() => { if (pop.isConnected) { draw(); place(); } });
-  if (!view.session) {
+  {
     // The other saved connections' models, one request per connection so a slow one does not hold the others
     // back — the default list's own request included. Only this panel's latest answers are drawn (guarded like
     // prefetchModels is), so an answer arriving after the panel was closed or reopened, or after the context
@@ -4862,11 +4890,11 @@ function pickModelAndEffort() {
         return;
       }
       if (!current()) return;
-      // Every overview item is a real connection (Settings' "Your connections" lists them all, the legacy
-      // "current" profile included); only the active one is already the default list above.
-      const others = (overview.items || []).filter((item) => item.id !== overview.active);
+      // An existing chat may be on a different connection from the default for new chats.
+      const mainId = view.session ? pickerConnection() : overview.active;
+      const others = (overview.items || []).filter((item) => item.id !== mainId);
       if (!others.length) return;                     // one connection: the panel is exactly as before
-      mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || "";
+      mainName = (overview.items || []).find((item) => item.id === mainId)?.name || view.state?.service || "";
       groupOrder = others;
       others.forEach((connection) => {
         // Without credentials its list cannot be fetched — except an OpenAI-compatible service, which lists
@@ -4882,6 +4910,7 @@ function pickModelAndEffort() {
         const own = () => current() && groupData.get(connection.id)?.state === "loading";
         fetchConnectionModels(connection.id).then((got) => {
           if (!own()) return;
+          connection.modelsScope = got.models_scope;
           groupData.set(connection.id, { state: "ready", models: got.models || [], current: got.current,
                                          seq: seq++ });
           draw();                                      // the layout is fixed: answers only fill their group's rows

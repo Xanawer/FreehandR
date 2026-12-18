@@ -117,7 +117,8 @@ pub(super) fn overview() -> Result<Value> {
             "api_base":"http://localhost:1234/v1","auth":"none"}}),
     ];
     for p in OAuth::ALL {
-        let cfg = json!({"provider":p.provider(),"auth":p.id()});
+        let mut cfg = session::oauth_settings(p);
+        cfg.insert("provider".into(), json!(p.provider()));
         presets.push(json!({"id":p.id(),"name":p.label(),"config":cfg,"ready":auth::Store::default().has_oauth(p)}));
     }
     presets.extend(session::services().iter().map(preset));

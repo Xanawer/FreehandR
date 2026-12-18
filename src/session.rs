@@ -27,6 +27,7 @@ or system temporary directory. Adding an image to your transcript lets you inspe
 reply.
 "#;
 pub const PROMPT: &str = include_str!("prompt.md");
+pub(crate) const ABLITERATION_BASE: &str = "https://api.abliteration.ai/v1";
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
 pub const TRASHED_AT: &str = ".trashed-at";
 /// Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
@@ -136,6 +137,17 @@ pub fn services() -> &'static [Service] {
                 Some("https://api.deepseek.com/v1"),
                 Some("deepseek-v4-pro")
             ),
+            Service {
+                auth: Some("api_key"),
+                ..svc!(
+                    "abliteration",
+                    "Abliteration AI",
+                    CHAT,
+                    Some("ABLITERATION_API_KEY"),
+                    Some(ABLITERATION_BASE),
+                    Some("abliterated-model-large-flash-v2")
+                )
+            },
             svc!(
                 "kimi",
                 "Moonshot Kimi",
@@ -586,15 +598,36 @@ pub fn save_setting(key: &str, value: Value) -> Result<(), String> {
     write_settings(&data).map_err(|e| e.to_string())
 }
 
+/// Check the route as well as the ID: a saved profile may have been repointed since a session was created.
+pub(crate) fn profile_id<'a>(cfg: &'a Map<String, Value>, settings: &Map<String, Value>) -> Option<&'a str> {
+    let id = cfg.get("connection_id")?.as_str()?;
+    let profile = settings.get("connections")?.get(id)?.get("config")?.as_object()?;
+    let gateway = cfg.get("gateway").unwrap_or(&Value::Null);
+    (gateway == profile.get("gateway").unwrap_or(&Value::Null)
+        && (truthy(Some(gateway)) || identity(cfg) == identity(profile)))
+    .then_some(id)
+}
+
+/// Old one-off Go sessions had the default gateway's ID. Resolve only their catalog, not write access
+/// to a profile, and only when a single saved profile matches the official subscription route.
+pub(crate) fn catalog_profile_id<'a>(cfg: &'a Map<String, Value>, settings: &'a Map<String, Value>) -> Option<&'a str> {
+    profile_id(cfg, settings).or_else(|| {
+        if OAuth::selected(cfg).ok()? != Some(OAuth::OpenCode) {
+            return None;
+        }
+        let target = identity(cfg);
+        let mut ids = settings.get("connections")?.as_object()?.iter().filter_map(|(id, profile)| {
+            (identity(profile.get("config")?.as_object()?) == target).then_some(id.as_str())
+        });
+        let id = ids.next()?;
+        ids.next().is_none().then_some(id)
+    })
+}
+
 pub fn saved_models(cfg: &Map<String, Value>) -> Option<Vec<String>> {
     let settings = load_settings();
-    let profile = settings.get("connections")?.get(cfg.get("connection_id")?.as_str()?)?;
-    let config = profile.get("config")?.as_object()?;
-    if cfg.get("gateway").unwrap_or(&Value::Null) != config.get("gateway").unwrap_or(&Value::Null)
-        || !truthy(cfg.get("gateway")) && identity(cfg) != identity(config)
-    {
-        return None;
-    }
+    let id = catalog_profile_id(cfg, &settings)?;
+    let profile = &settings["connections"][id];
     let models = profile.get("models")?.as_array().filter(|m| !m.is_empty())?;
     models.iter().map(|m| m.as_str().filter(|m| !m.is_empty()).map(str::to_owned)).collect()
 }
@@ -735,9 +768,22 @@ pub(crate) fn activate(data: &mut Map<String, Value>, cid: &str) {
     data.insert("active_connection".into(), json!(cid));
 }
 
+fn matching_profile(data: &Map<String, Value>, cfg: &Map<String, Value>) -> Option<String> {
+    let profiles = data.get("connections")?.as_object()?;
+    let target = identity(cfg);
+    profiles.iter().find_map(|(id, profile)| {
+        let other = profile.get("config")?.as_object()?;
+        (identity(other) == target).then(|| id.clone())
+    })
+}
+
 /// Make *name* the provider of new sessions (with preset keys like api_base / api_key_env / model). Earlier
 /// connections stay as profiles; the provider settings removed from the flat settings are returned for a notice.
 pub fn set_default_provider(name: &str, extra: &Map<String, Value>) -> Result<Vec<String>, String> {
+    save_provider(name, extra, true)
+}
+
+pub(crate) fn save_provider(name: &str, extra: &Map<String, Value>, make_default: bool) -> Result<Vec<String>, String> {
     let _lock = settings_lock().map_err(|e| e.to_string())?;
     let mut data = read_settings()?;
     materialize(&mut data)?;
@@ -758,23 +804,20 @@ pub fn set_default_provider(name: &str, extra: &Map<String, Value>) -> Result<Ve
     } else {
         vec![]
     };
-    let found = data["connections"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .find(|(_, p)| {
-            p.get("config").and_then(Value::as_object).map(|c| identity(c) == identity(&config)).unwrap_or(false)
-        })
-        .map(|(cid, _)| cid.clone());
-    let cid = match found {
+    let cid = match matching_profile(&data, &config) {
         Some(c) => c,
         None => {
+            if data["connections"].as_object().is_some_and(|p| p.len() >= 100) {
+                return Err("At most 100 connections may be saved.".into());
+            }
             let cid = uuid_hex(12);
             data["connections"][&cid] = json!({"name": connection_label(&config), "config": config});
             cid
         }
     };
-    activate(&mut data, &cid);
+    if make_default {
+        activate(&mut data, &cid);
+    }
     write_settings(&data).map_err(|e| e.to_string())?;
     Ok(dropped)
 }
@@ -784,8 +827,22 @@ fn uuid_hex(n: usize) -> String {
 }
 
 pub(crate) fn default_oauth(p: OAuth) -> Result<(), String> {
-    let extra = Map::from_iter([("auth".into(), json!(p.id()))]);
-    set_default_provider(p.provider(), &extra).map(|_| ())
+    save_oauth_profile(p, true)
+}
+
+pub(crate) fn save_oauth_profile(p: OAuth, make_default: bool) -> Result<(), String> {
+    save_provider(p.provider(), &oauth_settings(p), make_default).map(|_| ())
+}
+
+pub(crate) fn oauth_settings(p: OAuth) -> Map<String, Value> {
+    let mut extra = Map::from_iter([("auth".into(), json!(p.id()))]);
+    if let Some(base) = p.api_base() {
+        extra.insert("api_base".into(), json!(base));
+    }
+    if let Some(model) = p.default_model() {
+        extra.insert("model".into(), json!(model));
+    }
+    extra
 }
 
 /// Why a session with this config has nothing to sign its requests with, in words for the person. None when it has,
@@ -1062,14 +1119,37 @@ pub(crate) fn config_from_settings(
     overrides: &Map<String, Value>,
     settings: &Map<String, Value>,
 ) -> Map<String, Value> {
-    // A one-shot subscription choice never inherits a saved proxy, key, deployment or request payload.
-    if let Some(p) = overrides.get("provider").and_then(Value::as_str).and_then(OAuth::from_id) {
-        let mut overrides = overrides.clone();
-        overrides.insert("provider".into(), json!(p.provider()));
-        overrides.insert("auth".into(), json!(p.id()));
+    // Resolve a one-shot service against its own saved profile, never the active connection's key or gateway.
+    let preset = overrides.get("provider").and_then(Value::as_str).and_then(|id| {
+        if id == "abliteration" {
+            return Some((CHAT, service_settings(id, &[], None).ok()?));
+        }
+        OAuth::from_id(id).map(|p| (p.provider(), oauth_settings(p)))
+    });
+    if let Some((provider, mut profile)) = preset {
+        profile.insert("provider".into(), json!(provider));
         let mut settings = settings.clone();
-        for key in connection_settings() {
-            settings.remove(key);
+        if let Some(id) = matching_profile(&settings, &profile) {
+            activate(&mut settings, &id);
+        } else {
+            for key in connection_settings() {
+                settings.remove(key);
+            }
+            settings.remove("active_connection");
+            settings.extend(profile.clone());
+        }
+        let mut overrides = overrides.clone();
+        overrides.remove("provider");
+        // A preset's credential is valid only on its own service, even with extra command-line flags.
+        for key in ["api_base", "api_key_env", "auth", "gateway"] {
+            if let Some(value) = profile.get(key) {
+                overrides.insert(key.into(), value.clone());
+            }
+        }
+        if !truthy(settings.get("model")) {
+            if let Some(model) = profile.get("model") {
+                settings.insert("model".into(), model.clone());
+            }
         }
         return config_from_settings(cwd, interactive, &overrides, &settings);
     }
@@ -1177,9 +1257,21 @@ pub(crate) fn create_for(
     cwd: Option<&Path>,
     interactive: bool,
     overrides: &Map<String, Value>,
+    project: bool,
+    web: bool,
+    worktree: Option<(&Path, &str, &str)>,
+) -> std::io::Result<PathBuf> {
+    create_with_settings(cwd, interactive, overrides, project, web, worktree, &load_settings())
+}
+
+pub(crate) fn create_with_settings(
+    cwd: Option<&Path>,
+    interactive: bool,
+    overrides: &Map<String, Value>,
     mut project: bool,
     web: bool,
     worktree: Option<(&Path, &str, &str)>,
+    settings: &Map<String, Value>,
 ) -> std::io::Result<PathBuf> {
     let sid = format!("{}-{}", util::strftime_local("%Y%m%d-%H%M%S"), uuid_hex(6));
     let d = sessions_dir().join(&sid);
@@ -1199,7 +1291,7 @@ pub(crate) fn create_for(
         d.join("prompt.md"),
         format!("{PROMPT}{display}{}", if interactive { INTERACTIVE_NOTE } else { "" }),
     )?;
-    let mut config = new_config(&cwd, interactive, overrides);
+    let mut config = config_from_settings(&cwd, interactive, overrides, settings);
     // Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     // project skills out of the context.
     if !config.contains_key("project_instructions") {
@@ -2410,6 +2502,73 @@ mod tests {
     }
 
     #[test]
+    fn catalog_abliteration_preset_and_one_off_do_not_inherit_the_default_gateway() {
+        with_home(|cwd| {
+            let svc = service("abliteration").expect("Abliteration must be a built-in service");
+            assert_eq!(svc.provider, CHAT);
+            assert_eq!(svc.api_key_env, Some("ABLITERATION_API_KEY"));
+            assert!(crate::cli::KEY_SERVICES.iter().any(|s| s.0 == svc.name && Some(s.3) == svc.api_key_env));
+            let gateway = json!({"gateway":{"api_base":"https://proxy.example/v1"},"request_extra":{"other":1}});
+            set_default_provider(RESPONSES, gateway.as_object().unwrap()).unwrap();
+            let settings = load_settings();
+            let cfg = new_config(cwd, true, json!({"provider":"abliteration"}).as_object().unwrap());
+            assert_eq!(cfg["api_base"], "https://api.abliteration.ai/v1");
+            assert_eq!(cfg["provider"], CHAT);
+            assert_eq!(cfg["auth"], "api_key");
+            assert_eq!(cfg["api_key_env"], "ABLITERATION_API_KEY");
+            assert_eq!(cfg["model"], "abliterated-model-large-flash-v2");
+            assert!(cfg["gateway"].is_null());
+            assert!(!cfg.contains_key("request_extra"));
+            assert_eq!(load_settings(), settings);
+        });
+    }
+
+    #[test]
+    fn catalog_one_off_uses_saved_models_and_limits_without_switching_the_active_profile() {
+        with_home(|cwd| {
+            let extra = service_settings("abliteration", &[], None).unwrap();
+            save_provider(CHAT, &extra, false).unwrap();
+            save_oauth_profile(OAuth::OpenCode, false).unwrap();
+            let mut settings = load_settings();
+            for profile in settings["connections"].as_object_mut().unwrap().values_mut() {
+                if profile["config"]["provider"] == CHAT {
+                    profile["models"] = json!(["shared-model"]);
+                    profile["config"]["model_options"] = json!({"shared-model":{"context_window":123456}});
+                }
+            }
+            write_settings(&settings).unwrap();
+            for (id, auth) in [("opencode", "opencode"), ("abliteration", "api_key")] {
+                let opts = json!({"provider":id, "model":"shared-model"});
+                let cfg = new_config(cwd, true, opts.as_object().unwrap());
+                assert_eq!(cfg["auth"], auth);
+                assert_eq!(cfg["context_window"], 123456);
+                assert_ne!(cfg["connection_id"], settings["active_connection"]);
+                assert_eq!(saved_models(&cfg).unwrap(), ["shared-model"]);
+            }
+            assert_eq!(load_settings(), settings);
+        });
+    }
+
+    #[test]
+    fn catalog_legacy_opencode_session_finds_its_list_but_cannot_change_the_gateway() {
+        with_home(|cwd| {
+            set_default_provider(RESPONSES, &crate::models::proxy_preset()).unwrap();
+            save_oauth_profile(OAuth::OpenCode, false).unwrap();
+            let mut settings = load_settings();
+            let opts = json!({"provider":"opencode"});
+            let mut cfg = new_config(cwd, true, opts.as_object().unwrap());
+            let go = cfg["connection_id"].as_str().unwrap();
+            settings["connections"][go]["models"] = json!(["go-only"]);
+            write_settings(&settings).unwrap();
+            cfg.insert("connection_id".into(), settings["active_connection"].clone());
+            assert_eq!(saved_models(&cfg).unwrap(), ["go-only"]);
+            assert!(!matches_active_connection(&cfg, &settings));
+            cfg.insert("api_base".into(), json!("https://other.example/v1"));
+            assert!(saved_models(&cfg).is_none());
+        });
+    }
+
+    #[test]
     fn oauth_profiles_and_one_off_selection_are_distinct_from_keys_and_gateways() {
         with_home(|cwd| {
             let extra = Map::from_iter([
@@ -2424,8 +2583,10 @@ mod tests {
                 let cfg = new_config(cwd, false, &overrides);
                 assert_eq!(OAuth::selected(&cfg).unwrap(), Some(p));
                 assert_eq!(cfg["provider"], p.provider());
-                assert_eq!(cfg["model"], default_model(p.provider()));
-                assert_eq!(cfg["api_base"], providers::defaults(p.provider()).0);
+                let model = p.default_model().map_or_else(|| default_model(p.provider()), |m| json!(m));
+                let base = p.api_base().unwrap_or(providers::defaults(p.provider()).0);
+                assert_eq!(cfg["model"], model);
+                assert_eq!(cfg["api_base"], base);
                 assert!(cfg["gateway"].is_null());
                 assert_eq!(load_settings(), gateway);
             }
