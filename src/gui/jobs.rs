@@ -1,7 +1,7 @@
-//! Work the window starts and does not wait for: the program's own `login`, `logout`, `status` and `models`
+//! Work the window starts and does not wait for: the program's own `login`, `logout` and `status`
 //! commands, run as a child process in a thread.
 //!
-//! Running the command line keeps one implementation of sign-in and model discovery. An API key is written to the
+//! Running the command line keeps one implementation of sign-in. An API key is written to the
 //! child's standard input (its `login` reads a line when stdin is not a terminal): it is never in a command line,
 //! an environment variable or a log.
 
@@ -83,25 +83,9 @@ fn run_self(args: &[String], input: Option<String>) -> Output {
     }
 }
 
-/// Model IDs from what `freehand models` prints: "slug" or "slug  (Display name)" per line.
-pub fn parse_models(stdout: &str) -> Vec<String> {
-    stdout
-        .lines()
-        .map(|l| l.split("  (").next().unwrap_or("").trim())
-        .filter(|l| !l.is_empty() && !l.contains(' '))
-        .map(str::to_string)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn model_lists_are_parsed() {
-        let out = "gpt-6.1-sol  (GPT-6.1 Sol)\nclaude-opus-5-5\n\nnot a model line\n";
-        assert_eq!(parse_models(out), vec!["gpt-6.1-sol".to_string(), "claude-opus-5-5".to_string()]);
-    }
 
     #[test]
     fn output_text_prefers_the_error_of_a_failure() {

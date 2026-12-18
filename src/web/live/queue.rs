@@ -84,6 +84,9 @@ impl Conversation {
             return Err(Error::missing());
         }
         let before = v.seq;
+        if v.pending.contains_key("connection_model") {
+            return Err(Error::refused("Wait for the connection switch before sending your next message."));
+        }
         let Some(session) = v.session.as_mut() else {
             let mut stored = vec![];
             for (name, raw) in &images {

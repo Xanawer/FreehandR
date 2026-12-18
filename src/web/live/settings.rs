@@ -5,7 +5,8 @@ fn change(session: &mut Session, key: &str, value: &Value) -> std::result::Resul
     let agent = &mut session.agent;
     let dir = agent.h.clone();
     match key {
-        "model" => chat::switch_model(agent, &dir, value.as_str().unwrap_or("")),
+        "connection_model" => chat::connection::Target::from_picker(value)?.apply(agent),
+        "model" => chat::change_model(agent, &dir, value.as_str().unwrap_or(""), false),
         "reasoning_effort" => chat::set_effort(agent, &dir, value.as_str().unwrap_or("")),
         _ => chat::set_option(agent, key, value.clone()),
     }
@@ -14,9 +15,11 @@ fn change(session: &mut Session, key: &str, value: &Value) -> std::result::Resul
 impl Conversation {
     pub(super) fn apply_pending(&self, v: &mut Inner, session: &mut Session) -> Option<String> {
         let mut pending = std::mem::take(&mut v.pending);
-        if let Some(model) = pending.remove("model") {
-            if let Err(e) = change(session, "model", &model) {
-                return Some(e);
+        for key in ["connection_model", "model"] {
+            if let Some(model) = pending.remove(key) {
+                if let Err(e) = change(session, key, &model) {
+                    return Some(e);
+                }
             }
         }
         for (key, mut value) in pending {
@@ -33,7 +36,24 @@ impl Conversation {
     pub fn configure(&self, key: &str, value: &Value) -> Result<Value> {
         let mut v = self.inner.lock().unwrap();
         match key {
+            "connection_model" => {
+                if v.session.is_none() {
+                    let target = chat::connection::Target::from_picker(value).map_err(Error::refused)?;
+                    // Keep only the service and model the person approved. Recheck the route at idle.
+                    v.pending.remove("model");
+                    v.pending.remove("reasoning_effort");
+                    v.pending.insert(
+                        key.into(),
+                        json!({"id":target.id,"scope":target.scope,
+                        "model":target.model,"name":target.name,"host":target.host}),
+                    );
+                    return Ok(self.state_of(&v));
+                }
+            }
             "reasoning_effort" => {
+                if v.pending.contains_key("connection_model") {
+                    return Err(Error::refused("Set reasoning effort after the connection changes."));
+                }
                 let model = v.pending.get("model").or_else(|| v.cfg.get("model")).and_then(Value::as_str);
                 let offered = session::model_efforts(&v.cfg, model);
                 if !value.as_str().is_some_and(|s| offered.contains(&s)) {
@@ -51,7 +71,13 @@ impl Conversation {
                 }
             }
             "compaction" => compaction::validate(Some(value)).map_err(Error::refused)?,
-            "model" if value.as_str().is_some_and(|s| !s.is_empty()) => {}
+            "model" if value.as_str().is_some_and(|s| !s.is_empty()) => {
+                v.pending.remove("connection_model");
+                if v.session.is_none() && v.cfg.get("model") == Some(value) {
+                    v.pending.remove("model");
+                    return Ok(self.state_of(&v));
+                }
+            }
             _ => return Err(Error::refused(format!("{key} cannot be set here."))),
         }
         if let Some(mut session) = v.session.take() {

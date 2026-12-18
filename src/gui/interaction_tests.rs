@@ -681,7 +681,7 @@ fn a_desktop_chat_cannot_set_a_default_for_a_different_connection() {
     let current = session::load_settings();
     let mut prefs = model_preferences::ModelPreferences::load();
     assert!(!prefs.picker(&app.model_source(), &old).can_set_default);
-    assert!(prefs.set_default(&old, "not-for-this-connection").is_err());
+    assert!(prefs.set_default(&old, "not-for-this-connection", false).is_err());
     assert_eq!(session::load_settings(), current);
     app.new_conversation(None, &ctx);
     assert!(app.model_preferences.picker(&app.model_source(), &app.chat().cfg).can_set_default);
@@ -732,4 +732,132 @@ fn token_savings_proof_is_private_until_clicked() {
         }
         assert_eq!(visible(&out, original), private);
     }
+}
+
+#[test]
+fn catalog_desktop_distinguishes_chat_services_and_shows_the_saved_models() {
+    let Some((_ctx, mut app)) = test_app() else { return };
+    let settings = json!({"provider":"openai-chat", "api_base":"https://one.example/v1", "auth":"api_key",
+    "active_connection":"one", "connections":{
+        "one":{"name":"One", "config":{"provider":"openai-chat","api_base":"https://one.example/v1",
+            "auth":"api_key"}, "models":["one-only"]},
+        "two":{"name":"Two", "config":{"provider":"openai-chat","api_base":"https://two.example/v1",
+            "auth":"api_key"}, "models":["two-only"]}
+    }});
+    session::write_settings(settings.as_object().unwrap()).unwrap();
+    app.open[0].chat = Chat::new_loose(Default::default());
+    let source = app.model_source();
+    app.open[0].chat.cfg.insert("api_base".into(), json!("https://two.example/v1"));
+    app.open[0].chat.cfg.insert("connection_id".into(), json!("two"));
+    assert_ne!(source, app.model_source());
+    let second = app.model_source();
+    app.models_for(&second, false);
+    assert_eq!(app.models[&second].models, ["two-only"]);
+    assert!(!app.models[&second].loading, "a saved catalog needs no network");
+}
+
+fn catalog_frame(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
+    frame(ctx, 820., events, |ui| {
+        ui.add_space(480.);
+        ui.set_width(700.);
+        let source = app.model_source();
+        let o = &mut app.open[app.current];
+        let prefs = app.model_preferences.picker(&source, &o.chat.cfg);
+        let mut actions = vec![];
+        view::composer(ui, &o.chat, &mut o.draft, false, &ModelList::default(), prefs, &mut actions);
+        app.act(actions, ctx);
+    })
+}
+
+#[test]
+fn catalog_picker_switches_profiles_without_changing_the_default_or_losing_a_draft() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    let extra = session::service_settings("abliteration", &[], None).unwrap();
+    session::set_default_provider(crate::runtime::providers::CHAT, &extra).unwrap();
+    session::save_oauth_profile(auth::oauth::OAuth::OpenCode, false).unwrap();
+    let mut settings = session::load_settings();
+    let profiles = settings["connections"].as_object_mut().unwrap();
+    let go = profiles.iter().find(|(_, p)| p["config"]["auth"] == "opencode").unwrap().0.clone();
+    profiles.get_mut(&go).unwrap()["models"] = json!(["deepseek-v4.1-flash", "glm-5.3"]);
+    session::write_settings(&settings).unwrap();
+    app.new_conversation(None, &ctx);
+    app.open[app.current].draft.text = "Unsent".into();
+    let mut draw = |events| catalog_frame(&ctx, &mut app, events);
+    for label in [
+        models::label("abliterated-model-large-flash-v2"),
+        "Abliteration AI  ·  Switch connection  ›".into(),
+        "OpenCode Go  ·  2 saved".into(),
+    ] {
+        draw(vec![]); // Allow an above-composer popup to settle after its sizing pass.
+        let center = text(&draw(vec![]), &label).center();
+        draw(vec![Event::PointerMoved(center)]);
+        draw(pointer(center, true));
+        draw(pointer(center, false));
+    }
+    assert_eq!(app.chat().cfg["connection_id"], go);
+    assert_eq!(app.chat().cfg["auth"], "opencode");
+    assert_eq!(app.open[app.current].draft.text, "Unsent");
+    app.act(vec![Action::Model("glm-5.3".into()), Action::WorkIn(Some(auth::home()))], &ctx);
+    assert_eq!(app.chat().model(), "glm-5.3");
+    assert_eq!(app.chat().cfg["connection_id"], go);
+    assert_eq!(settings, session::load_settings());
+}
+
+#[test]
+fn catalog_preserves_cli_proxy_favorites_without_sharing_with_other_services() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    session::set_default_provider(crate::runtime::providers::RESPONSES, &crate::models::proxy_preset()).unwrap();
+    session::save_setting("app_model_favorites", json!({"cliproxy":["proxy-star"]})).unwrap();
+    app.new_conversation(None, &ctx);
+    assert_eq!(app.model_preferences.picker(&app.model_source(), &app.chat().cfg).favorites, ["proxy-star"]);
+    app.act(vec![Action::FavoriteModel("proxy-star".into(), false)], &ctx);
+    assert!(app.model_preferences.picker(&app.model_source(), &app.chat().cfg).favorites.is_empty());
+    session::default_oauth(auth::oauth::OAuth::OpenCode).unwrap();
+    app.new_conversation(None, &ctx);
+    assert!(app.model_preferences.picker(&app.model_source(), &app.chat().cfg).favorites.is_empty());
+}
+
+#[test]
+fn ongoing_chat_search_asks_before_switching_and_keeps_the_draft() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    let extra = session::service_settings("abliteration", &[], None).unwrap();
+    session::set_default_provider(crate::runtime::providers::CHAT, &extra).unwrap();
+    session::save_oauth_profile(auth::oauth::OAuth::OpenCode, false).unwrap();
+    let dir = session::create(None, true, &Default::default(), false).unwrap();
+    app.show_session(&dir);
+    app.open[app.current].draft.text = "Stays here".into();
+    let settings = session::load_settings();
+    session::remember_models(&[("deepseek-v4.1-flash".into(), "DeepSeek V4.1 Flash 1214".into(), Some(1000000))])
+        .unwrap();
+    app.model_preferences = model_preferences::ModelPreferences::load();
+    let mut draw = |events| catalog_frame(&ctx, &mut app, events);
+    for label in [models::label("abliterated-model-large-flash-v2"), "Search models or connections".into()] {
+        draw(vec![]); // Allow an above-composer popup to settle after its sizing pass.
+        let center = text(&draw(vec![]), &label).center();
+        draw(vec![Event::PointerMoved(center)]);
+        draw(pointer(center, true));
+        draw(pointer(center, false));
+    }
+    draw(vec![Event::Text("1214".into())]);
+    let result = "OpenCode Go · DeepSeek V4.1 Flash 1214";
+    let row = text(&draw(vec![]), result).center();
+    draw(vec![Event::PointerMoved(row)]);
+    draw(pointer(row, true));
+    draw(pointer(row, false));
+    assert_eq!(app.chat().dir.as_ref(), Some(&dir));
+    assert_eq!(app.chat().cfg["auth"], "api_key");
+    let mut dialog = |events| frame(&ctx, 820., events, |ui| app.dialogs(ui, &theme::palette(true)));
+    dialog(vec![]);
+    let switch = text(&dialog(vec![]), "Switch in this chat").center();
+    dialog(vec![Event::PointerMoved(switch)]);
+    dialog(pointer(switch, true));
+    dialog(pointer(switch, false));
+    assert_eq!(app.chat().dir.as_ref(), Some(&dir));
+    assert_eq!(app.chat().cfg["auth"], "opencode");
+    assert_eq!(app.chat().model(), "deepseek-v4.1-flash");
+    assert_eq!(app.open[app.current].draft.text, "Stays here");
+    let reopened = Chat::open(&dir).unwrap();
+    assert_eq!(reopened.cfg["auth"], "opencode");
+    assert!(reopened.cfg["api_key_env"].is_null());
+    assert_eq!(settings, session::load_settings());
 }

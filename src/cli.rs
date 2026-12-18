@@ -28,6 +28,9 @@ pub const UNTRUSTED_HEADLESS: &str =
     "This folder is not trusted, so its AGENTS.md and project skills are left out. To \
 load them, run `freehand` here once and trust the folder.";
 
+const PROVIDER_CHOICES: [&str; 9] =
+    [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude", "claude-code", "opencode", "abliteration"];
+
 /// `freehand login <service>` saves an API key under the variable the provider reads it from.
 pub const KEY_SERVICES: &[(&str, &str, &str, &str)] = &[
     ("openai", "OpenAI", RESPONSES, "OPENAI_API_KEY"),
@@ -35,6 +38,7 @@ pub const KEY_SERVICES: &[(&str, &str, &str, &str)] = &[
     ("openrouter", "OpenRouter", CHAT, "OPENROUTER_API_KEY"),
     ("gemini", "Google Gemini", CHAT, "GEMINI_API_KEY"),
     ("deepseek", "DeepSeek", CHAT, "DEEPSEEK_API_KEY"),
+    ("abliteration", "Abliteration AI", CHAT, "ABLITERATION_API_KEY"),
     ("kimi", "Moonshot Kimi", CHAT, "MOONSHOT_API_KEY"),
     ("kimi-cn", "Moonshot Kimi (CN)", CHAT, "MOONSHOT_API_KEY"),
     ("qwen", "Alibaba Qwen", CHAT, "DASHSCOPE_API_KEY"),
@@ -80,7 +84,7 @@ pub struct Cli {
     #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(crate::modelmetadata::LEVELS.iter().copied()))]
     pub effort: Option<String>,
     /// model API: OpenAI Responses (default), Anthropic, Chat Completions, Copilot, or OAuth
-    #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude", "claude-code"])]
+    #[arg(long, value_parser = PROVIDER_CHOICES)]
     pub provider: Option<String>,
     /// API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat
     #[arg(long)]
@@ -100,13 +104,14 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Sign in with ChatGPT, Codex, Claude, Claude Code or Copilot, or save a service API key
+    /// Sign in with ChatGPT, Codex, Claude, Claude Code, OpenCode Go or Copilot, or save a service API key
     Login {
-        /// chatgpt, codex, claude, claude-code or copilot to sign in; openai or anthropic for keys; cliproxy for a pool
+        /// chatgpt, codex, claude, claude-code, opencode or copilot to sign in; openai or anthropic for keys;
+        /// cliproxy for a pool
         #[arg(default_value = "chatgpt")]
         service: String,
         /// OAuth provider instead of a service name (openai = codex, anthropic = claude)
-        #[arg(long, value_parser = ["openai", "codex", "anthropic", "claude", "claude-code"],
+        #[arg(long, value_parser = ["openai", "codex", "anthropic", "claude", "claude-code", "opencode"],
               conflicts_with_all = ["service", "key_env"])]
         provider: Option<String>,
         /// save a key under this variable's name instead, for a gateway or another service that config.json names
@@ -141,7 +146,7 @@ pub enum Cmd {
         #[arg(long)]
         allow_plaintext: bool,
     },
-    /// revoke ChatGPT sign-in or remove a saved login (codex, claude, claude-code, copilot) or API key
+    /// revoke ChatGPT sign-in or remove a saved login (codex, claude, claude-code, opencode, copilot) or API key
     Logout {
         #[arg(default_value = "chatgpt")]
         service: String,
@@ -154,7 +159,7 @@ pub enum Cmd {
     /// list the models you can use
     Models {
         /// default: the provider of new sessions
-        #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude", "claude-code"])]
+        #[arg(long, value_parser = PROVIDER_CHOICES)]
         provider: Option<String>,
         /// refresh model capabilities and pricing from the catalog
         #[arg(long)]
@@ -849,6 +854,9 @@ pub(crate) fn save_key(
         said.push(format!("New sessions use {label}{note}"));
         return Ok((said, false));
     }
+    if service == "abliteration" && !same_service {
+        session::save_provider(provider, &extra, false)?;
+    }
     Ok((said, !same_service))
 }
 
@@ -948,7 +956,7 @@ fn cmd_login(
     };
     if target.is_none() && service != "chatgpt" {
         eprintln!(
-            "Unknown service '{service}'. Try chatgpt, codex, claude, claude-code, cliproxy, copilot, \
+            "Unknown service '{service}'. Try chatgpt, codex, claude, claude-code, opencode, cliproxy, copilot, \
                 vertex, vertex-claude, {}.",
             KEY_SERVICES.iter().map(|s| s.0).collect::<Vec<_>>().join(", ")
         );
@@ -1085,6 +1093,13 @@ fn login_oauth(p: OAuth, default: bool, no_browser: bool, port: u16) -> Result<(
             eprintln!("Checking Claude Code. If a browser opens, finish signing in there.");
         }
         auth::claude_code::login(!manual, &|| false).map_err(|e| e.to_string())?;
+    } else if p == OAuth::OpenCode {
+        let login = p.begin(port, true).map_err(|e| e.to_string())?;
+        eprintln!("Open this link to sign in with {} and approve it in your browser:\n{}", p.label(), login.url);
+        if !manual {
+            auth::open_browser(&login.url);
+        }
+        login.finish(&store, None, &|| false).map_err(|e| e.to_string())?;
     } else {
         let login = p.begin(port, manual).map_err(|e| e.to_string())?;
         let input = if manual {
@@ -1111,6 +1126,9 @@ fn login_oauth(p: OAuth, default: bool, no_browser: bool, port: u16) -> Result<(
         session::default_oauth(p)?;
         println!("New sessions use {}.", p.label());
     } else {
+        if p == OAuth::OpenCode {
+            session::save_oauth_profile(p, false)?;
+        }
         println!("Use `freehand --provider {}` for a new session, or sign in with --default.", p.id());
     }
     Ok(())
@@ -1382,6 +1400,15 @@ fn cmd_models(provider: Option<String>) -> i32 {
         .or(provider)
         .or_else(|| settings.get("provider").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_else(|| RESPONSES.into());
+    if name == "abliteration" {
+        let extra = session::service_settings(&name, &[], None).expect("built-in service");
+        let env = extra["api_key_env"].as_str().unwrap();
+        let Some(key) = providers::api_key(env) else {
+            eprintln!("No Abliteration AI key. Run `freehand login abliteration` or set {env}.");
+            return 1;
+        };
+        return print_models(crate::models::query(CHAT, &key, extra["api_base"].as_str().unwrap(), true));
+    }
     if let Some(p) = OAuth::from_id(&name) {
         return print_models(crate::models::oauth_models(p));
     }

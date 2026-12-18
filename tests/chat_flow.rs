@@ -702,3 +702,26 @@ fn desktop_draft_or_pending_attachment_stops_a_question_before_it_starts() {
     }
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn ongoing_chat_changes_model_after_the_reply_and_keeps_the_session() {
+    chat_home(test_home!());
+    let fake = serve(vec![responses_text("first reply"), responses_text("second reply")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("first message", nothing()).unwrap();
+    let dir = chat.dir.clone().unwrap();
+    let defaults = freehand::session::load_settings();
+    chat.set_model("next-model").unwrap();
+    assert_eq!(chat.model(), "gpt-6.1-sol");
+    wait(&mut chat);
+    assert_eq!(chat.model(), "next-model");
+    chat.send("continue", nothing()).unwrap();
+    wait(&mut chat);
+    let req = fake.requests.lock().unwrap();
+    assert_eq!(req[0].body["model"], "gpt-6.1-sol");
+    assert_eq!(req[1].body["model"], "next-model");
+    assert!(req[1].body["input"].to_string().contains("first reply"));
+    assert_eq!(chat.dir.as_ref(), Some(&dir));
+    assert_eq!(Chat::open(&dir).unwrap().model(), "next-model");
+    assert_eq!(freehand::session::load_settings(), defaults);
+}

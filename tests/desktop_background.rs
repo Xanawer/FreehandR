@@ -100,3 +100,51 @@ fn close_does_not_cancel_or_resend_a_background_turn() {
     });
     assert_eq!(reopened.conv.last_reply(), Some("Local turn."));
 }
+
+#[test]
+fn ongoing_chat_remembers_a_background_model_change_after_the_window_closes() {
+    let Some(home) = isolated(|cmd| {
+        cmd.env("FREEHAND_WEB_BUILD", "test-native-switch");
+    }) else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let fake = serve(vec![
+        responses_call("switch", "touch waiting; for i in {1..200}; do test -e resume && break; sleep .05; done"),
+        responses_text("First answer."),
+        responses_text("Second answer."),
+    ]);
+    let cfg =
+        json!({"session_titles":"off","model":"first","api_base":format!("{}/v1",fake.base),"api_key_env":KEY_ENV});
+    util::write_json(&home.join("config.json"), &cfg).unwrap();
+    let server = Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["web", "--background"])
+        .env("FREEHAND_WEB_IDLE_S", "3")
+        .output()
+        .unwrap();
+    assert!(server.status.success());
+    let mut chat = Chat::new_in(work.path(), true);
+    chat.send_desktop(&Draft::plain("start"), Arc::new(|| {}), true).unwrap();
+    until(|| work.path().join("waiting").exists());
+    let dir = chat.dir.clone().unwrap();
+    chat.set_model("second").unwrap();
+    drop(chat);
+    std::fs::write(work.path().join("resume"), "").unwrap();
+    until(|| util::read_json(&dir.join(".state/workbench.json")).is_ok_and(|v| v["outcome"] == "replied"));
+    let mut reopened = Chat::open_desktop(&dir, Arc::new(|| {})).unwrap();
+    until(|| {
+        reopened.poll();
+        !reopened.busy()
+    });
+    assert_eq!(reopened.model(), "second");
+    reopened.send_desktop(&Draft::plain("continue"), Arc::new(|| {}), true).unwrap();
+    until(|| {
+        reopened.poll();
+        !reopened.busy()
+    });
+    assert_eq!(reopened.conv.last_reply(), Some("Second answer."));
+    let req = fake.requests.lock().unwrap();
+    assert_eq!(req[1].body["model"], "first");
+    assert_eq!(req[2].body["model"], "second");
+    assert_eq!(session::load_settings()["model"], "first");
+}

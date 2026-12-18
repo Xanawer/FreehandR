@@ -3,7 +3,6 @@
 
 use super::icons;
 use super::model_preferences::PickerPreferences;
-use super::models;
 use super::theme::{self, Palette};
 use super::{md, media};
 use crate::chat::Chat;
@@ -29,6 +28,7 @@ pub enum Action {
     Attach,
     Stop,
     Model(String),
+    Connection(String, String),
     FavoriteModel(String, bool),
     DefaultModel(String),
     Effort(String),
@@ -787,7 +787,7 @@ pub fn composer(
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let empty = draft.is_empty() || loading;
-                    let stop = busy && empty;
+                    let stop = busy && (empty || chat.pending_model().is_some());
                     if send_button(ui, stop, empty && !busy, &p) {
                         if stop {
                             actions.push(Action::Stop);
@@ -804,6 +804,8 @@ pub fn composer(
         });
     let hint = if question.is_some() {
         "Tab or → accepts · Esc dismisses"
+    } else if chat.pending_model().is_some() {
+        "Switching after this reply · Esc stops · Your draft stays here"
     } else if busy {
         "Enter sends for the next step · Esc stops · Shift+Enter new line"
     } else {
@@ -880,13 +882,18 @@ fn model_chip(
 ) {
     let model = chat.model();
     let effort = chat.effort();
-    let name = models::label(&model);
+    let name = if let Some(next) = chat.pending_model() {
+        format!("Next: {}", crate::modelicons::label(next))
+    } else {
+        prefs.label(&model)
+    };
     let name_g = ui.fonts_mut(|f| f.layout_no_wrap(name, theme::font(12.5), p.ink));
-    let effort_g = ui.fonts_mut(|f| f.layout_no_wrap(effort_label(&effort), theme::font(12.5), p.muted));
-    let logo = icons::model(&model, 14.0, p.ink);
+    let effort = if chat.pending_model().is_some() { String::new() } else { effort_label(&effort) };
+    let effort_g = ui.fonts_mut(|f| f.layout_no_wrap(effort, theme::font(12.5), p.muted));
+    let logo = icons::model(chat.pending_model().unwrap_or(&model), 14.0, p.ink);
     let w = 9.0 + logo.as_ref().map_or(0.0, |_| 20.0) + name_g.size().x + 5.0 + effort_g.size().x + 5.0 + 14.0 + 9.0;
     let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::click());
-    let hot = r.hovered() && !busy;
+    let hot = r.hovered();
     if hot {
         ui.painter().rect_filled(rect, 7.0, p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -904,15 +911,13 @@ fn model_chip(
     ui.painter().galley(egui::pos2(x, cy - eh / 2.0), effort_g, p.muted);
     x += ew + 5.0;
     icons::paint(ui, Rect::from_center_size(egui::pos2(x + 7.0, cy), egui::vec2(14.0, 14.0)), "down", 14.0, p.faint);
-    let r = r.on_hover_text(if busy { "Change the model when the model is not working" } else { model.as_str() });
-    if busy {
-        return;
-    }
+    let tip = prefs.current.map_or_else(|| model.clone(), |c| format!("{} · {model}", c.name));
+    let r = r.on_hover_text(if busy { format!("Now: {tip}. Pick a model for the next turn.") } else { tip });
     menu(&r, p)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .align(egui::RectAlign::TOP_END)
         .gap(6.0)
-        .width(340.0)
+        .width(392.0)
         .show(|ui| models_panel(ui, chat, models, prefs, actions, p));
 }
 
@@ -1022,7 +1027,7 @@ fn listed_models<'a>(catalog: &'a [String], model: &'a str, prefs: PickerPrefere
         .chain(catalog.iter().map(String::as_str))
         .filter(|m| !m.is_empty() && seen.insert(*m))
         .filter(|m| {
-            query.is_empty() || m.to_lowercase().contains(query) || models::label(m).to_lowercase().contains(query)
+            query.is_empty() || m.to_lowercase().contains(query) || prefs.label(m).to_lowercase().contains(query)
         })
         .collect()
 }
@@ -1044,10 +1049,10 @@ fn model_row(
     let select =
         Rect::from_min_max(rect.min, if prefs.can_set_default { button.left_bottom() } else { star.left_bottom() });
     let response = ui.interact(select, row.id.with("select"), Sense::click());
-    let label = models::label(model);
+    let label = prefs.label(model);
     paint_menu_row(ui, select, &response, &label, selected, p.ink);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
-    if response.on_hover_text(model).clicked() && !selected {
+    if response.on_hover_text(model).clicked() {
         out.push(Action::Model(model.into()));
         ui.close();
     }
@@ -1104,7 +1109,56 @@ fn models_panel(
     p: &Palette,
 ) {
     let (model, effort) = (&*chat.model(), &*chat.effort());
-    let find_id = Id::unique("model-find");
+    let find_id = Id::unique("model-find").with(chat.cfg.get("connection_id").and_then(|v| v.as_str()));
+    let switch_id = find_id.with("connections");
+    let mut switching = ui.ctx().data(|d| d.get_temp::<bool>(switch_id).unwrap_or(false));
+    if !prefs.connections.is_empty() {
+        let name = prefs.current.map_or_else(|| chat.provider(), |c| c.name.clone());
+        let heading =
+            if switching { format!("‹  Back to {name}") } else { format!("{name}  ·  Switch connection  ›") };
+        if menu_row(ui, &heading, false, p.violet).clicked() {
+            switching = !switching;
+            ui.ctx().data_mut(|d| d.insert_temp(switch_id, switching));
+        }
+        if switching {
+            if chat.dir.is_some() {
+                ui.label(
+                    RichText::new("Choose whether to continue here or start a new chat.")
+                        .font(theme::font(12.0))
+                        .color(p.muted),
+                );
+            }
+            ScrollArea::vertical().id_salt("connection-list").max_height(280.0).show(ui, |ui| {
+                for c in prefs.connections {
+                    let selected = prefs.current.is_some_and(|current| current.id == c.id);
+                    let label = if c.models.is_empty() {
+                        c.name.clone()
+                    } else {
+                        format!("{}  ·  {} saved", c.name, c.models.len())
+                    };
+                    if menu_row(ui, &label, selected, p.ink).clicked() {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(switch_id, false);
+                            d.remove::<String>(find_id);
+                        });
+                        if !selected {
+                            out.push(Action::Connection(c.id.clone(), String::new()));
+                            ui.close();
+                        }
+                    }
+                }
+            });
+            return;
+        }
+    }
+    if chat.busy() {
+        let note = match chat.pending_model() {
+            Some(next) => format!("Next: {next}. Pick the current model to cancel."),
+            None => "Your choice takes effect after this reply.".into(),
+        };
+        ui.label(RichText::new(note).font(theme::font(12.0)).color(p.muted));
+    }
+    let mut enter = false;
     let mut find = ui.ctx().data(|d| d.get_temp::<String>(find_id).unwrap_or_default());
     Frame::new()
         .fill(p.bg)
@@ -1115,21 +1169,48 @@ fn models_panel(
             ui.spacing_mut().interact_size.y = 16.0;
             let r = ui.add(
                 TextEdit::singleline(&mut find)
-                    .hint_text(RichText::new("Search models").color(p.faint))
+                    .hint_text(RichText::new("Search models or connections").color(p.faint))
                     .font(theme::font(13.0))
                     .frame(Frame::new())
                     .margin(Margin::ZERO)
                     .desired_width(f32::INFINITY),
             );
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !find.trim().is_empty() {
-                out.push(Action::Model(find.trim().to_string()));
-                find.clear();
-                ui.close();
-            }
+            enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !find.trim().is_empty();
         });
     ui.add_space(4.0);
     let q = find.trim().to_lowercase();
-    let listed = listed_models(&models.models, model, prefs, &q);
+    let current_matches = prefs.current.is_some_and(|c| c.name.to_lowercase().contains(&q));
+    let listed = listed_models(&models.models, model, prefs, if current_matches { "" } else { &q });
+    let mut others = Vec::new();
+    if !q.is_empty() {
+        for c in prefs.connections {
+            if prefs.current.is_some_and(|current| current.id == c.id) {
+                continue;
+            }
+            let all = c.name.to_lowercase().contains(&q);
+            for m in &c.models {
+                if all || m.to_lowercase().contains(&q) || c.label(m).to_lowercase().contains(&q) {
+                    others.push((c, m));
+                }
+            }
+        }
+    }
+    if enter {
+        // Don't send another connection's exact ID to this one just because it was typed, not clicked.
+        if let Some(m) = listed.iter().find(|m| m.to_lowercase() == q) {
+            out.push(Action::Model(m.to_string()));
+        } else if let Some((c, m)) = others.iter().find(|(_, m)| m.to_lowercase() == q) {
+            out.push(Action::Connection(c.id.clone(), m.to_string()));
+        } else if let Some(m) = listed.first() {
+            out.push(Action::Model(m.to_string()));
+        } else if let Some((c, m)) = others.first() {
+            out.push(Action::Connection(c.id.clone(), m.to_string()));
+        } else {
+            out.push(Action::Model(find.trim().to_string()));
+        }
+        find.clear();
+        ui.close();
+    }
     let note = |ui: &mut Ui, text: &str, color: Color32| {
         ui.horizontal(|ui| {
             ui.add_space(10.0);
@@ -1143,19 +1224,38 @@ fn models_panel(
     if let Some(e) = &models.error {
         note(ui, &clip_lines(e, 3), p.red);
     }
-    ScrollArea::vertical().id_salt("model-list").max_height(260.0).show_rows(ui, 28.0, listed.len(), |ui, range| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for &m in &listed[range] {
-            ui.push_id(m, |ui| model_row(ui, m, m == model, prefs, out, p));
-        }
-    });
+    let count = listed.len() + others.len();
+    let mut prefs = prefs;
+    prefs.can_set_default |= chat.dir.is_none() && prefs.current.is_some();
+    ScrollArea::vertical().id_salt(("model-list", &q, find_id)).max_height(260.0).show_rows(
+        ui,
+        28.0,
+        count,
+        |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for i in range {
+                if let Some(&m) = listed.get(i) {
+                    ui.push_id(m, |ui| model_row(ui, m, m == model, prefs, out, p));
+                } else {
+                    let (c, m) = others[i - listed.len()];
+                    let label = format!("{} · {}", c.name, c.label(m));
+                    if menu_row(ui, &label, false, p.ink).on_hover_text(m).clicked() {
+                        out.push(Action::Connection(c.id.clone(), m.clone()));
+                        find.clear();
+                        ui.close();
+                    }
+                }
+            }
+        },
+    );
     ui.add_space(6.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.hair));
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(6.0);
-        ui.label(RichText::new("Reasoning effort").font(theme::font(11.5)).color(p.faint));
+        let label = if chat.busy() { "Reasoning effort available after this reply" } else { "Reasoning effort" };
+        ui.label(RichText::new(label).font(theme::font(11.5)).color(p.faint));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(6.0);
             let r = ui.add(
@@ -1173,7 +1273,7 @@ fn models_panel(
         .into_iter()
         .map(|e| (e, if e == "high" && offered == ["none", "high"] { "On".into() } else { effort_label(e) }))
         .collect();
-    if !choices.is_empty() {
+    if !choices.is_empty() && !chat.busy() {
         if let Some(level) = segmented(ui, effort, &choices, p) {
             out.push(Action::Effort(level.to_string()));
         }
@@ -1190,7 +1290,12 @@ mod tests {
     fn favorites_rank_first_and_still_match_model_search() {
         let favorites = vec!["gpt-6.3-astra".into(), "saved-offline".into()];
         let catalog = vec!["another".into(), "gpt-6.3-astra".into(), "selected".into()];
-        let prefs = PickerPreferences { favorites: &favorites, default: Some("selected"), can_set_default: true };
+        let prefs = PickerPreferences {
+            favorites: &favorites,
+            default: Some("selected"),
+            can_set_default: true,
+            ..Default::default()
+        };
         assert_eq!(
             listed_models(&catalog, "selected", prefs, ""),
             ["gpt-6.3-astra", "saved-offline", "selected", "another"]

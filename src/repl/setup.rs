@@ -75,6 +75,7 @@ impl Repl {
             ("Continue with Codex", "OpenAI OAuth; use for new sessions"),
             ("Continue with Claude", "Anthropic OAuth; use for new sessions"),
             ("Use Claude Code OAuth", "use the installed Claude Code and its sign-in for new sessions"),
+            ("Continue with OpenCode Go", "OpenCode account; approve the sign-in in your browser"),
         ]);
         let why = if missing { "Nothing to sign requests with yet. " } else { "" };
         let pick = Choices::new(if missing { "Set up FreehandR" } else { "Sign in" }, rows)
@@ -90,6 +91,7 @@ impl Repl {
             Some(6) => self.login_oauth(&log, OAuth::Codex),
             Some(7) => self.login_oauth(&log, OAuth::Claude),
             Some(8) => self.login_oauth(&log, OAuth::ClaudeCode),
+            Some(9) => self.login_oauth(&log, OAuth::OpenCode),
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -140,6 +142,22 @@ impl Repl {
             result.map_err(|e| e.to_string())?;
             session::default_oauth(p)?;
             self.report("New sessions use Claude Code OAuth.", "ok");
+            return Ok(());
+        }
+        if p == OAuth::OpenCode {
+            let login = p.begin(auth::DEFAULT_PORT, true).map_err(|e| e.to_string())?;
+            let url = login.url.clone();
+            let result = tui::wait(log, "Waiting for OpenCode Go sign-in", move |flag, notes| {
+                let _ = notes.send(format!("Approve the sign-in in your browser:\n{url}"));
+                if !remote {
+                    auth::open_browser(&url);
+                }
+                login.finish(&auth::Store::default(), None, &|| flag.load(Ordering::SeqCst))
+            });
+            let Some(result) = result else { return Ok(()) };
+            result.map_err(|e| e.to_string())?;
+            session::default_oauth(p)?;
+            self.report("Signed in. New sessions use OpenCode Go.", "ok");
             return Ok(());
         }
         let login = p.begin(auth::DEFAULT_PORT, remote).map_err(|e| e.to_string())?;

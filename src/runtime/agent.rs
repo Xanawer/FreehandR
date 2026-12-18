@@ -925,19 +925,31 @@ impl Agent {
     pub fn switch_api(&mut self, model: &str, provider: &str, settings: Map<String, Value>) -> Result<(), String> {
         self.load_transcript_if_edited("between turns");
         let old = self.provider.name();
-        let items = providers::convert::convert(&self.items, old, provider)
+        let mut items = providers::convert::convert(&self.items, old, provider)
             .ok_or_else(|| format!("a session cannot move from {old} to {provider}; start a new one with /new"))?;
         let new_provider = providers::get(Some(provider))?;
         let (before, previous) = (self.items.len(), self.model());
-        self.items = items;
+        // Two accounts can use the same wire format. Do not forward the old one's private reasoning or
+        // provider-specific signatures just because no conversion was necessary.
+        let changed = old != provider || self.provider.strip_reasoning(&mut items) > 0;
+        if changed && before > 0 {
+            let previous_items = std::mem::replace(&mut self.items, items);
+            let pending = std::mem::replace(&mut self.edited_pending, false);
+            if let Err(e) = self.save_transcript(true) {
+                self.items = previous_items;
+                self.edited_pending = pending;
+                self.save_transcript(true).map_err(|err| format!("{e}. Could not restore transcript: {err}"))?;
+                return Err(e.to_string());
+            }
+        }
         self.cfg.insert("model".into(), json!(model));
         self.cfg.insert("provider".into(), json!(provider));
         self.cfg.extend(settings);
         self.provider = new_provider;
         self.load_prompt();
         self.request_ends.clear();
-        self.edited_pending = false;
-        if before > 0 {
+        self.no_stream_options = false;
+        if changed && before > 0 {
             self.notes.push(format!(
                 "[harness] the person switched the model from {previous} to {model}. {} was converted to the {} API \
                     format; \
@@ -950,7 +962,6 @@ earlier reasoning could not be carried over.",
                 json!({"model": model, "before": old, "after": provider, "items_before": before,
                                               "items_after": self.items.len()}),
             );
-            let _ = self.save_transcript(true);
             self.save_meta();
         }
         Ok(())
