@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 const FILE: &str = "freehandr-tuning.sqlite3";
@@ -125,6 +126,56 @@ pub(crate) struct Sample {
     pub anchor: Option<proof::Anchor>,
 }
 
+struct CachedWriter {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    db: Connection,
+    schema_ready: bool,
+    last_pruned_day: Option<i32>,
+}
+
+static WRITER_CACHE: LazyLock<Mutex<Option<CachedWriter>>> = LazyLock::new(|| Mutex::new(None));
+
+fn with_cached_writer<R>(path: &Path, f: impl FnOnce(&mut CachedWriter) -> R) -> Result<R, ()> {
+    if !path.is_absolute() {
+        return Err(());
+    }
+    let mut guard = WRITER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let reuse = guard.as_ref().is_some_and(|c| {
+        c.path == path
+            && path.symlink_metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.nlink() == 1
+                    && m.permissions().mode() & 0o077 == 0
+                    && m.dev() == c.dev
+                    && m.ino() == c.ino
+            })
+    });
+    if !reuse {
+        *guard = None;
+        let Some(db) = open(path, true)? else {
+            return Err(());
+        };
+        let meta = path.symlink_metadata().map_err(|_| ())?;
+        *guard = Some(CachedWriter {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            db,
+            schema_ready: false,
+            last_pruned_day: None,
+        });
+    }
+    Ok(f(guard.as_mut().unwrap()))
+}
+
+const DAILY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS daily (
+            day INTEGER, session TEXT, helper TEXT, kind TEXT, reason TEXT,
+            calls INTEGER, edits INTEGER, tokens_before INTEGER, tokens_after INTEGER,
+            chars_before INTEGER, chars_after INTEGER, timed INTEGER, micros INTEGER, latest INTEGER,
+            PRIMARY KEY(day, session, helper, kind, reason)) WITHOUT ROWID;";
+
 impl Sample {
     pub fn new(session: &Path, helper: &'static str) -> Self {
         Self { session: key(session), helper, elapsed: Duration::ZERO, anchor: None }
@@ -133,12 +184,32 @@ impl Sample {
     // A full disk or a locked database must not break a tool result or change what goes to the model.
     pub fn record(self, outcome: Outcome) {
         let Some(_guard) = tuning::Tuning::recording_guard() else { return };
-        if let Ok(Some(mut db)) = open(&auth::home().join(FILE), true) {
-            let _ = self.write(&mut db, outcome, Local::now());
-        }
+        let path = auth::home().join(FILE);
+        let now = Local::now();
+        let _ = with_cached_writer(&path, |w| {
+            let day = now.num_days_from_ce();
+            let init_schema = !w.schema_ready;
+            let prune = w.last_pruned_day != Some(day);
+            if self.write_with(&mut w.db, outcome, now, init_schema, prune).is_ok() {
+                w.schema_ready = true;
+                w.last_pruned_day = Some(day);
+            }
+        });
     }
 
+    #[cfg(test)]
     fn write(&self, db: &mut Connection, outcome: Outcome, now: chrono::DateTime<Local>) -> rusqlite::Result<()> {
+        self.write_with(db, outcome, now, true, true)
+    }
+
+    fn write_with(
+        &self,
+        db: &mut Connection,
+        outcome: Outcome,
+        now: chrono::DateTime<Local>,
+        init_schema: bool,
+        prune: bool,
+    ) -> rusqlite::Result<()> {
         let day = now.num_days_from_ce();
         let empty = Savings::default();
         let (kind, reason, s) = match &outcome {
@@ -149,44 +220,41 @@ impl Sample {
             Outcome::Incomplete => ("incomplete", "request_incomplete", &empty),
         };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS daily (
-            day INTEGER, session TEXT, helper TEXT, kind TEXT, reason TEXT,
-            calls INTEGER, edits INTEGER, tokens_before INTEGER, tokens_after INTEGER,
-            chars_before INTEGER, chars_after INTEGER, timed INTEGER, micros INTEGER, latest INTEGER,
-            PRIMARY KEY(day, session, helper, kind, reason)) WITHOUT ROWID;",
-        )?;
-        tx.execute_batch(proof::SCHEMA)?;
-        tx.execute("DELETE FROM proof WHERE day <= ?", [day - RETENTION])?;
-        if let (Outcome::Compressed(_), Some(anchor)) = (&outcome, &self.anchor) {
-            tx.execute(
-                "INSERT INTO proof(day,session,helper,anchor) VALUES (?,?,?,?)",
-                params![day, self.session, self.helper, pyjson::to_string(&anchor.value(), pyjson::COMPACT)],
-            )?;
+        if init_schema {
+            tx.execute_batch(DAILY_SCHEMA)?;
+            tx.execute_batch(proof::SCHEMA)?;
         }
-        tx.execute("DELETE FROM daily WHERE day <= ?", [day - RETENTION])?;
-        tx.execute(
+        if prune {
+            tx.execute("DELETE FROM proof WHERE day <= ?", [day - RETENTION])?;
+            tx.execute("DELETE FROM daily WHERE day <= ?", [day - RETENTION])?;
+        }
+        if let (Outcome::Compressed(_), Some(anchor)) = (&outcome, &self.anchor) {
+            let mut stmt = tx.prepare_cached("INSERT INTO proof(day,session,helper,anchor) VALUES (?,?,?,?)")?;
+            stmt.execute(params![day, self.session, self.helper, pyjson::to_string(&anchor.value(), pyjson::COMPACT)])?;
+        }
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO daily VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?,?)
             ON CONFLICT DO UPDATE SET calls=calls+1, edits=edits+excluded.edits,
                 tokens_before=tokens_before+excluded.tokens_before, tokens_after=tokens_after+excluded.tokens_after,
                 chars_before=chars_before+excluded.chars_before, chars_after=chars_after+excluded.chars_after,
                 timed=timed+excluded.timed, micros=micros+excluded.micros, latest=max(latest,excluded.latest)",
-            params![
-                day,
-                self.session,
-                self.helper,
-                kind,
-                reason,
-                s.edits,
-                s.before,
-                s.after,
-                s.chars_before,
-                s.chars_after,
-                !self.elapsed.is_zero(),
-                self.elapsed.as_micros() as i64,
-                now.timestamp_micros()
-            ],
         )?;
+        stmt.execute(params![
+            day,
+            self.session,
+            self.helper,
+            kind,
+            reason,
+            s.edits,
+            s.before,
+            s.after,
+            s.chars_before,
+            s.chars_after,
+            !self.elapsed.is_zero(),
+            self.elapsed.as_micros() as i64,
+            now.timestamp_micros()
+        ])?;
+        drop(stmt);
         tx.commit()
     }
 }
@@ -310,10 +378,12 @@ pub(crate) fn report(days: i32, session: Option<&Path>) -> Result<Value, &'stati
 
 pub(crate) fn clear() -> Result<(), &'static str> {
     let path = auth::home().join(FILE);
+    *WRITER_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if path.try_exists().map_err(|_| UNAVAILABLE)? {
         let mut db = open(&path, true).map_err(|_| UNAVAILABLE)?.ok_or(UNAVAILABLE)?;
         db.execute_batch("PRAGMA secure_delete=ON;").map_err(|_| UNAVAILABLE)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| UNAVAILABLE)?;
+        tx.execute_batch(DAILY_SCHEMA).map_err(|_| UNAVAILABLE)?;
         tx.execute_batch(proof::SCHEMA).map_err(|_| UNAVAILABLE)?;
         tx.execute_batch("DELETE FROM proof; DELETE FROM daily;").map_err(|_| UNAVAILABLE)?;
         tx.commit().map_err(|_| UNAVAILABLE)?;

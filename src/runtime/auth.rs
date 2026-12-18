@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub mod oauth;
@@ -156,17 +156,24 @@ impl Store {
         Store { root, path }
     }
 
-    pub fn load(&self) -> Map<String, Value> {
-        type AuthCache = Option<(PathBuf, util::FileStamp, Map<String, Value>)>;
-        static CACHE: std::sync::OnceLock<Mutex<AuthCache>> = std::sync::OnceLock::new();
+    pub(crate) fn load_arc(&self) -> Arc<Map<String, Value>> {
+        type AuthCache = Option<(PathBuf, util::FileStamp, Arc<Map<String, Value>>)>;
+        static CACHE: OnceLock<Mutex<AuthCache>> = OnceLock::new();
+        static EMPTY: OnceLock<Arc<Map<String, Value>>> = OnceLock::new();
         let stamp = util::FileStamp::path(&self.path);
+        let Some(st) = stamp else {
+            return Arc::clone(EMPTY.get_or_init(|| {
+                let mut m = Map::new();
+                m.insert("active".into(), Value::Null);
+                m.insert("accounts".into(), json!({}));
+                Arc::new(m)
+            }));
+        };
         let cache = CACHE.get_or_init(|| Mutex::new(None));
-        if let Some(st) = stamp {
-            if let Ok(guard) = cache.lock() {
-                if let Some((cp, cs, data)) = guard.as_ref() {
-                    if *cp == self.path && *cs == st {
-                        return data.clone();
-                    }
+        if let Ok(guard) = cache.lock() {
+            if let Some((cp, cs, data)) = guard.as_ref() {
+                if *cp == self.path && *cs == st {
+                    return Arc::clone(data);
                 }
             }
         }
@@ -178,12 +185,15 @@ impl Store {
         if !data.get("accounts").map(Value::is_object).unwrap_or(false) {
             data.insert("accounts".into(), json!({}));
         }
-        if let Some(st) = stamp {
-            if let Ok(mut guard) = cache.lock() {
-                *guard = Some((self.path.clone(), st, data.clone()));
-            }
+        let data = Arc::new(data);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((self.path.clone(), st, Arc::clone(&data)));
         }
         data
+    }
+
+    pub fn load(&self) -> Map<String, Value> {
+        (*self.load_arc()).clone()
     }
 
     fn write_private(&self, path: &Path, text: &str) -> std::io::Result<()> {
@@ -221,22 +231,26 @@ impl Store {
     }
 
     pub fn active(&self) -> Option<Map<String, Value>> {
-        let data = self.load();
-        let active = data.get("active")?.as_str()?.to_string();
-        data.get("accounts")?.get(&active)?.as_object().cloned()
+        let data = self.load_arc();
+        let active = data.get("active")?.as_str()?;
+        data.get("accounts")?.get(active)?.as_object().cloned()
     }
 
     pub fn has_login(&self) -> bool {
-        match self.active() {
-            Some(a) => util::truthy(a.get("refresh_token")) && util::truthy(a.get("plan_usage")),
-            None => false,
-        }
+        let data = self.load_arc();
+        let Some(active) = data.get("active").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(a) = data.get("accounts").and_then(|ac| ac.get(active)).and_then(Value::as_object) else {
+            return false;
+        };
+        util::truthy(a.get("refresh_token")) && util::truthy(a.get("plan_usage"))
     }
 
     /// API keys saved with `freehand login <provider>`, each under the name of the environment variable it stands
     /// in for (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...).
     pub fn api_keys(&self) -> Map<String, Value> {
-        match self.load().get("api_keys") {
+        match self.load_arc().get("api_keys") {
             Some(Value::Object(m)) => m
                 .iter()
                 .filter(|(_, v)| v.as_str().map(|s| !s.is_empty()).unwrap_or(false))

@@ -180,6 +180,8 @@ pub struct Input {
     pub height: usize,
     // The input keeps its place while the cursor moves around inside a long draft.
     input_scroll: std::cell::Cell<usize>,
+    text_rev: u64,
+    wrap_cache: std::cell::RefCell<Option<WrapCache>>,
     pub ctrl_x: bool,
     pub last_esc: Option<Instant>,
     pub history: Vec<String>,
@@ -223,6 +225,8 @@ impl Input {
             help_page: 0,
             height: 24,
             input_scroll: std::cell::Cell::new(0),
+            text_rev: 0,
+            wrap_cache: std::cell::RefCell::new(None),
             ctrl_x: false,
             last_esc: None,
             history,
@@ -291,6 +295,7 @@ impl Input {
         } else {
             self.text = text.to_string();
         }
+        self.text_rev = self.text_rev.wrapping_add(1);
         self.at = text.len();
         self.hist = None;
         self.menu_at = 0;
@@ -409,6 +414,9 @@ impl Input {
 
     fn set(&mut self, text: String) {
         self.at = text.len();
+        if self.text != text {
+            self.text_rev = self.text_rev.wrapping_add(1);
+        }
         self.text = text;
     }
 
@@ -506,14 +514,16 @@ impl Input {
                 _ => {}
             }
         }
-        let before = self.text.clone();
+        let rev = self.text_rev;
+        let len = self.text.len();
         let at = self.at;
         let outcome = self.edit(key, now);
-        if self.text != before {
+        let changed = self.text_rev != rev || self.text.len() != len;
+        if changed {
             self.menu_at = 0;
             self.menu_closed = false;
         }
-        if self.text != before || self.at != at {
+        if changed || self.at != at {
             self.refresh_files();
         }
         outcome
@@ -594,6 +604,9 @@ impl Input {
             }
             Key::Enter => {
                 let text = std::mem::take(&mut self.text);
+                if !text.is_empty() {
+                    self.text_rev = self.text_rev.wrapping_add(1);
+                }
                 self.at = 0;
                 self.hist = None;
                 self.draft.clear();
@@ -681,6 +694,7 @@ impl Input {
             let range = crate::inputs::span(&self.text, range);
             self.at = range.start;
             self.text.replace_range(range, "");
+            self.text_rev = self.text_rev.wrapping_add(1);
         }
     }
 
@@ -688,6 +702,9 @@ impl Input {
         self.at = crate::inputs::span(&self.text, self.at..self.at).start;
         self.text.insert_str(self.at, s);
         self.at += s.len();
+        if !s.is_empty() {
+            self.text_rev = self.text_rev.wrapping_add(1);
+        }
     }
 }
 
@@ -825,14 +842,40 @@ fn piece(code: &str, text: impl Into<String>) -> Piece {
     (code.to_string(), text.into())
 }
 
+struct WrapCache {
+    text: String,
+    at: usize,
+    room: usize,
+    first_indent: usize,
+    lines: Vec<String>,
+    cursor: (usize, usize),
+}
+
 /// *cells* as runs of one colour each, for a row that is cut at its edge piece by piece.
 fn cell_pieces(cells: &[meter::Cell]) -> Vec<Piece> {
     let mut out: Vec<Piece> = vec![];
-    for c in cells {
-        let code = c.sgr();
+    let mut i = 0;
+    while i < cells.len() {
+        let head = &cells[i];
+        let start = i;
+        i += 1;
+        while i < cells.len() && cells[i].bold == head.bold && cells[i].fg == head.fg && cells[i].bg == head.bg {
+            i += 1;
+        }
+        let code = head.sgr();
         match out.last_mut() {
-            Some((last, text)) if *last == code => text.push(c.ch),
-            _ => out.push((code, c.ch.to_string())),
+            Some((last, text)) if *last == code => {
+                for c in &cells[start..i] {
+                    text.push(c.ch);
+                }
+            }
+            _ => {
+                let mut text = String::with_capacity(i - start);
+                for c in &cells[start..i] {
+                    text.push(c.ch);
+                }
+                out.push((code, text));
+            }
         }
     }
     out
@@ -1042,7 +1085,19 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
         let empty = input.text.is_empty();
         let text = if empty { placeholder } else { &input.text[shell..] };
         // Continuation lines always have a two-cell prefix. Only an initial `!! ` takes a third cell.
-        let (lines, (crow, ccol)) = wrap(text, input.at.saturating_sub(shell), width - 2, shell.saturating_sub(1));
+        let at_rel = input.at.saturating_sub(shell);
+        let room = width - 2;
+        let first_indent = shell.saturating_sub(1);
+        let mut cache = input.wrap_cache.borrow_mut();
+        let hit = cache
+            .as_ref()
+            .is_some_and(|c| c.at == at_rel && c.room == room && c.first_indent == first_indent && c.text == text);
+        if !hit {
+            let (lines, cursor) = wrap(text, at_rel, room, first_indent);
+            *cache = Some(WrapCache { text: text.to_owned(), at: at_rel, room, first_indent, lines, cursor });
+        }
+        let cached = cache.as_ref().unwrap();
+        let (lines, (crow, ccol)) = (&cached.lines, cached.cursor);
         let visible = input.height.saturating_sub(top + 2).clamp(1, 12);
         let start = input
             .input_scroll
@@ -1050,9 +1105,9 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
             .min(lines.len().saturating_sub(visible))
             .clamp((crow + 1).saturating_sub(visible), crow);
         input.input_scroll.set(start);
-        for (i, line) in lines.into_iter().enumerate().skip(start).take(visible) {
+        for (i, line) in lines.iter().enumerate().skip(start).take(visible) {
             let prefix = if i == 0 { prompt.as_str() } else { "  " };
-            let body = if empty { paint("2", &line) } else { line };
+            let body = if empty { paint("2", line) } else { line.clone() };
             rows.push(format!("{prefix}{body}"));
         }
         (top + crow - start, if input.at < shell { input.at } else { 2 + ccol })
@@ -1116,11 +1171,6 @@ pub struct Doing {
     pub command: Option<(String, f64, Vec<String>)>,
 }
 
-/// *text* in one colour ("#rrggbb").
-fn colour(text: &str, fg: &str) -> String {
-    meter::paint(&text.chars().map(|c| meter::Cell::fg(c, fg)).collect::<Vec<_>>())
-}
-
 /// A line of a command's output as text to show in a cell grid: tabs set out, colours and other escapes left out
 /// (Python's `ui.plain_line`).
 fn plain_line(line: &str) -> String {
@@ -1153,7 +1203,8 @@ fn plain_line(line: &str) -> String {
 pub fn activity_rows(d: &Doing, now: f64, width: usize) -> Vec<String> {
     let p = crate::theme::current();
     let pulse = 0.5 + 0.5 * (now * 2.0 * std::f64::consts::PI / meter::BREATH).sin();
-    let mut line = colour(" ● ", &meter::tint(p.dim, p.accent, 0.35 + 0.65 * pulse, 0.0));
+    let mut line = String::with_capacity(width.saturating_mul(3).max(96));
+    meter::paint_rgb_into(" ● ", meter::tint_rgb(p.dim, p.accent, 0.35 + 0.65 * pulse, 0.0), &mut line);
     let mut parts = vec![crate::render::duration(d.elapsed)];
     let tokens = (d.chars as f64 / 4.0).round_ties_even();
     if tokens != 0.0 {
@@ -1172,15 +1223,18 @@ pub fn activity_rows(d: &Doing, now: f64, width: usize) -> Vec<String> {
     if !doing.ends_with('…') {
         doing.push('…');
     }
-    let light = meter::shimmer(doing.chars().count(), now, p, meter::is_dark(p));
-    line += &meter::paint(&doing.chars().zip(light).map(|(c, fg)| meter::Cell::fg(c, fg)).collect::<Vec<_>>());
+    meter::paint_shimmer_into(&doing, now, p, meter::is_dark(p), &mut line);
     line += &paint("2", &tail);
     let mut rows = vec![line];
     if let Some((command, secs, lines)) = &d.command {
         let clock = format!(" · {}", crate::render::duration(*secs));
         let first = crate::util::splitlines(command.trim()).next().unwrap_or("");
         let room = width.saturating_sub(8 + clock.chars().count()).max(12);
-        rows.push(paint("rule", " │  ") + &colour("$ ", p.shell) + &fit(first, room) + &paint("2", &clock));
+        let mut cmd_row = paint("rule", " │  ");
+        meter::paint_hex_into("$ ", p.shell, &mut cmd_row);
+        cmd_row.push_str(&fit(first, room));
+        cmd_row.push_str(&paint("2", &clock));
+        rows.push(cmd_row);
         // the tail of what it has written so far
         for l in lines {
             rows.push(paint("rule", " │    ") + &paint("2", &fit(&plain_line(l), width.saturating_sub(8).max(12))));
@@ -1202,6 +1256,7 @@ pub struct Picker {
     pub title: String,
     /// (value, description)
     pub items: Vec<(String, String)>,
+    lower: Vec<(String, String)>,
     pub current: String,
     pub filter: String,
     /// The marked row, as an index into `visible()`.
@@ -1211,15 +1266,23 @@ pub struct Picker {
 impl Picker {
     pub fn new(title: &str, items: Vec<(String, String)>, current: &str) -> Picker {
         let at = items.iter().position(|(v, _)| v == current).unwrap_or(0);
-        Picker { title: title.into(), items, current: current.into(), filter: String::new(), at }
+        let lower = items.iter().map(|(v, d)| (v.to_lowercase(), d.to_lowercase())).collect();
+        Picker { title: title.into(), items, lower, current: current.into(), filter: String::new(), at }
     }
 
     pub fn visible(&self) -> Vec<usize> {
+        if self.filter.is_empty() {
+            return (0..self.items.len()).collect();
+        }
         let f = self.filter.to_lowercase();
         (0..self.items.len())
             .filter(|&i| {
-                let (v, d) = &self.items[i];
-                f.is_empty() || v.to_lowercase().contains(&f) || d.to_lowercase().contains(&f)
+                if let Some((v, d)) = self.lower.get(i) {
+                    v.contains(&f) || d.contains(&f)
+                } else {
+                    let (v, d) = &self.items[i];
+                    v.to_lowercase().contains(&f) || d.to_lowercase().contains(&f)
+                }
             })
             .collect()
     }
@@ -1444,18 +1507,17 @@ pub fn short_place(path: &str, home: Option<&str>, room: usize) -> String {
     if width_of(&p) <= room || room == 0 {
         return p;
     }
-    let chars: Vec<char> = p.chars().collect();
-    let mut tail = String::new();
     let mut used = 1;
-    for c in chars.iter().rev() {
-        let w = cell(*c).1;
+    let mut start = p.len();
+    for (idx, c) in p.char_indices().rev() {
+        let w = cell(c).1;
         if used + w > room {
             break;
         }
-        tail.insert(0, *c);
+        start = idx;
         used += w;
     }
-    format!("…{tail}")
+    format!("…{}", &p[start..])
 }
 
 /// Save the input history, the last *keep* entries. What was typed can hold a secret, so the file is the owner's
@@ -1484,6 +1546,7 @@ pub fn pinned(floor: u16, height: u16, need: u16) -> (u16, u16, u16) {
 /// The terminal in raw mode while a frame is shown. Dropping it gives the terminal back as it was.
 pub struct Screen {
     out: io::Stdout,
+    buf: Vec<u8>,
     /// The row of the frame the cursor is on: drawing again starts that many rows up (when not pinned).
     row: usize,
     /// The terminal row where the text above ends; the frame is pinned to the bottom below it. None when the
@@ -1498,38 +1561,45 @@ impl Screen {
         queue!(out, event::EnableBracketedPaste)?;
         out.flush()?;
         let floor = cursor::position().ok().map(|(col, row)| if col > 0 { row + 1 } else { row });
-        Ok(Screen { out, row: 0, floor })
+        Ok(Screen { out, buf: Vec::with_capacity(2048), row: 0, floor })
     }
 
     pub fn width(&self) -> usize {
         terminal::size().map(|(w, _)| w as usize).unwrap_or(80)
     }
 
-    fn top(&mut self) -> io::Result<()> {
+    fn write_top(&mut self) -> io::Result<()> {
         if let Some(floor) = self.floor {
             let height = terminal::size().map(|(_, h)| h).unwrap_or(24);
-            queue!(self.out, cursor::MoveTo(0, floor.min(height.saturating_sub(1))))?;
+            queue!(self.buf, cursor::MoveTo(0, floor.min(height.saturating_sub(1))))?;
             return Ok(());
         }
-        queue!(self.out, cursor::MoveToColumn(0))?;
+        queue!(self.buf, cursor::MoveToColumn(0))?;
         if self.row > 0 {
-            queue!(self.out, cursor::MoveUp(self.row as u16))?;
+            queue!(self.buf, cursor::MoveUp(self.row as u16))?;
         }
         self.row = 0;
         Ok(())
     }
 
     pub fn draw(&mut self, f: &Frame) -> io::Result<()> {
+        self.buf.clear();
         let Some(floor) = self.floor else {
-            self.top()?;
-            queue!(self.out, terminal::Clear(terminal::ClearType::FromCursorDown))?;
-            write!(self.out, "{}", f.rows.join("\r\n"))?;
+            self.write_top()?;
+            queue!(self.buf, terminal::Clear(terminal::ClearType::FromCursorDown))?;
+            for (i, row) in f.rows.iter().enumerate() {
+                if i > 0 {
+                    self.buf.extend_from_slice(b"\r\n");
+                }
+                self.buf.extend_from_slice(row.as_bytes());
+            }
             let up = f.rows.len().saturating_sub(1).saturating_sub(f.cursor.0);
             if up > 0 {
-                queue!(self.out, cursor::MoveUp(up as u16))?;
+                queue!(self.buf, cursor::MoveUp(up as u16))?;
             }
-            queue!(self.out, cursor::MoveToColumn(f.cursor.1 as u16))?;
+            queue!(self.buf, cursor::MoveToColumn(f.cursor.1 as u16))?;
             self.row = f.cursor.0;
+            self.out.write_all(&self.buf)?;
             return self.out.flush();
         };
         let height = terminal::size().map(|(_, h)| h).unwrap_or(24).max(1);
@@ -1537,22 +1607,30 @@ impl Screen {
         let (scroll, floor, first) = pinned(floor, height, need);
         if scroll > 0 {
             // line feeds on the last row push the text above up, into the scrollback
-            queue!(self.out, cursor::MoveTo(0, height - 1))?;
-            write!(self.out, "{}", "\n".repeat(scroll as usize))?;
+            queue!(self.buf, cursor::MoveTo(0, height - 1))?;
+            self.buf.resize(self.buf.len() + scroll as usize, b'\n');
         }
         self.floor = Some(floor);
-        queue!(self.out, cursor::MoveTo(0, floor), terminal::Clear(terminal::ClearType::FromCursorDown))?;
-        queue!(self.out, cursor::MoveTo(0, first))?;
+        queue!(self.buf, cursor::MoveTo(0, floor), terminal::Clear(terminal::ClearType::FromCursorDown))?;
+        queue!(self.buf, cursor::MoveTo(0, first))?;
         let shown = &f.rows[f.rows.len() - need as usize..];
-        write!(self.out, "{}", shown.join("\r\n"))?;
+        for (i, row) in shown.iter().enumerate() {
+            if i > 0 {
+                self.buf.extend_from_slice(b"\r\n");
+            }
+            self.buf.extend_from_slice(row.as_bytes());
+        }
         let row = (f.cursor.0 + need as usize).saturating_sub(f.rows.len());
-        queue!(self.out, cursor::MoveTo(f.cursor.1 as u16, first + row as u16))?;
+        queue!(self.buf, cursor::MoveTo(f.cursor.1 as u16, first + row as u16))?;
+        self.out.write_all(&self.buf)?;
         self.out.flush()
     }
 
     pub fn clear(&mut self) -> io::Result<()> {
-        self.top()?;
-        queue!(self.out, terminal::Clear(terminal::ClearType::FromCursorDown))?;
+        self.buf.clear();
+        self.write_top()?;
+        queue!(self.buf, terminal::Clear(terminal::ClearType::FromCursorDown))?;
+        self.out.write_all(&self.buf)?;
         self.out.flush()
     }
 
@@ -1631,8 +1709,8 @@ pub const SCROLLBACK_LINES: usize = 5000;
 const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?2004h";
 const LEAVE: &str = "\x1b[?2004l\x1b[?1049l\x1b[?7h\x1b[?25h";
 
-const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h";
-const MOUSE_OFF: &str = "\x1b[?1000l\x1b[?1015l\x1b[?1006l\x1b[?1003l";
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1015h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1000l\x1b[?1015l\x1b[?1006l\x1b[?1002l\x1b[?1003l";
 static MOUSE: AtomicBool = AtomicBool::new(false);
 
 pub fn mouse_enabled() -> bool {
@@ -1749,10 +1827,15 @@ fn strip_osc_cow(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// A log line as the screen shows it (Python's `ScreenLog._read`): what follows its last carriage return, without
 /// OSC sequences (prompt_toolkit reads none: their words would stay) or marks.
-fn shown(line: &str) -> String {
+fn shown_cow(line: &str) -> std::borrow::Cow<'_, str> {
     let tail = line.rsplit('\r').next().unwrap_or(line);
-    let no_osc = strip_osc_cow(tail);
-    strip_marks_cow(&no_osc).into_owned()
+    match strip_osc_cow(tail) {
+        std::borrow::Cow::Borrowed(s) => strip_marks_cow(s),
+        std::borrow::Cow::Owned(s) => match strip_marks_cow(&s) {
+            std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Owned(s),
+            std::borrow::Cow::Owned(t) => std::borrow::Cow::Owned(t),
+        },
+    }
 }
 
 /// What the terminal keeps once the full screen is left (Python's `Session.run`): the newest *keep* log lines, each
@@ -1891,6 +1974,7 @@ pub struct FullScreen {
     row_buf: String,
     size: (u16, u16),
     cursor: (usize, usize),
+    last_log: Option<(u64, usize, usize, usize)>,
     /// Entered here: dropping it leaves the screen (a picker drawn over the session's screen leaves it as is).
     own: bool,
 }
@@ -1915,6 +1999,7 @@ impl FullScreen {
             row_buf: String::with_capacity(256),
             size: (0, 0),
             cursor: (0, 0),
+            last_log: None,
             own: false,
         }
     }
@@ -1927,8 +2012,91 @@ impl FullScreen {
 
     /// Draw *f*, one row per terminal row as `compose` makes it, and put the cursor where it says.
     pub fn draw(&mut self, f: &Frame) -> io::Result<()> {
+        let size = self.size();
+        self.last_log = None;
+        self.draw_slice(&f.rows, f.cursor, size, 0)
+    }
+
+    /// Draw *log* above *f* directly without cloning the log pane or comparing unchanged log rows.
+    pub fn draw_composed(&mut self, log: &ScreenLog, f: &Frame, size: (usize, usize)) -> io::Result<()> {
         use std::fmt::Write as _;
-        let (width, height) = self.size();
+        let (width, height) = size;
+        let size_u16 = (width as u16, height as u16);
+        let need = f.rows.len().min(height);
+        let pane = height - need;
+        let skip = f.rows.len() - need;
+        let cursor = (pane + f.cursor.0.saturating_sub(skip), f.cursor.1);
+        let (ver, off, log_rows) = log.view_shared(pane);
+        self.buf.clear();
+        let full = DRAWN_OVER.swap(false, Ordering::SeqCst) || size_u16 != self.size;
+        if full {
+            self.size = size_u16;
+            self.shown.clear();
+            self.last_log = None;
+            self.buf.push_str("\x1b[0m\x1b[2J");
+        }
+        let log_key = (ver, off, pane, width);
+        let skip_log = !full && self.last_log == Some(log_key) && self.shown.len() >= pane;
+        let mut hidden = !self.buf.is_empty();
+        if hidden {
+            self.buf.push_str("\x1b[?25l");
+        }
+        let mut emit = |i: usize, row_text: &str, shown: &mut Vec<String>, buf: &mut String, row_buf: &mut String| {
+            let changed = shown.get(i).map(String::as_str) != Some(row_text);
+            if changed {
+                if !hidden {
+                    buf.push_str("\x1b[?25l");
+                    hidden = true;
+                }
+                row_buf.clear();
+                clip_into(row_text, width, row_buf);
+                let _ = write!(buf, "\x1b[{};1H\x1b[0m\x1b[2K", i + 1);
+                color::screen_into(row_buf, buf);
+                buf.push_str("\x1b[0m");
+                if let Some(slot) = shown.get_mut(i) {
+                    slot.clear();
+                    slot.push_str(row_text);
+                } else {
+                    if shown.len() < i {
+                        shown.resize(i, String::new());
+                    }
+                    shown.push(row_text.to_owned());
+                }
+            }
+        };
+        if !skip_log {
+            for i in 0..pane {
+                let row_text = log_rows.get(i).map(String::as_str).unwrap_or("");
+                emit(i, row_text, &mut self.shown, &mut self.buf, &mut self.row_buf);
+            }
+        }
+        for (j, row_text) in f.rows[skip..].iter().enumerate() {
+            emit(pane + j, row_text, &mut self.shown, &mut self.buf, &mut self.row_buf);
+        }
+        self.shown.truncate(height);
+        self.last_log = Some(log_key);
+        if !hidden && self.cursor == cursor {
+            return Ok(());
+        }
+        if !hidden {
+            self.buf.push_str("\x1b[?25l");
+        }
+        let (row, col) = (cursor.0.min(height - 1), cursor.1.min(width - 1));
+        let _ = write!(self.buf, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
+        self.out.write_all(self.buf.as_bytes())?;
+        self.out.flush()?;
+        self.cursor = cursor;
+        Ok(())
+    }
+
+    fn draw_slice(
+        &mut self,
+        rows_slice: &[String],
+        cursor: (usize, usize),
+        (width, height): (usize, usize),
+        start_row: usize,
+    ) -> io::Result<()> {
+        use std::fmt::Write as _;
         let size = (width as u16, height as u16);
         self.buf.clear();
         if DRAWN_OVER.swap(false, Ordering::SeqCst) || size != self.size {
@@ -1937,42 +2105,51 @@ impl FullScreen {
             self.shown.clear();
             self.buf.push_str("\x1b[0m\x1b[2J");
         }
-        let rows = f.rows.len().min(height);
-        let any_changed = (0..rows).any(|i| self.shown.get(i) != Some(&f.rows[i]));
-        if self.buf.is_empty() && !any_changed && self.cursor == f.cursor {
-            return Ok(());
+        let rows = rows_slice.len().min(height);
+        let mut hidden = !self.buf.is_empty();
+        if hidden {
+            self.buf.push_str("\x1b[?25l");
         }
-        self.buf.push_str("\x1b[?25l");
-        for (i, row_text) in f.rows.iter().take(rows).enumerate() {
+        for (i, row_text) in rows_slice.iter().take(rows).enumerate().skip(start_row) {
             if self.shown.get(i) != Some(row_text) {
+                if !hidden {
+                    self.buf.push_str("\x1b[?25l");
+                    hidden = true;
+                }
                 self.row_buf.clear();
                 clip_into(row_text, width, &mut self.row_buf);
                 let _ = write!(self.buf, "\x1b[{};1H\x1b[0m\x1b[2K", i + 1);
                 color::screen_into(&self.row_buf, &mut self.buf);
                 self.buf.push_str("\x1b[0m");
+                if let Some(slot) = self.shown.get_mut(i) {
+                    slot.clone_from(row_text);
+                } else {
+                    if self.shown.len() < i {
+                        self.shown.resize(i, String::new());
+                    }
+                    self.shown.push(row_text.clone());
+                }
             }
         }
-        let (row, col) = (f.cursor.0.min(height - 1), f.cursor.1.min(width - 1));
+        self.shown.truncate(rows);
+        if !hidden && self.cursor == cursor {
+            return Ok(());
+        }
+        if !hidden {
+            self.buf.push_str("\x1b[?25l");
+        }
+        let (row, col) = (cursor.0.min(height - 1), cursor.1.min(width - 1));
         let _ = write!(self.buf, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1);
         self.out.write_all(self.buf.as_bytes())?;
         self.out.flush()?;
-        self.shown.truncate(f.rows.len());
-        for (i, r) in f.rows.iter().enumerate() {
-            if let Some(slot) = self.shown.get_mut(i) {
-                if slot != r {
-                    slot.clone_from(r);
-                }
-            } else {
-                self.shown.push(r.clone());
-            }
-        }
-        self.cursor = f.cursor;
+        self.cursor = cursor;
         Ok(())
     }
 
     /// Something else drew on the screen (a picker, an editor, Ctrl-L): the next draw starts over.
     pub fn invalidate(&mut self) {
         self.size = (0, 0);
+        self.last_log = None;
     }
 
     /// The next key, or None when *wait* passed first.
@@ -2056,16 +2233,18 @@ pub fn wait_shell(
             return Ok(Some(out));
         }
         let Some(log) = log else {
-            std::thread::sleep(Duration::from_millis(10));
+            let mut fds = [nix::poll::PollFd::new(command.pipe_fd(), nix::poll::PollFlags::POLLIN)];
+            let _ = nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(10u16));
             continue;
         };
         if Instant::now() >= paint_at {
             let (width, height) = screen.size();
-            let frame = waiting(label, start.elapsed(), &command.tail(), whole, width, height);
+            let keep = if whole { height.saturating_sub(6).max(3) } else { 5 };
+            let (total, tail_lines) = command.tail_lines(keep);
+            let mut frame = waiting_lines(label, start.elapsed(), total, &tail_lines, keep, width);
             log.reflow(width);
-            let mut view = compose(log, &frame, height);
-            view.cursor = (0, 0);
-            screen.draw(&view)?;
+            frame.cursor = (0, 0);
+            screen.draw_composed(log, &frame, (width, height))?;
             paint_at = Instant::now() + Duration::from_millis(110);
         }
         match screen.key(Some(Duration::from_millis(16)))? {
@@ -2080,26 +2259,35 @@ pub fn wait_shell(
     }
 }
 
-fn waiting(label: &str, elapsed: Duration, tail: &str, whole: bool, width: usize, height: usize) -> Frame {
+fn waiting_lines(label: &str, elapsed: Duration, total: usize, lines: &[String], keep: usize, width: usize) -> Frame {
     let icon = ['◜', '◠', '◝', '◞', '◡', '◟'][(elapsed.as_millis() as usize / 125) % 6];
     let title = format!(" {} {label}", paint("36", &icon.to_string()));
     let time = crate::render::duration(elapsed.as_secs_f64());
     let hint = format!("  {time} · esc to stop waiting · ctrl+o all of it");
     let mut rows = vec![title + &paint("2", &hint)];
-    let lines: Vec<_> = tail.trim_end_matches('\n').lines().collect();
-    let keep = if whole { height.saturating_sub(6).max(3) } else { 5 };
-    let start = if lines.len() > keep { lines.len() - keep + 1 } else { 0 };
+    let start = if total > keep { total - keep + 1 } else { 0 };
     let pipe = paint("rule", "   │ ");
-    if start > 0 {
+    let shown = if start > 0 {
         rows.push(pipe.clone() + &paint("2", &format!("… +{start} lines")));
-    }
-    for line in &lines[start..] {
-        let cleaned = crate::render::clean(line);
+        &lines[lines.len().saturating_sub(keep - 1)..]
+    } else {
+        lines
+    };
+    for line in shown {
+        let cleaned = crate::util::clean_cow(line);
         let expanded = crate::rich::expand_tabs_str(&cleaned, 4);
         let body = fit(&expanded, width.saturating_sub(6).max(10));
         rows.push(pipe.clone() + &paint("2", &body));
     }
     Frame { rows, cursor: (0, 0) }
+}
+
+#[cfg(test)]
+fn waiting(label: &str, elapsed: Duration, tail: &str, whole: bool, width: usize, height: usize) -> Frame {
+    let lines: Vec<String> = tail.trim_end_matches('\n').lines().map(str::to_owned).collect();
+    let keep = if whole { height.saturating_sub(6).max(3) } else { 5 };
+    let tail_slice = &lines[lines.len().saturating_sub(keep)..];
+    waiting_lines(label, elapsed, lines.len(), tail_slice, keep, width)
 }
 
 /// An external editor has the terminal to itself. Suspending in this interval would leave the screen half-drawn.

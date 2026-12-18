@@ -17,9 +17,10 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub(super) fn problem(status: u16, msg: &str) -> Error {
@@ -65,35 +66,76 @@ fn repair(confirm: bool) -> Result<Value> {
     Ok(json!({"backup":backup}))
 }
 
+struct ActivityCached {
+    cfg_stamp: Option<util::FileStamp>,
+    wb_stamp: Option<util::FileStamp>,
+    cfg: Obj,
+    outcome: String,
+    summary: String,
+}
+
+static ACTIVITY_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, ActivityCached>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub(crate) fn activity_row(info: &session::Info, busy: bool, seen: Value) -> Value {
     let mut row = sidebar::row(info, busy);
-    let ended = crate::control::outcome(&info.path);
+    let cfg_path = info.path.join("config.json");
+    let wb_path = info.path.join("workbench.json");
+    let cfg_stamp = util::FileStamp::path(&cfg_path);
+    let wb_stamp = util::FileStamp::path(&wb_path);
+    let (model, service, outcome, summary) = {
+        let auth = info.meta.get("auth").and_then(Value::as_str).unwrap_or("");
+        let cache = ACTIVITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.get(&info.path).filter(|c| c.cfg_stamp == cfg_stamp && c.wb_stamp == wb_stamp);
+        if let Some(c) = hit {
+            (
+                c.cfg.get("model").and_then(Value::as_str).unwrap_or("").to_owned(),
+                sidebar::service(&c.cfg, auth),
+                c.outcome.clone(),
+                c.summary.clone(),
+            )
+        } else {
+            drop(cache);
+            let ended = crate::control::outcome(&info.path);
+            let outcome = s(&ended, "outcome").to_owned();
+            let summary = s(&ended, "summary").to_owned();
+            let cfg = match util::read_json(&cfg_path) {
+                Ok(Value::Object(m)) => m,
+                _ => Obj::new(),
+            };
+            let model = cfg.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
+            let service = sidebar::service(&cfg, auth);
+            let mut cache = ACTIVITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 2048 {
+                cache.clear();
+            }
+            cache.insert(
+                info.path.clone(),
+                ActivityCached { cfg_stamp, wb_stamp, cfg, outcome: outcome.clone(), summary: summary.clone() },
+            );
+            (model, service, outcome, summary)
+        }
+    };
     let meta = &info.meta;
-    let outcome = s(&ended, "outcome");
     let status = meta.get("status").and_then(Value::as_str).unwrap_or("");
     let status = if !busy && status == "running" {
         "interrupted"
     } else if outcome.is_empty() {
         status
     } else {
-        outcome
+        outcome.as_str()
     };
-    let cfg = util::read_json(&info.path.join("config.json")).unwrap_or_default();
-    let service = sidebar::service(
-        cfg.as_object().unwrap_or(&Obj::new()),
-        meta.get("auth").and_then(Value::as_str).unwrap_or(""),
-    );
     let count = |k| meta.get(k).cloned().unwrap_or(json!(0));
     row["cost"] = count("cost_usd");
     row["cost_known"] = meta.get("cost_known").cloned().unwrap_or(json!(true));
-    row["model"] = json!(s(&cfg, "model"));
+    row["model"] = json!(model);
     row["plan"] = json!(matches!(service.as_str(), "ChatGPT plan" | "GitHub Copilot"));
     row["service"] = json!(service);
     row["input"] = count("input_tokens");
     row["output"] = count("output_tokens");
     row["status"] = json!(status);
     row["seen"] = seen;
-    row["summary"] = json!(if outcome == status { s(&ended, "summary") } else { "" });
+    row["summary"] = json!(if outcome == status { summary.as_str() } else { "" });
     if busy {
         row["since"] = json!(if info.asked > 0. { info.asked } else { info.updated });
         row["doing"] = Value::Null;

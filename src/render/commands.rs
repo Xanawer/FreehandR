@@ -39,16 +39,31 @@ impl Group {
         if let Some(i) = self.index {
             log.update(i);
         } else {
-            let calls = self.calls.clone();
-            self.index = Some(log.print(
-                false,
-                Box::new(move |width, expanded| {
-                    let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
-                    Renderer::draw_lines(&render(&calls, width, expanded), Some(rich::ColorSystem::TrueColor))
-                }),
-            ));
+            self.attach(log);
         }
         log.follow(self.index.unwrap(), output);
+    }
+
+    /// Add a completed replayed call without rendering per call; `attach` renders the whole group once.
+    pub fn add_completed(&mut self, args: &Value, result: String) {
+        let command = clean(args["command"].as_str().unwrap_or(""));
+        let call_kind = kind(&command);
+        let timeout = args["timeout_s"].as_f64().or_else(|| args["timeout_s"].as_str()?.parse().ok());
+        self.calls.lock().unwrap().push(Call { command, kind: call_kind, result: Some(result), timeout, output: None });
+    }
+
+    pub fn attach(&mut self, log: &ScreenLog) {
+        if self.index.is_some() {
+            return;
+        }
+        let calls = self.calls.clone();
+        self.index = Some(log.print(
+            false,
+            Box::new(move |width, expanded| {
+                let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
+                Renderer::draw_lines(&render(&calls, width, expanded), Some(rich::ColorSystem::TrueColor))
+            }),
+        ));
     }
 
     pub fn running(&self) -> bool {

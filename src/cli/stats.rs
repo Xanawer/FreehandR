@@ -3,7 +3,12 @@
 use super::*;
 use crate::runtime::pricing;
 use crate::util::s;
-use std::{collections::HashSet, fs, io::BufReader, time::UNIX_EPOCH};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::BufReader,
+    time::UNIX_EPOCH,
+};
 
 #[derive(Default)]
 struct Totals {
@@ -27,29 +32,48 @@ struct Usage {
 }
 
 impl Usage {
-    fn estimate(&self, model: &str) -> Option<f64> {
-        let price = pricing::lookup(model)
-            .or_else(|| pricing::lookup(&pricing::base_model(model)))
-            .cloned()
-            .or_else(|| pricing::cached_pricing(model))?;
+    fn estimate_with(&self, rates: Option<[f64; 4]>) -> Option<f64> {
+        let [input, cached, write, output] = rates?;
         let plain = self.input.saturating_sub(self.cached).saturating_sub(self.written);
-        let input = price["input"].as_f64()?;
         Some(
             plain as f64 * input
-                + self.cached as f64 * price["cached_input"].as_f64()?
-                + self.written as f64 * price["cache_write"].as_f64().unwrap_or(input)
-                + self.output as f64 * price["output"].as_f64()?,
+                + self.cached as f64 * cached
+                + self.written as f64 * write
+                + self.output as f64 * output,
         )
     }
+}
+
+fn resolve_rates(model: &str) -> Option<[f64; 4]> {
+    let price = pricing::lookup(model)
+        .or_else(|| pricing::lookup(&pricing::base_model(model)))
+        .cloned()
+        .or_else(|| pricing::cached_pricing(model))?;
+    let input = price["input"].as_f64()?;
+    let cached = price["cached_input"].as_f64()?;
+    let write = price["cache_write"].as_f64().unwrap_or(input);
+    let output = price["output"].as_f64()?;
+    Some([input, cached, write, output])
 }
 
 #[derive(Default)]
 struct Groups {
     by_model: bool,
     rows: Vec<(String, Totals)>,
+    rates: HashMap<String, Option<[f64; 4]>>,
 }
 impl Groups {
+    fn model_rates(&mut self, model: &str) -> Option<[f64; 4]> {
+        if let Some(&cached) = self.rates.get(model) {
+            return cached;
+        }
+        let found = resolve_rates(model);
+        self.rates.insert(model.to_owned(), found);
+        found
+    }
+
     fn add(&mut self, tool: &str, model: &str, id: &str, u: Usage) {
+        let cost = u.cost.or_else(|| u.estimate_with(self.model_rates(model)));
         let name = if self.by_model { format!("{tool} · {}", util::clean(model)) } else { tool.to_owned() };
         let i = self.rows.iter().position(|(k, _)| *k == name).unwrap_or_else(|| {
             self.rows.push((name, Totals::default()));
@@ -61,7 +85,7 @@ impl Groups {
         t.input = t.input.saturating_add(u.input);
         t.cached = t.cached.saturating_add(u.cached);
         t.output = t.output.saturating_add(u.output);
-        if let Some(cost) = u.cost.or_else(|| u.estimate(model)) {
+        if let Some(cost) = cost {
             t.cost += cost;
         } else {
             t.unpriced = t.unpriced.saturating_add(u.input);
@@ -189,7 +213,24 @@ impl Groups {
 }
 
 fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
+    let Some((&first, rest)) = needle.split_first() else { return true };
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let end = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= end {
+        if let Some(pos) = haystack[i..=end].iter().position(|&b| b == first) {
+            let at = i + pos;
+            if &haystack[at + 1..at + needle.len()] == rest {
+                return true;
+            }
+            i = at + 1;
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 fn scan_jsonl(path: &Path, mut on_line: impl FnMut(&[u8])) {

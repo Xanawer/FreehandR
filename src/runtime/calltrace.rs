@@ -39,11 +39,21 @@ fn sha(text: &str) -> String {
 /// `items` with a prompt-cache breakpoint on the last content block of each item in `points`.
 pub fn mark_cache_points(items: &[Value], points: &[usize]) -> Vec<Value> {
     let mut out = items.to_vec();
+    mark_cache_points_in_place(&mut out, points);
+    out
+}
+
+pub fn mark_cache_points_in_place(items: &mut [Value], points: &[usize]) {
     for &i in points {
-        if let Some(item) = out.get_mut(i) {
+        if let Some(item) = items.get_mut(i) {
             mark(item);
         }
     }
+}
+
+fn mark_cloned(item: &Value) -> Value {
+    let mut out = item.clone();
+    mark(&mut out);
     out
 }
 
@@ -155,26 +165,40 @@ impl Trace {
         &self.dir
     }
 
-    pub fn put(&mut self, value: &Value) -> String {
+    fn put_buffered(&mut self, value: &Value, pending: &mut String) -> String {
         let (h, _) = pyjson::hash_value(value, COMPACT);
         if !self.seen.contains(&h) {
-            let text = pyjson::to_string(value, COMPACT);
-            let mut line = String::with_capacity(78 + text.len());
-            line.push_str("{\"h\":\"");
-            line.push_str(&h);
-            line.push_str("\",\"v\":");
-            line.push_str(&text);
-            line.push('}');
-            let _ = util::append_line(&self.blobs, &line);
+            pending.push_str("{\"h\":\"");
+            pending.push_str(&h);
+            pending.push_str("\",\"v\":");
+            pyjson::push_to(pending, value, COMPACT);
+            pending.push_str("}\n");
             self.seen.insert(h.clone());
         }
+        h
+    }
+
+    fn flush_blobs(&self, pending: &str) {
+        if !pending.is_empty() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.blobs) {
+                let _ = f.write_all(pending.as_bytes());
+            }
+        }
+    }
+
+    pub fn put(&mut self, value: &Value) -> String {
+        let mut pending = String::new();
+        let h = self.put_buffered(value, &mut pending);
+        self.flush_blobs(&pending);
         h
     }
 
     /// Record a request about to be sent (its items unmarked, `cache_points` beside them); returns its number.
     pub fn request(&mut self, body: &Map<String, Value>, key: &str, turn: i64, cache_points: &[usize]) -> i64 {
         let items = body.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-        let hs: Vec<String> = items.iter().map(|it| self.put(it)).collect();
+        let mut pending = String::new();
+        let hs: Vec<String> = items.iter().map(|it| self.put_buffered(it, &mut pending)).collect();
         let mut keep = 0;
         while keep < hs.len().min(self.last.len()) && hs[keep] == self.last[keep] {
             keep += 1;
@@ -182,13 +206,18 @@ impl Trace {
         let (req_sha, req_bytes) = if cache_points.is_empty() {
             pyjson::hash_object(body, pyjson::DEFAULT)
         } else {
-            let mut b = body.clone();
-            b.insert(key.into(), Value::Array(mark_cache_points(items, cache_points)));
-            pyjson::hash_object(&b, pyjson::DEFAULT)
+            pyjson::hash_object_with_marked(body, key, items, cache_points, mark_cloned, pyjson::DEFAULT)
         };
-        let frame: Map<String, Value> =
-            body.iter().map(|(k, v)| (k.clone(), if k == key { json!(HOLE) } else { v.clone() })).collect();
-        let frame_h = self.put(&Value::Object(frame));
+        let (frame_h, _) = pyjson::hash_object_with_hole(body, key, HOLE, COMPACT);
+        if !self.seen.contains(&frame_h) {
+            pending.push_str("{\"h\":\"");
+            pending.push_str(&frame_h);
+            pending.push_str("\",\"v\":");
+            pyjson::push_object_with_hole(&mut pending, body, key, HOLE, COMPACT);
+            pending.push_str("}\n");
+            self.seen.insert(frame_h.clone());
+        }
+        self.flush_blobs(&pending);
         self.n += 1;
         let mut rec = Map::new();
         rec.insert("n".into(), json!(self.n));
@@ -211,8 +240,10 @@ impl Trace {
     }
 
     pub fn response(&mut self, n: i64, ok: bool, mut fields: Map<String, Value>) {
-        if let Some(Value::Array(out)) = fields.get("output").cloned() {
-            let hs: Vec<Value> = out.iter().map(|it| json!(self.put(it))).collect();
+        if let Some(Value::Array(out)) = fields.remove("output") {
+            let mut pending = String::new();
+            let hs: Vec<Value> = out.iter().map(|it| Value::String(self.put_buffered(it, &mut pending))).collect();
+            self.flush_blobs(&pending);
             fields.insert("output".into(), Value::Array(hs));
         }
         let mut rec = Map::new();
@@ -236,8 +267,10 @@ impl Trace {
 
     /// A context edit: the items before it (without this turn's tail) and after it.
     pub fn edit(&mut self, turn: i64, when: &str, old: &[Value], new: &[Value]) {
-        let before: Vec<String> = old.iter().map(|it| self.put(it)).collect();
-        let after: Vec<String> = new.iter().map(|it| self.put(it)).collect();
+        let mut pending = String::new();
+        let before: Vec<String> = old.iter().map(|it| self.put_buffered(it, &mut pending)).collect();
+        let after: Vec<String> = new.iter().map(|it| self.put_buffered(it, &mut pending)).collect();
+        self.flush_blobs(&pending);
         let (ib, ia): (HashSet<&String>, HashSet<&String>) = (before.iter().collect(), after.iter().collect());
         let removed: Vec<&String> = before.iter().filter(|h| !ia.contains(h)).collect();
         let added: Vec<&String> = after.iter().filter(|h| !ib.contains(h)).collect();

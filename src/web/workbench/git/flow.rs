@@ -1,17 +1,54 @@
 //! The Git header and worktree actions. Summary reads do not start a repository operation.
 use super::*;
 use crate::web::files;
-use std::{collections::HashMap, sync::Mutex, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    sync::{Condvar, Mutex},
+    time::Instant,
+};
 
-type Cache = HashMap<(PathBuf, String), (Instant, Value)>;
+type PrKey = (PathBuf, String);
+type Cache = HashMap<PrKey, (Instant, Value)>;
 #[derive(Default)]
-pub(in crate::web) struct PullRequests(Mutex<Cache>);
+pub(in crate::web) struct PullRequests {
+    cache: Mutex<(Cache, HashSet<PrKey>)>,
+    ready: Condvar,
+}
+
+type GhCacheEntry = Option<(Option<OsString>, bool)>;
+static GH_CACHE: LazyLock<Mutex<GhCacheEntry>> = LazyLock::new(|| Mutex::new(None));
+
+fn has_gh() -> bool {
+    let path = std::env::var_os("PATH");
+    {
+        let guard = GH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, found)) = guard.as_ref() {
+            if cached_path == &path {
+                return *found;
+            }
+        }
+    }
+    let found = util::which("gh").is_some();
+    *GH_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, found));
+    found
+}
 
 impl PullRequests {
     fn get(&self, root: &Path, branch: &str) -> Value {
         let key = (root.to_owned(), branch.into());
-        if let Some((_, pr)) = self.0.lock().unwrap().get(&key).filter(|(t, _)| t.elapsed() < Duration::from_secs(60)) {
-            return pr.clone();
+        {
+            let mut guard = self.cache.lock().unwrap();
+            loop {
+                if let Some((_, pr)) = guard.0.get(&key).filter(|(t, _)| t.elapsed() < Duration::from_secs(60)) {
+                    return pr.clone();
+                }
+                if !guard.1.contains(&key) {
+                    guard.1.insert(key.clone());
+                    break;
+                }
+                guard = self.ready.wait(guard).unwrap();
+            }
         }
         let text = run(root, "gh", &["pr", "view", branch, "--json", "number,url,state,title"], 8).unwrap_or_default();
         let data = serde_json::from_str::<Value>(&text).unwrap_or_default();
@@ -20,9 +57,11 @@ impl PullRequests {
         } else {
             Value::Null
         };
-        let mut cache = self.0.lock().unwrap();
-        cache.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(60));
-        cache.insert(key, (Instant::now(), pr.clone()));
+        let mut guard = self.cache.lock().unwrap();
+        guard.1.remove(&key);
+        guard.0.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(60));
+        guard.0.insert(key, (Instant::now(), pr.clone()));
+        self.ready.notify_all();
         pr
     }
 }
@@ -43,6 +82,9 @@ fn web_url(remote: &str) -> Option<String> {
 }
 
 fn main_tree(root: &Path) -> Result<PathBuf> {
+    if root.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Ok(root.to_path_buf());
+    }
     let trees = worktrees(root)?;
     let path = trees.first().map(|t| s(t, "worktree")).unwrap_or_default();
     if path.is_empty() {
@@ -108,27 +150,40 @@ pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> 
         return Ok(json!({"repo":false}));
     };
     let root = &dir;
-    let st = status_v2(root)?;
+    let (st, remotes, branches_raw, main) = std::thread::scope(|sc| {
+        let st_h = sc.spawn(|| status_v2(root));
+        let rem_h = sc.spawn(|| query(root, &["remote"]));
+        let br_h = sc
+            .spawn(|| git(root, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"]));
+        let main = main_tree(root);
+        (st_h.join().unwrap(), rem_h.join().unwrap(), br_h.join().unwrap(), main)
+    });
+    let st = st?;
+    let branches_raw = branches_raw?;
+    let main = main?;
     let (branch, files, upstream, mut ahead, behind) = (st.branch, st.files, st.upstream, st.ahead, st.behind);
-    let remotes = query(root, &["remote"]);
-    if upstream.is_empty() && !branch.is_empty() && !st.initial {
-        ahead = query(root, &["rev-list", "--count", "HEAD"]).parse().unwrap_or(0);
-    }
     let remote = upstream.split_once('/').map(|(r, _)| r).unwrap_or_else(|| pick_remote(&remotes));
-    let branches = git(root, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])?;
-    let branches = branches.lines().collect::<Vec<_>>();
-    let head = if remote.is_empty() {
-        String::new()
-    } else {
-        query(root, &["symbolic-ref", "--quiet", "--short", &format!("refs/remotes/{remote}/HEAD")])
-    };
+    let branches = branches_raw.lines().collect::<Vec<_>>();
+    let need_ahead = upstream.is_empty() && !branch.is_empty() && !st.initial;
+    let (ahead_opt, head, web_raw) = std::thread::scope(|sc| {
+        let ahead_h =
+            need_ahead.then(|| sc.spawn(|| query(root, &["rev-list", "--count", "HEAD"]).parse().unwrap_or(0)));
+        let head_h = (!remote.is_empty()).then(|| {
+            let r = format!("refs/remotes/{remote}/HEAD");
+            sc.spawn(move || query(root, &["symbolic-ref", "--quiet", "--short", &r]))
+        });
+        let web = if remote.is_empty() { String::new() } else { query(root, &["remote", "get-url", remote]) };
+        (ahead_h.map(|h| h.join().unwrap()), head_h.map(|h| h.join().unwrap()).unwrap_or_default(), web)
+    });
+    if let Some(n) = ahead_opt {
+        ahead = n;
+    }
     let base = head
         .split_once('/')
         .map(|(_, branch)| branch)
         .unwrap_or_else(|| ["main", "master", "trunk"].into_iter().find(|b| branches.contains(b)).unwrap_or_default());
-    let main = main_tree(root)?;
-    let web = if remote.is_empty() { None } else { web_url(&query(root, &["remote", "get-url", remote])) };
-    let gh = util::which("gh").is_some();
+    let web = if remote.is_empty() { None } else { web_url(&web_raw) };
+    let gh = has_gh();
     let pr = if pr && gh && !remote.is_empty() && !branch.is_empty() && branch != base {
         hub.pull_requests.get(root, &branch)
     } else {
@@ -205,7 +260,7 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
     if s(&state, "upstream").is_empty() || state["ahead"] != 0 {
         push(root)?;
     }
-    hub.pull_requests.0.lock().unwrap().remove(&(root.into(), branch.into()));
+    hub.pull_requests.cache.lock().unwrap().0.remove(&(root.into(), branch.into()));
     if state["gh"] == true {
         let mut args = vec!["pr", "create", "--head", branch];
         if !base.is_empty() {

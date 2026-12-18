@@ -31,6 +31,34 @@ fn models_key(cfg: &Config) -> Value {
 }
 
 pub fn scope(cfg: &Config) -> String {
+    use std::cell::RefCell;
+    type FastKey = (String, String, String, String, String);
+    thread_local! {
+        static FAST: RefCell<Option<(FastKey, String)>> = const { RefCell::new(None) };
+    }
+    if cfg.get("gateway").and_then(Value::as_object).is_none() {
+        let cid = setting(cfg, "connection_id", "current");
+        let prov = setting(cfg, "provider", providers::RESPONSES);
+        let base = setting(cfg, "api_base", "");
+        let env = setting(cfg, "api_key_env", "");
+        let auth = setting(cfg, "auth", "auto");
+        let hit = FAST.with(|cell| {
+            let guard = cell.borrow();
+            guard.as_ref().and_then(|(k, v)| {
+                (k.0 == cid && k.1 == prov && k.2 == base && k.3 == env && k.4 == auth).then(|| v.clone())
+            })
+        });
+        if let Some(v) = hit {
+            return v;
+        }
+        let identity = json!([cid, [prov, base, env, auth]]);
+        let digest = util::sha_hex(pyjson::dumps(&identity).as_bytes());
+        FAST.with(|cell| {
+            *cell.borrow_mut() =
+                Some(((cid.into(), prov.into(), base.into(), env.into(), auth.into()), digest.clone()));
+        });
+        return digest;
+    }
     let identity = json!([setting(cfg, "connection_id", "current"), models_key(cfg)]);
     util::sha_hex(pyjson::dumps(&identity).as_bytes())
 }

@@ -72,7 +72,7 @@ pub(super) fn read(path: &Path, limit: u64, msg: &str) -> Result<Vec<u8>> {
     if meta.len() > limit {
         return Err(Error::new(413, msg));
     }
-    let mut data = vec![];
+    let mut data = Vec::with_capacity(meta.len() as usize);
     file.take(limit + 1).read_to_end(&mut data)?;
     if data.len() as u64 > limit {
         return Err(Error::new(413, msg));

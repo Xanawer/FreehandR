@@ -68,24 +68,34 @@ pub fn capture(cmd: &mut Command, input: &[u8], timeout: Duration, limit: usize)
         let rem_ms = (end - now).as_millis().clamp(1, u16::MAX as u128) as u16;
         let (mut in_ready, mut out_ready, mut err_ready) = (false, false, false);
         {
-            let mut fds = Vec::with_capacity(3);
+            let seed = stdin
+                .as_ref()
+                .map(|p| PollFd::new(p.as_fd(), PollFlags::POLLOUT))
+                .or_else(|| stdout.as_ref().map(|p| PollFd::new(p.as_fd(), PollFlags::POLLIN)))
+                .or_else(|| stderr.as_ref().map(|p| PollFd::new(p.as_fd(), PollFlags::POLLIN)))
+                .unwrap();
+            let mut fds = [seed.clone(), seed.clone(), seed];
             let mut tags = [0u8; 3];
+            let mut count = 0usize;
             if let Some(p) = &stdin {
-                tags[fds.len()] = 0;
-                fds.push(PollFd::new(p.as_fd(), PollFlags::POLLOUT));
+                tags[count] = 0;
+                fds[count] = PollFd::new(p.as_fd(), PollFlags::POLLOUT);
+                count += 1;
             }
             if let Some(p) = &stdout {
-                tags[fds.len()] = 1;
-                fds.push(PollFd::new(p.as_fd(), PollFlags::POLLIN));
+                tags[count] = 1;
+                fds[count] = PollFd::new(p.as_fd(), PollFlags::POLLIN);
+                count += 1;
             }
             if let Some(p) = &stderr {
-                tags[fds.len()] = 2;
-                fds.push(PollFd::new(p.as_fd(), PollFlags::POLLIN));
+                tags[count] = 2;
+                fds[count] = PollFd::new(p.as_fd(), PollFlags::POLLIN);
+                count += 1;
             }
-            match poll(&mut fds, PollTimeout::from(rem_ms)) {
+            match poll(&mut fds[..count], PollTimeout::from(rem_ms)) {
                 Ok(0) => continue,
                 Ok(_) => {
-                    for (idx, pfd) in fds.iter().enumerate() {
+                    for (idx, pfd) in fds[..count].iter().enumerate() {
                         if pfd.revents().is_some_and(|r| !r.is_empty()) {
                             match tags[idx] {
                                 0 => in_ready = true,

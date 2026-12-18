@@ -431,7 +431,7 @@ impl Store {
 
     pub fn has_oauth(&self, p: OAuth) -> bool {
         let key = if p == OAuth::ClaudeCode { "binary" } else { "refresh_token" };
-        self.load().get("oauth").is_some_and(|v| v[p.id()][key].as_str().is_some_and(|s| !s.is_empty()))
+        self.load_arc().get("oauth").is_some_and(|v| v[p.id()][key].as_str().is_some_and(|s| !s.is_empty()))
     }
 
     pub fn remove_oauth(&self, p: OAuth) -> std::io::Result<()> {
@@ -452,23 +452,25 @@ impl Store {
     }
 
     fn oauth_token_at(&self, p: OAuth, force: bool, url: &str) -> Result<String, AuthError> {
-        let mut data = self.load();
-        let record = |data: &Obj| data.get("oauth").map(|o| o[p.id()].clone()).unwrap_or_default();
-        let seen = record(&data);
         let fresh = |r: &Value| {
             r["expires_at"].as_f64().unwrap_or_default() > util::now() + super::REFRESH_MARGIN_S
                 && r["access_token"].as_str().is_some_and(|s| !s.is_empty())
                 && r["refresh_token"].as_str().is_some_and(|s| !s.is_empty())
         };
-        if !force && fresh(&seen) {
-            return Ok(seen["access_token"].as_str().unwrap_or_default().into());
-        }
+        let seen_access = {
+            let data = self.load_arc();
+            let seen = data.get("oauth").map(|o| &o[p.id()]).unwrap_or(&Value::Null);
+            if !force && fresh(seen) {
+                return Ok(seen["access_token"].as_str().unwrap_or_default().into());
+            }
+            seen["access_token"].as_str().map(str::to_owned)
+        };
         // Refresh tokens rotate. Re-read after taking the cross-process lock so another window can win.
         let _lock = self.locked().map_err(io_error)?;
-        data = self.load();
-        let current = record(&data);
+        let mut data = self.load();
+        let current = data.get("oauth").map(|o| o[p.id()].clone()).unwrap_or_default();
         let refresh = current["refresh_token"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| p.need_login())?;
-        if fresh(&current) && seen["access_token"] != current["access_token"] {
+        if fresh(&current) && seen_access.as_deref() != current["access_token"].as_str() {
             return Ok(current["access_token"].as_str().unwrap_or_default().into());
         }
         let fields = [("grant_type", "refresh_token"), ("client_id", p.client()), ("refresh_token", refresh)];

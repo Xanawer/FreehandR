@@ -273,19 +273,29 @@ pub fn truncate_middle(text: &str, limit: usize, full_path: Option<&str>) -> Str
 
 /// `f"{n:,}"`.
 pub fn thousands(n: i64) -> String {
-    let s = n.unsigned_abs().to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
+    let mut digits = [0u8; 20];
+    let mut v = n.unsigned_abs();
+    let mut pos = digits.len();
+    loop {
+        pos -= 1;
+        digits[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let slice = &digits[pos..];
+    let mut out = String::with_capacity(slice.len() + slice.len() / 3 + usize::from(n < 0));
+    if n < 0 {
+        out.push('-');
+    }
+    for (i, &b) in slice.iter().enumerate() {
+        if i > 0 && (slice.len() - i).is_multiple_of(3) {
             out.push(',');
         }
-        out.push(c);
+        out.push(b as char);
     }
-    if n < 0 {
-        format!("-{out}")
-    } else {
-        out
-    }
+    out
 }
 
 /// The message inside a service's error body: {"error": {"message"}} (OpenAI, Anthropic, most gateways), a list of
@@ -474,6 +484,7 @@ impl From<Cancelled> for CallFail {
 #[derive(Default)]
 pub struct Shared {
     pub cancel: Arc<AtomicBool>,
+    cancel_notify: tokio::sync::Notify,
     inbox: Mutex<Vec<(String, Vec<Value>)>>,
     live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
     ws_off: AtomicBool,
@@ -483,10 +494,21 @@ impl Shared {
     /// Stop the running turn: the model call is abandoned, the running command is killed.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            let notified = self.cancel_notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Keep a whole message for the next call.
@@ -622,6 +644,7 @@ pub struct Agent {
     response_started: bool,
     retry_waited: f64,
     no_stream_options: bool,
+    tools_cache: Vec<Value>,
 }
 
 fn ival(m: &Map<String, Value>, k: &str) -> i64 {
@@ -709,7 +732,13 @@ impl Hooks for CallHooks<'_> {
             self.summary.clear();
         }
         if let Some(obs) = self.observer.as_mut() {
-            obs("stream", &json!({"event": kind, "data": data}));
+            let payload = match kind {
+                "response.output_text.delta" | "response.reasoning_summary_text.delta" => {
+                    json!({"event": kind, "data": {"delta": data.get("delta").and_then(Value::as_str).unwrap_or("")}})
+                }
+                _ => json!({"event": kind, "data": {}}),
+            };
+            obs("stream", &payload);
         }
         Ok(())
     }
@@ -737,6 +766,7 @@ impl Agent {
         }
         let user =
             std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "the current user".into());
+        let tools_cache = tool_specs(&user);
         let meta = obj(json!({
             "turn": 0, "t0": float(util::now()), "status": "running", "finish_summary": null, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
@@ -787,11 +817,12 @@ impl Agent {
             response_started: false,
             retry_waited: 0.0,
             no_stream_options: false,
+            tools_cache,
         })
     }
 
     pub fn tools(&self) -> Vec<Value> {
-        tool_specs(&self.user)
+        self.tools_cache.clone()
     }
 
     pub fn model(&self) -> String {
@@ -810,10 +841,14 @@ impl Agent {
         if self.log_to_stderr {
             eprintln!("{line}");
         }
-        self.observe("log", json!({"message": msg}));
+        self.observe_with("log", || json!({"message": msg}));
     }
 
     pub fn observe(&mut self, kind: &str, data: Value) {
+        self.observe_with(kind, || data);
+    }
+
+    fn observe_with(&mut self, kind: &str, data: impl FnOnce() -> Value) {
         if let Some(obs) = self.observer.as_mut() {
             match kind {
                 "model_call" => self.partial = Some((self.items.len(), String::new())),
@@ -825,7 +860,8 @@ impl Agent {
                 "compaction_start" | "compaction" | "compaction_failed" => self.partial = None,
                 _ => {}
             }
-            obs(kind, &data);
+            let payload = data();
+            obs(kind, &payload);
         }
     }
 
@@ -1106,13 +1142,11 @@ each got an error result. Re-run them if still needed."
         };
         self.notes.push(format!("[harness] loaded your edited transcript.json ({before} -> {n_items} items{kept})."));
         let t0 = self.context_est.unwrap_or_else(|| ival(&self.meta, "last_context_tokens"));
-        let (t1, i0, i1) = images::estimate_tokens(t0, &Value::Array(old.clone()), &Value::Array(items.clone()));
+        let old_val = Value::Array(old);
+        let items_val = Value::Array(items);
+        let (t1, i0, i1) = images::estimate_tokens(t0, &old_val, &items_val);
         self.context_est = t1;
-        let viewed = if when != "between turns" {
-            images::viewed_images(&Value::Array(old), &Value::Array(items))
-        } else {
-            None
-        };
+        let viewed = if when != "between turns" { images::viewed_images(&old_val, &items_val) } else { None };
         let t0v = if t0 != 0 { json!(t0) } else { Value::Null };
         self.journal(
             "transcript_edit",
@@ -1178,6 +1212,8 @@ each got an error result. Re-run them if still needed."
                 Some(items) => {
                     self.items = items;
                     self.transcript_sha = sha_hex(&raw);
+                    self.saved_stamp = util::FileStamp::path(&p);
+                    self.saved_bytes = raw.len();
                 }
                 None => {
                     let path = self.state_dir.join("transcript.last_good.json");
@@ -1188,6 +1224,8 @@ each got an error result. Re-run them if still needed."
                         .cloned()
                         .ok_or_else(|| format!("transcript.json and {} hold no transcript", path.display()))?;
                     self.transcript_sha = String::new();
+                    self.saved_stamp = None;
+                    self.saved_bytes = 0;
                 }
             }
             self.saved_len = self.items.len();
@@ -1305,7 +1343,6 @@ each got an error result. Re-run them if still needed."
         self.response_started = false;
         let idle_ms = self.cfg.get("stream_idle_timeout_ms").and_then(Value::as_f64).unwrap_or(300000.0);
         let idle = Duration::from_secs_f64((idle_ms / 1000.0).max(0.001));
-        let tools = if self.summary_input.is_some() { vec![] } else { self.tools() };
         let provider = self.provider.clone();
         let session_id = self.meta.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
         let turn = ival(&self.meta, "turn");
@@ -1328,6 +1365,7 @@ each got an error result. Re-run them if still needed."
                 summary_input,
                 compacting,
                 shared,
+                tools_cache,
                 ..
             } = self;
             let mut hooks = CallHooks {
@@ -1349,7 +1387,7 @@ each got an error result. Re-run them if still needed."
                     cfg: &s.cfg,
                     prompt: compaction::SYSTEM,
                     items: &s.items,
-                    tools: &tools,
+                    tools: &[],
                     session_id: &session_id,
                     request_ends: &mut summary_ends,
                     no_stream_options,
@@ -1358,7 +1396,7 @@ each got an error result. Re-run them if still needed."
                     cfg,
                     prompt,
                     items,
-                    tools: &tools,
+                    tools: tools_cache,
                     session_id: &session_id,
                     request_ends,
                     no_stream_options,
@@ -1806,16 +1844,24 @@ because waiting does not start a server"),
     }
 
     fn request_fingerprint(&self) -> String {
-        compaction::request_fingerprint(&json!(self.model()), self.provider.name(), &self.prompt, &self.tools())
+        compaction::request_fingerprint(&json!(self.model()), self.provider.name(), &self.prompt, &self.tools_cache)
     }
 
     pub fn context_tokens(&self) -> i64 {
-        compaction::context_tokens(&self.meta, &self.items, &self.prompt, &self.tools(), self.request_fingerprint())
+        compaction::context_tokens(&self.meta, &self.items, &self.prompt, &self.tools_cache, self.request_fingerprint())
     }
 
     /// Replace the older history with a summary: opt-in, and a last resort while it is off. Returns whether the
     /// transcript was compacted.
     pub fn compact_context(&mut self, force: bool) -> Result<bool, Cancelled> {
+        self.compact_context_with(force, None).map(|(compacted, _)| compacted)
+    }
+
+    fn compact_context_with(
+        &mut self,
+        force: bool,
+        req_fp: Option<(&str, bool)>,
+    ) -> Result<(bool, Option<String>), Cancelled> {
         let mut opts = compaction::settings(&self.cfg);
         let enabled = truthy(opts.get("enabled"));
         if !enabled {
@@ -1825,14 +1871,41 @@ because waiting does not start a server"),
         }
         let limit = compaction::threshold(&self.cfg, &opts);
         if !force && limit.is_none() {
-            return Ok(false);
+            return Ok((false, None));
         }
-        let before = self.context_tokens();
+        let owned_fp;
+        let (fp, want_full) = match req_fp {
+            Some((s, want)) => (s, want),
+            None => {
+                owned_fp = self.request_fingerprint();
+                (owned_fp.as_str(), false)
+            }
+        };
+        let (before, full_prefix) = compaction::context_tokens_and_prefix(
+            &self.meta,
+            &self.items,
+            &self.prompt,
+            &self.tools_cache,
+            fp,
+            want_full && !force,
+        );
         if !force && limit.map(|l| before <= l).unwrap_or(true) {
-            return Ok(false);
+            return Ok((false, full_prefix));
         }
         let keep = opts.get("keep_recent_tokens").and_then(Value::as_i64).unwrap_or(20000);
-        let Some(prepared) = compaction::prepare(&self.items, keep) else { return Ok(false) };
+        let Some(prepared) = compaction::prepare(&self.items, keep) else {
+            return Ok((false, full_prefix));
+        };
+        self.compact_prepared(prepared, before, force, enabled).map(|ok| (ok, None))
+    }
+
+    fn compact_prepared(
+        &mut self,
+        prepared: compaction::Prepared,
+        before: i64,
+        force: bool,
+        enabled: bool,
+    ) -> Result<bool, Cancelled> {
         self.check_cancel()?;
         let original = self.items.clone();
         let original_cfg = self.cfg.clone();
@@ -2115,9 +2188,8 @@ because waiting does not start a server"),
         if size <= 4_000_000 {
             fh.read_to_end(&mut raw)?;
         } else {
-            let mut head = vec![0u8; 2_000_000];
-            fh.read_exact(&mut head)?;
-            raw.extend_from_slice(&head);
+            raw.resize(2_000_000, 0);
+            fh.read_exact(&mut raw)?;
             raw.extend_from_slice(
                 format!("\n…[{} bytes omitted here; full output: {}]…\n", size - 4_000_000, outfile.display())
                     .as_bytes(),
@@ -2477,8 +2549,12 @@ because waiting does not start a server"),
             }
             let turn = ival(&self.meta, "turn") + 1;
             self.meta.insert("turn".into(), json!(turn));
+            let compaction_on = compaction::enabled(&self.cfg);
+            let req_fp = if compaction_on || !overflow_compacted { Some(self.request_fingerprint()) } else { None };
+            let mut cached_full = None;
             if !overflow_compacted {
-                self.compact_context(false)?;
+                let (_, full) = self.compact_context_with(false, req_fp.as_deref().map(|s| (s, compaction_on)))?;
+                cached_full = full;
             }
             if let Some(mc) = max_cost {
                 if fval(&self.meta, "cost_usd") >= mc {
@@ -2493,11 +2569,16 @@ because waiting does not start a server"),
                     self.append_note(note);
                     self.journal("progress_reminder", json!({"count": p.sent}));
                     self.save_transcript(true)?;
+                    cached_full = None;
                 }
             }
             self.observe("model_call", json!({"turn": turn}));
-            let checkpoint = if compaction::enabled(&self.cfg) {
-                Some(compaction::usage_checkpoint(&self.items, self.request_fingerprint()))
+            let checkpoint = if compaction_on {
+                let fp = req_fp.unwrap_or_else(|| self.request_fingerprint());
+                Some(match cached_full {
+                    Some(prefix) => json!({"count": self.items.len(), "prefix": prefix, "request": fp}),
+                    None => compaction::usage_checkpoint(&self.items, fp),
+                })
             } else {
                 None
             };
@@ -2693,7 +2774,7 @@ because waiting does not start a server"),
                     let _ = gate.recv();
                     self.check_cancel()?;
                 }
-                self.observe("tool_start", json!({"name": name, "args": args, "output": output}));
+                self.observe_with("tool_start", || json!({"name": &name, "args": &args, "output": &output}));
                 if result.is_none() {
                     result = Some(if name == "bash" {
                         match self.tool_bash(&args, k) {
@@ -2713,7 +2794,7 @@ because waiting does not start a server"),
                 let result = result.unwrap_or_default();
                 let item = self.provider.tool_result(&call_id, &result);
                 self.items.push(item);
-                self.observe("tool_end", json!({"name": name, "args": args, "result": result}));
+                self.observe_with("tool_end", || json!({"name": &name, "args": &args, "result": &result}));
             }
             self.load_transcript_if_edited("mid-turn"); // edited through bash during this turn: keep the edit
             self.flush_notes(); // so transcript.json is exactly what the next call sends

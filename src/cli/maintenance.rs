@@ -195,7 +195,8 @@ impl Sweep {
             }
             let output = dir.join("log/outputs");
             let when = modified(&dir.join(".state/meta.json")).or_else(|| modified(&dir));
-            if !when.is_some_and(|t| t < cutoff) || entries(&output)?.is_empty() {
+            let empty_output = fs::read_dir(&output).map_or(true, |mut rd| rd.next().is_none());
+            if !when.is_some_and(|t| t < cutoff) || empty_output {
                 continue;
             }
             let lock = dir.join(".state/session.lock");
@@ -210,6 +211,7 @@ impl Sweep {
             };
             self.remove(&output, &format!("sessions/{}/log/outputs", name(&dir)))?;
         }
+        let has_git = !self.dry && util::which("git").is_some();
         for repo in entries(&home.join("snapshots"))? {
             if !directory(&repo) {
                 continue;
@@ -233,7 +235,7 @@ impl Sweep {
                     continue;
                 }
             }
-            if !self.dry && repo.join("HEAD").is_file() && util::which("git").is_some() {
+            if has_git && repo.join("HEAD").is_file() {
                 let mut cmd = Command::new("git");
                 cmd.args(["-c", "gc.autoDetach=false", "-c", "core.hooksPath=/dev/null", "--git-dir"])
                     .arg(&repo)

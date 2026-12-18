@@ -62,7 +62,11 @@ const BACKGROUND: &[u8] = b"\x1b]11;?\x1b\\";
 /// A non-interactive turn has no keyboard loop. Ask once before it starts, without subscribing to reports.
 pub(crate) fn headless() -> io::Result<()> {
     use nix::sys::termios::{tcgetattr, tcsetattr, LocalFlags, SetArg, SpecialCharacterIndices, Termios};
-    if !theme::auto() || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !theme::auto()
+        || !io::stdin().is_terminal()
+        || !io::stdout().is_terminal()
+        || std::env::var("TERM").is_ok_and(|t| matches!(t.as_str(), "dumb" | "linux"))
+    {
         return Ok(());
     }
     struct Restore(Termios);

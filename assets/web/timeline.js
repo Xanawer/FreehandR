@@ -170,22 +170,26 @@ function conversationTimeline(log, beforeJump) {
     let currentBtn = null;
     for (const button of marks.children) {
       const current = active >= Number(button.dataset.start) && active <= Number(button.dataset.end);
+      if (current) currentBtn = button;
+    }
+    const scrollMeasure = currentBtn && !engaged()
+      ? { top: currentBtn.offsetTop, height: currentBtn.offsetHeight, sTop: marks.scrollTop, cH: marks.clientHeight }
+      : null;
+    for (const button of marks.children) {
+      const current = button === currentBtn;
       if (current) {
         if (button.getAttribute("aria-current") !== "step") button.setAttribute("aria-current", "step");
         if (button.tabIndex !== 0) button.tabIndex = 0;
-        currentBtn = button;
       } else {
         if (button.hasAttribute("aria-current")) button.removeAttribute("aria-current");
         if (button.tabIndex !== -1) button.tabIndex = -1;
       }
     }
-    if (currentBtn && !engaged()) {
-      const top = currentBtn.offsetTop, height = currentBtn.offsetHeight;
-      if (top < marks.scrollTop || top + height > marks.scrollTop + marks.clientHeight) {
-        marks.scrollTop = top - marks.clientHeight / 2;
-      }
+    if (scrollMeasure) {
+      const { top, height, sTop, cH } = scrollMeasure;
+      if (top < sTop || top + height > sTop + cH) marks.scrollTop = top - cH / 2;
     }
-    placePreview();
+    if (!preview.hidden) placePreview();
   }
   function schedule() { if (!frame) frame = requestAnimationFrame(update); }
   rail.addEventListener("keydown", (event) => {
@@ -216,13 +220,18 @@ function conversationTimeline(log, beforeJump) {
   document.addEventListener("pointerdown", (event) => {
     if (!rail.contains(event.target) && !preview.contains(event.target)) hide();
   });
-  marks.addEventListener("scroll", placePreview, { passive: true });
+  let previewFrame = 0;
+  marks.addEventListener("scroll", () => {
+    if (preview.hidden || previewFrame) return;
+    previewFrame = requestAnimationFrame(() => { previewFrame = 0; placePreview(); });
+  }, { passive: true });
   log.addEventListener("scroll", schedule, { passive: true });
   window.addEventListener("resize", schedule);
   new ResizeObserver(schedule).observe(log);
-  new MutationObserver(() => {
-    dirty = true;
-    schedule();
+  new MutationObserver((records) => {
+    const affectsTurns = records.some((r) => [...r.addedNodes, ...r.removedNodes].some(
+      (n) => n.nodeType === 1 && n.classList.contains("you")));
+    if (affectsTurns) { dirty = true; schedule(); }
   }).observe(log, { childList: true });
   log.addEventListener("load", schedule, true);
   log.addEventListener("toggle", schedule, true);

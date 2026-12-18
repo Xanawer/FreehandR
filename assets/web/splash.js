@@ -20,10 +20,11 @@
   document.body.prepend(overlay);
   root.classList.add("splashing");
 
-  let done = false;
+  let done = false, skipHandler = null;
   function finish() {
     if (done) return;
     done = true;
+    if (skipHandler) { removeEventListener("keydown", skipHandler); skipHandler = null; }
     overlay.remove();
     root.classList.remove("splashing");
   }
@@ -130,6 +131,7 @@
       const t = performance.now() - start;
       if (t < T.move[0]) start = performance.now() - T.move[0];
     };
+    skipHandler = skip;
     overlay.addEventListener("pointerdown", skip);
     addEventListener("keydown", skip, { once: true });
     start = performance.now();

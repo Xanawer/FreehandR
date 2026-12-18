@@ -221,19 +221,44 @@ pub(crate) fn search<'a>(
         .collect()
 }
 
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let Some((&first, _)) = needle_lower.split_first() else { return true };
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first || b == first_upper) && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn line_match(dir: &Path, needle: &str) -> Option<String> {
     use crate::{export, util::s};
     use std::io::{BufRead, BufReader};
     let f = std::fs::File::open(dir.join("log/journal.jsonl")).ok()?;
     let mut reader = BufReader::with_capacity(32 * 1024, f);
     let mut line_buf = String::with_capacity(1024);
+    let ascii = needle.is_ascii();
+    let needle_bytes = needle.as_bytes();
     let mut any_hit = false;
     loop {
         line_buf.clear();
         match reader.read_line(&mut line_buf) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                if line_buf.to_lowercase().contains(needle) {
+                let matched = if ascii {
+                    contains_ascii_icase(line_buf.as_bytes(), needle_bytes)
+                } else {
+                    line_buf.to_lowercase().contains(needle)
+                };
+                if matched {
                     any_hit = true;
                     break;
                 }
@@ -244,6 +269,9 @@ fn line_match(dir: &Path, needle: &str) -> Option<String> {
         return None;
     }
     export::active_messages(dir).iter().flat_map(|e| s(e, "text").lines()).map(str::trim).find_map(|line| {
+        if ascii && !contains_ascii_icase(line.as_bytes(), needle_bytes) {
+            return None;
+        }
         let lower = line.to_lowercase();
         let index = lower[..lower.find(needle)?].chars().count();
         let mut snippet = if index > 40 { "…".to_string() } else { String::new() };

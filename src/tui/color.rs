@@ -210,16 +210,23 @@ fn convert_into(text: &str, system: Depth, log: bool, out: &mut String) {
     let bytes = text.as_bytes();
     let mut last = 0;
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 2 < bytes.len() && bytes[i + 1] == b'[' {
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
+        i += rel;
+        if i + 2 < bytes.len() && bytes[i + 1] == b'[' {
             let start = i + 2;
             let mut j = start;
             while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
                 j += 1;
             }
             if j > start && j < bytes.len() && bytes[j] == b'm' {
+                let params = &text[start..j];
+                // When colors are enabled, SGR sequences without 38/48 pass through verbatim.
+                if system.is_some() && !params.contains("38") && !params.contains("48") {
+                    i = j + 1;
+                    continue;
+                }
                 out.push_str(&text[last..i]);
-                rewrite_sgr(&text[start..j], system, log, out);
+                rewrite_sgr(params, system, log, out);
                 i = j + 1;
                 last = i;
                 continue;

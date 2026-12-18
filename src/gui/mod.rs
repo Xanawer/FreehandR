@@ -82,11 +82,13 @@ struct Open {
     draft: Draft,
     imports: media::Imports,
     was_busy: bool,
+    last_title: String,
 }
 
 impl Open {
     fn new(chat: Chat) -> Self {
-        Self { chat, draft: Draft::default(), was_busy: false, imports: Default::default() }
+        let last_title = chat.title.clone();
+        Self { chat, draft: Draft::default(), was_busy: false, imports: Default::default(), last_title }
     }
 
     fn has_draft(&self) -> bool {
@@ -101,7 +103,7 @@ enum Dialog {
     Rewind(Box<rewind::Review>),
     Settings,
     Rename { dir: PathBuf, text: String },
-    Trust { cwd: PathBuf },
+    Trust { cwd: PathBuf, key: String, shown: String },
     Switch { dir: PathBuf, target: crate::chat::connection::Target },
     Delete { dir: PathBuf, title: String },
 }
@@ -368,7 +370,9 @@ impl App {
             return;
         }
         if o.chat.dir.is_none() && !o.chat.is_loose() && session::trust(&o.chat.cwd).is_none() {
-            self.dialog = Some(Dialog::Trust { cwd: o.chat.cwd.clone() });
+            let key = session::project_key(&o.chat.cwd);
+            let shown = short_path(&key);
+            self.dialog = Some(Dialog::Trust { cwd: o.chat.cwd.clone(), key, shown });
             return;
         }
         let first = o.chat.dir.is_none();
@@ -433,9 +437,14 @@ impl App {
             if let Some(error) = o.imports.poll(&mut o.draft) {
                 attachment_error = Some(error);
             }
-            let old_title = o.chat.title.clone();
-            o.chat.poll();
-            ended |= old_title != o.chat.title;
+            let changed = o.chat.poll();
+            if changed {
+                let before = &o.last_title;
+                if *before != o.chat.title {
+                    o.last_title.clone_from(&o.chat.title);
+                    ended = true;
+                }
+            }
             o.chat.restore(&mut o.draft);
             if o.was_busy && !o.chat.busy() {
                 ended = true;
@@ -896,14 +905,6 @@ impl App {
         let started = chat.dir.is_some();
         let title = if chat.title.is_empty() { "New conversation".to_string() } else { chat.title.clone() };
         let dir = chat.dir.clone();
-        let cached_flags = dir.as_deref().and_then(|d| {
-            self.sessions.iter().find(|i| i.path == d).map(|i| {
-                (
-                    i.data.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
-                    i.data.get("archived").and_then(|x| x.as_bool()).unwrap_or(false),
-                )
-            })
-        });
         let mut chosen: Option<MenuItem> = None;
         let rect = ui.max_rect();
         let mut left = rect.left();
@@ -921,6 +922,12 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let r = view::icon_button(ui, "moreVertical", 16.0, 28.0, p.muted, "");
                     view::menu(&r, p).width(SESSION_MENU_WIDTH).show(|ui| {
+                        let cached_flags = self.sessions.iter().find(|i| i.path == d).map(|i| {
+                            (
+                                i.data.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
+                                i.data.get("archived").and_then(|x| x.as_bool()).unwrap_or(false),
+                            )
+                        });
                         let (pinned, archived) =
                             cached_flags.unwrap_or_else(|| (flag_of(d, "pinned"), flag_of(d, "archived")));
                         chosen = session_menu(ui, pinned, archived);
@@ -1036,7 +1043,22 @@ impl App {
         // The toggle takes effect in show. Focus the checked choice once, not as the user scrolls away.
         let opening = !menu.is_open();
         menu.show(|ui| {
-            let projects = store::projects(&self.sessions, &self.settings.projects, current.as_deref());
+            let cached_projects = self.sidebar_cache.as_ref().filter(|c| {
+                c.key.sessions_rev == self.sessions_rev
+                    && c.key.sessions_len == self.sessions.len()
+                    && c.key.added_len == self.settings.projects.added.len()
+                    && c.key.hidden_len == self.settings.projects.hidden.len()
+                    && c.key.query.is_empty()
+                    && c.key.shown_cwd == current
+            });
+            let owned;
+            let projects: &[store::Project] = match cached_projects {
+                Some(c) => &c.groups,
+                None => {
+                    owned = store::projects(&self.sessions, &self.settings.projects, current.as_deref());
+                    &owned
+                }
+            };
             let choice = |ui: &mut Ui, name: &str, selected: bool| {
                 let row = view::menu_row(ui, name, selected, p.ink);
                 if opening && selected {
@@ -1220,7 +1242,7 @@ impl App {
                 }
                 Dialog::Switch { dir, target }
             }
-            Dialog::Trust { cwd } => {
+            Dialog::Trust { cwd, key, shown } => {
                 let mut answer: Option<bool> = None;
                 let r = modal.show(&ctx, |ui| {
                     ui.set_width(436.0);
@@ -1236,10 +1258,8 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 icons::icon(ui, "folder", 15.0, p.muted);
-                                let path = session::project_key(&cwd);
-                                let shown = short_path(&path);
-                                let text = RichText::new(shown).font(theme::mono(12.5)).color(p.soft);
-                                ui.add(egui::Label::new(text).wrap()).on_hover_text(path);
+                                let text = RichText::new(&shown).font(theme::mono(12.5)).color(p.soft);
+                                ui.add(egui::Label::new(text).wrap()).on_hover_text(&key);
                             });
                         });
                     ui.add_space(8.0);
@@ -1268,7 +1288,7 @@ impl App {
                         Err(e) => self.say(e, true),
                     }
                 }
-                Dialog::Trust { cwd }
+                Dialog::Trust { cwd, key, shown }
             }
             Dialog::Repos(mut picker) => {
                 let r = modal.show(&ctx, |ui| picker.show(ui, p));
@@ -1820,6 +1840,9 @@ fn project_filter(ui: &mut Ui, query: &mut String, p: &Palette) -> bool {
 fn project_head(ui: &mut Ui, g: &store::Project, folded: bool, here: bool, p: &Palette) -> Option<HeadClick> {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
     let menu_id = Id::unique(("proj-menu", &g.path));
+    if !ui.is_rect_visible(rect) && !egui::Popup::is_id_open(ui.ctx(), menu_id) {
+        return None;
+    }
     let hot = r.hovered() || ui.rect_contains_pointer(rect) || egui::Popup::is_id_open(ui.ctx(), menu_id);
     if hot {
         ui.painter().rect_filled(rect, 8.0, p.hover);
@@ -1900,6 +1923,9 @@ fn session_row(
     }
     // Keep drawing the anchor when the pointer moves onto the popup, even if the list reorders.
     let menu_id = Id::unique(("session-menu", &row.dir));
+    if !ui.is_rect_visible(rect) && !r.has_focus() && !egui::Popup::is_id_open(ui.ctx(), menu_id) {
+        return None;
+    }
     let hot = r.hovered() || ui.rect_contains_pointer(rect) || egui::Popup::is_id_open(ui.ctx(), menu_id);
     if s.current {
         ui.painter().rect_filled(rect, 8.0, p.press);
@@ -2209,7 +2235,6 @@ impl eframe::App for App {
         let mut actions = vec![];
         let provider = self.model_source();
         self.models_for(&provider, false);
-        let models = self.models.remove(&provider).unwrap_or_default();
         let fresh = self.chat().dir.is_none() && self.chat().conv.entries.is_empty() && !self.chat().busy();
         egui::Panel::top("header")
             .exact_size(62.0)
@@ -2218,18 +2243,22 @@ impl eframe::App for App {
             .show(ui, |ui| self.header(ui, &p));
         self.drawer.show(ui, &mut self.open[self.current], self.notify.clone(), &p);
         if fresh {
+            let models = self.models.remove(&provider).unwrap_or_default();
             egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
                 self.welcome(ui, &provider, &models, &mut actions, &p);
             });
+            self.models.insert(provider, models);
         } else {
+            let empty_models = ModelList::default();
             egui::Panel::bottom("composer")
                 .show_separator_line(false)
                 .frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 32, right: 32, top: 4, bottom: 18 }))
                 .show(ui, |ui| {
                     view::column(ui, 0.0, |ui| {
                         let o = &mut self.open[self.current];
+                        let models = self.models.get(&provider).unwrap_or(&empty_models);
                         let prefs = self.model_preferences.picker(&provider, &o.chat.cfg);
-                        view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), &models, prefs, &mut actions);
+                        view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), models, prefs, &mut actions);
                     });
                 });
             let thinking = self.settings.thinking.clone();
@@ -2242,7 +2271,6 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(500)); // the "Working · 12s" clock
             }
         }
-        self.models.insert(provider, models);
         self.act(actions, &ctx);
         self.dialogs(ui, &p);
         media::modal(&ctx);
@@ -2267,7 +2295,7 @@ impl eframe::App for App {
             self.start_bg_refresh();
         }
         if focused && !self.was_focused {
-            self.model_preferences = model_preferences::ModelPreferences::load();
+            self.model_preferences.refresh_if_changed();
         }
         self.was_focused = focused;
         // Pick up turns from other Freehand processes even without local mouse or keyboard input.

@@ -114,11 +114,14 @@ fn install() -> Value {
 }
 
 #[derive(Default)]
-pub(in crate::web) struct Cache(Mutex<Option<(Instant, Value)>>);
+pub(in crate::web) struct Cache {
+    slot: Mutex<Option<(Instant, Value)>>,
+    fetch_lock: Mutex<()>,
+}
 
 impl Cache {
     pub(super) fn list(&self, fresh: bool) -> Value {
-        if !super::super::settings::credentials().iter().any(|c| c["id"] == "chatgpt" && c["present"] == true) {
+        if !auth::Store::default().has_login() {
             return json!({"items":[]});
         }
         self.cached(fresh, read)
@@ -126,7 +129,15 @@ impl Cache {
 
     fn cached(&self, fresh: bool, get: impl FnOnce() -> Value) -> Value {
         if !fresh {
-            if let Some((when, last)) = self.0.lock().unwrap().as_ref() {
+            if let Some((when, last)) = self.slot.lock().unwrap().as_ref() {
+                if when.elapsed() < Duration::from_secs(60) {
+                    return last.clone();
+                }
+            }
+        }
+        let _inflight = self.fetch_lock.lock().unwrap();
+        if !fresh {
+            if let Some((when, last)) = self.slot.lock().unwrap().as_ref() {
                 if when.elapsed() < Duration::from_secs(60) {
                     return last.clone();
                 }
@@ -137,7 +148,7 @@ impl Cache {
             "service":"ChatGPT plan","checked":util::now()});
         item.as_object_mut().unwrap().extend(fetched.as_object().unwrap().clone());
         let result = json!({"items":[item]});
-        *self.0.lock().unwrap() = Some((Instant::now(), result.clone()));
+        *self.slot.lock().unwrap() = Some((Instant::now(), result.clone()));
         result
     }
     pub(super) fn install(&self, d: &Value) -> Result<Value> {
@@ -146,7 +157,7 @@ impl Cache {
             return Ok(json!({"ok":false,"detail":"Nothing to install for this service."}));
         }
         let result = install();
-        self.0.lock().unwrap().take();
+        self.slot.lock().unwrap().take();
         Ok(result)
     }
 }

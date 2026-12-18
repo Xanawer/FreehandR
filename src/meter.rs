@@ -16,7 +16,7 @@
 //! numbers): the tests compare frame by frame with what Python draws (`tests/data/meter.json`, which
 //! `scripts/meter_cases.py` writes).
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// Keyframes, in frames of a 30 fps clock.
@@ -140,16 +140,43 @@ pub fn pyround(x: f64) -> i64 {
     x.round_ties_even() as i64
 }
 
-fn channels(c: &str) -> [f64; 3] {
-    let at = |i: usize| c.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()).unwrap_or(0) as f64;
+#[inline]
+fn channels_u8(c: &str) -> [u8; 3] {
+    let at = |i: usize| c.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()).unwrap_or(0);
     [at(1), at(3), at(5)]
 }
 
-pub fn blend(a: &str, b: &str, t: f64) -> String {
+#[inline]
+fn channels(c: &str) -> [f64; 3] {
+    channels_u8(c).map(f64::from)
+}
+
+#[inline]
+fn blend_rgb(x: [f64; 3], y: [f64; 3], t: f64) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
-    let (x, y) = (channels(a), channels(b));
-    let mix = |i: usize| pyround(x[i] + (y[i] - x[i]) * t);
-    format!("#{:02x}{:02x}{:02x}", mix(0), mix(1), mix(2))
+    let mix = |i: usize| pyround(x[i] + (y[i] - x[i]) * t) as u8;
+    [mix(0), mix(1), mix(2)]
+}
+
+pub fn blend(a: &str, b: &str, t: f64) -> String {
+    let [r, g, b] = blend_rgb(channels(a), channels(b), t);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn oklch_cached(c: &str) -> (f64, f64, f64) {
+    static KNOWN: OnceLock<[(f64, f64, f64); 4]> = OnceLock::new();
+    let table = KNOWN.get_or_init(|| [oklch(DARK.dim), oklch(DARK.accent), oklch(LIGHT.dim), oklch(LIGHT.accent)]);
+    if c == DARK.dim {
+        table[0]
+    } else if c == DARK.accent {
+        table[1]
+    } else if c == LIGHT.dim {
+        table[2]
+    } else if c == LIGHT.accent {
+        table[3]
+    } else {
+        oklch(c)
+    }
 }
 
 fn oklch(c: &str) -> (f64, f64, f64) {
@@ -189,41 +216,93 @@ fn oklch_to_rgb(big_l: f64, c: f64, cos_h: f64, sin_h: f64) -> Option<[f64; 3]> 
     Some(rgb)
 }
 
-fn format_rgb(rgb: [f64; 3]) -> String {
+fn encode_rgb(rgb: [f64; 3]) -> [u8; 3] {
     let enc = |v: f64| {
         let v = v.clamp(0.0, 1.0);
         let e = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055 };
-        pyround(255.0 * e)
+        pyround(255.0 * e) as u8
     };
-    format!("#{:02x}{:02x}{:02x}", enc(rgb[0]), enc(rgb[1]), enc(rgb[2]))
+    [enc(rgb[0]), enc(rgb[1]), enc(rgb[2])]
+}
+
+/// Exact RGB channels of `tint`, avoiding hex round-trips on the 30 fps activity line.
+pub(crate) fn tint_rgb(grey: &str, colour: &str, t: f64, lift: f64) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let (l0, (l1, c1, h)) = (oklch_cached(grey).0, oklch_cached(colour));
+    let (cos_h, sin_h) = (h.cos(), h.sin());
+    let (l, mut c) = (l0 + (l1 + lift - l0) * t, c1 * t);
+    while c > 0.0 && oklch_to_rgb(l, c, cos_h, sin_h).is_none() {
+        c -= 0.005;
+    }
+    oklch_to_rgb(l, c.max(0.0), cos_h, sin_h)
+        .map(encode_rgb)
+        .unwrap_or_else(|| blend_rgb(channels(grey), channels(colour), t))
 }
 
 /// From *grey* (its lightness only) to *colour* along that colour's own hue, so every step in between is the same
 /// colour, only greyer, never drifting toward yellow or blue the way a plain RGB blend does. *lift* moves the far end's
 /// lightness; chroma is trimmed where the terminal's sRGB cannot show it.
 pub fn tint(grey: &str, colour: &str, t: f64, lift: f64) -> String {
-    let t = t.clamp(0.0, 1.0);
-    let (l0, (l1, c1, h)) = (oklch(grey).0, oklch(colour));
-    let (cos_h, sin_h) = (h.cos(), h.sin());
-    let (l, mut c) = (l0 + (l1 + lift - l0) * t, c1 * t);
-    while c > 0.0 && oklch_to_rgb(l, c, cos_h, sin_h).is_none() {
-        c -= 0.005;
-    }
-    oklch_to_rgb(l, c.max(0.0), cos_h, sin_h).map(format_rgb).unwrap_or_else(|| blend(grey, colour, t))
+    let [r, g, b] = tint_rgb(grey, colour, t, lift);
+    format!("#{r:02x}{g:02x}{b:02x}")
 }
 
 /// Colours for n letters with a band of light sweeping slowly along them: grey letters lit toward white on a dark
 /// terminal, toward the text colour on a light one. No hue at all, so nothing in between can look muddy.
 pub fn shimmer(n: usize, secs: f64, p: &Palette, dark: bool) -> Vec<String> {
     let peak = if dark { WHITE } else { p.text };
+    let (x, y) = (channels(p.dim), channels(peak));
     let period = SWEEP.max((n as f64 + 8.0) / 9.0); // about nine letters a second, at least SWEEP seconds a pass
     let centre = (secs.rem_euclid(period) / period) * (n as f64 + 8.0) - 4.0;
     (0..n)
         .map(|i| {
             let lit = (1.0 - (i as f64 - centre).abs() / 5.0).max(0.0).powf(1.2);
-            blend(p.dim, peak, 0.9 * lit)
+            let [r, g, b] = blend_rgb(x, y, 0.9 * lit);
+            format!("#{r:02x}{g:02x}{b:02x}")
         })
         .collect()
+}
+
+/// Paint *text* with `shimmer` directly into *out*, producing the same ANSI runs without intermediate hex strings.
+pub(crate) fn paint_shimmer_into(text: &str, secs: f64, p: &Palette, dark: bool, out: &mut String) {
+    use std::fmt::Write;
+    let n = text.chars().count();
+    if n == 0 {
+        return;
+    }
+    let peak = if dark { WHITE } else { p.text };
+    let (x, y) = (channels(p.dim), channels(peak));
+    let period = SWEEP.max((n as f64 + 8.0) / 9.0);
+    let centre = (secs.rem_euclid(period) / period) * (n as f64 + 8.0) - 4.0;
+    let mut prev: Option<[u8; 3]> = None;
+    for (i, ch) in text.chars().enumerate() {
+        let lit = (1.0 - (i as f64 - centre).abs() / 5.0).max(0.0).powf(1.2);
+        let rgb = blend_rgb(x, y, 0.9 * lit);
+        if prev != Some(rgb) {
+            if prev.is_some() {
+                out.push_str("\x1b[0m");
+            }
+            let _ = write!(out, "\x1b[38;2;{};{};{}m", rgb[0], rgb[1], rgb[2]);
+            prev = Some(rgb);
+        }
+        out.push(ch);
+    }
+    if prev.is_some() {
+        out.push_str("\x1b[0m");
+    }
+}
+
+/// Paint *text* in one RGB color directly into *out*.
+pub(crate) fn paint_rgb_into(text: &str, [r, g, b]: [u8; 3], out: &mut String) {
+    use std::fmt::Write;
+    if !text.is_empty() {
+        let _ = write!(out, "\x1b[38;2;{r};{g};{b}m{text}\x1b[0m");
+    }
+}
+
+/// Paint *text* in one hex color ("#rrggbb") directly into *out*.
+pub(crate) fn paint_hex_into(text: &str, fg: &str, out: &mut String) {
+    paint_rgb_into(text, channels_u8(fg), out);
 }
 
 pub fn is_dark(p: &Palette) -> bool {
@@ -289,17 +368,26 @@ impl Cell {
 
     /// The terminal code that draws the cell in its colours ("" for none).
     pub fn sgr(&self) -> String {
-        let rgb = |lead: &str, c: &str| {
-            let [r, g, b] = channels(c);
-            format!("{lead};2;{r};{g};{b}")
-        };
-        let mut codes = vec![];
+        use std::fmt::Write;
+        let mut out = String::new();
         if self.bold {
-            codes.push("1".to_string());
+            out.push('1');
         }
-        codes.extend(self.fg.as_deref().map(|c| rgb("38", c)));
-        codes.extend(self.bg.as_deref().map(|c| rgb("48", c)));
-        codes.join(";")
+        if let Some(c) = self.fg.as_deref() {
+            if !out.is_empty() {
+                out.push(';');
+            }
+            let [r, g, b] = channels_u8(c);
+            let _ = write!(out, "38;2;{r};{g};{b}");
+        }
+        if let Some(c) = self.bg.as_deref() {
+            if !out.is_empty() {
+                out.push(';');
+            }
+            let [r, g, b] = channels_u8(c);
+            let _ = write!(out, "48;2;{r};{g};{b}");
+        }
+        out
     }
 }
 
@@ -307,7 +395,7 @@ impl Cell {
 pub fn paint(cells: &[Cell]) -> String {
     use std::fmt::Write;
     let same_hex = |a: Option<&str>, b: Option<&str>| match (a, b) {
-        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y) || channels(x) == channels(y),
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y) || channels_u8(x) == channels_u8(y),
         (None, None) => true,
         _ => false,
     };
@@ -335,7 +423,7 @@ pub fn paint(cells: &[Cell]) -> String {
                 if sep {
                     out.push(';');
                 }
-                let [r, g, b] = channels(fg);
+                let [r, g, b] = channels_u8(fg);
                 let _ = write!(out, "38;2;{r};{g};{b}");
                 sep = true;
             }
@@ -343,7 +431,7 @@ pub fn paint(cells: &[Cell]) -> String {
                 if sep {
                     out.push(';');
                 }
-                let [r, g, b] = channels(bg);
+                let [r, g, b] = channels_u8(bg);
                 let _ = write!(out, "48;2;{r};{g};{b}");
             }
             out.push('m');
@@ -489,8 +577,12 @@ pub fn bar(pct: f64, n: usize, p: &Palette, light: Light, kind: &str) -> Vec<Cel
         let kf = k as f64;
         if k as i64 <= last {
             // the bar always ends on a whole cell
-            let toward = ((kf + 0.5) / ke.max(1.0)).min(1.0);
-            let mut c = blend(&fill, WHITE, heat * (0.2 + 0.65 * toward * toward));
+            let mut c = if heat == 0.0 {
+                fill.clone()
+            } else {
+                let toward = ((kf + 0.5) / ke.max(1.0)).min(1.0);
+                blend(&fill, WHITE, heat * (0.2 + 0.65 * toward * toward))
+            };
             if k as i64 == last && head > 0.02 {
                 c = blend(&c, WHITE, head);
             }
@@ -706,20 +798,39 @@ pub fn stage(
         }
         if ht < 8.0 {
             // the impact shakes the stage by a column
-            let r = Random::new(f as i64 as u64).random();
+            let r = shake_rand(f as i64 as u64);
             let shake = pyround((r - 0.5) * 3.2 * (-ht / 3.5).exp()).clamp(-1, 1);
             for row in rows.iter_mut() {
+                if row.is_empty() {
+                    continue;
+                }
                 if shake > 0 {
-                    row.pop();
-                    row.insert(0, Cell::blank());
+                    row.rotate_right(1);
+                    row[0] = Cell::blank();
                 } else if shake < 0 {
-                    row.remove(0);
-                    row.push(Cell::blank());
+                    row.rotate_left(1);
+                    *row.last_mut().unwrap() = Cell::blank();
                 }
             }
         }
     }
     rows
+}
+
+fn shake_rand(seed: u64) -> f64 {
+    static LAST: Mutex<Option<(u64, f64)>> = Mutex::new(None);
+    if let Ok(guard) = LAST.lock() {
+        if let Some((s, v)) = *guard {
+            if s == seed {
+                return v;
+            }
+        }
+    }
+    let v = Random::new(seed).random();
+    if let Ok(mut guard) = LAST.lock() {
+        *guard = Some((seed, v));
+    }
+    v
 }
 
 /// Python's `random.Random(seed)`: the Mersenne Twister seeded the way CPython seeds it from an int, so the sparks

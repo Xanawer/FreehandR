@@ -1606,9 +1606,13 @@ fn cmd_sessions(
         println!("Deleted {}", d.file_name().unwrap().to_string_lossy());
         return 0;
     }
-    let here = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let rows: Vec<session::Info> =
-        session::all_sessions().into_iter().filter(|r| all || r.cwd().as_deref() == Some(&here)).collect();
+    let rows: Vec<session::Info> = if all {
+        session::all_sessions()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        session::for_cwd(&cwd, false)
+    } else {
+        vec![]
+    };
     for r in rows.iter().take(limit) {
         let i = |k: &str| r.meta.get(k).and_then(Value::as_i64).unwrap_or(0);
         let when = chrono::DateTime::from_timestamp(r.updated as i64, 0)

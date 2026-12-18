@@ -62,16 +62,15 @@ fn item_summary(item: &Value) -> Value {
 
 impl Conversation {
     pub fn context(&self) -> Value {
-        let v = self.inner.lock().unwrap();
-        let tokens = v.meta.get("last_context_tokens").and_then(Value::as_u64).unwrap_or_default();
-        let window = v.cfg.get("context_window").cloned();
         let path = self.dir.join("transcript.json");
-        let rows = if let Some(session) = &v.session {
-            session.agent.items.iter().map(item_summary).collect()
-        } else {
-            read_items(&path)
+        let (tokens, window, rows) = {
+            let v = self.inner.lock().unwrap();
+            let tokens = v.meta.get("last_context_tokens").and_then(Value::as_u64).unwrap_or_default();
+            let window = v.cfg.get("context_window").cloned();
+            let rows = v.session.as_ref().map(|session| session.agent.items.iter().map(item_summary).collect());
+            (tokens, window, rows)
         };
-        drop(v);
+        let rows = rows.unwrap_or_else(|| read_items(&path));
         summarize(&path, rows, tokens, window)
     }
 }

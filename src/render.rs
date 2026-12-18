@@ -267,21 +267,25 @@ pub fn gutter(width: usize, mark: &[Seg], rest: Option<&[Seg]>, body: impl FnOnc
                 segs.pop();
             }
             if let Some(last) = segs.last_mut().filter(|s| !shaded(&s.style)) {
-                last.text = last.text.trim_end().to_string();
+                let len = last.text.trim_end().len();
+                last.text.truncate(len);
             }
             segs
         })
         .collect();
-    while rows.first().is_some_and(Vec::is_empty) {
-        rows.remove(0);
+    let start = rows.iter().position(|r| !r.is_empty()).unwrap_or(rows.len());
+    let mut end = rows.len();
+    while end > start && rows[end - 1].is_empty() {
+        end -= 1;
     }
-    while rows.last().is_some_and(Vec::is_empty) {
-        rows.pop();
-    }
+    rows.truncate(end);
     rows.into_iter()
+        .skip(start)
         .enumerate()
         .map(|(i, segs)| {
-            let mut line = if i == 0 { mark.to_vec() } else { rest.to_vec() };
+            let prefix = if i == 0 { mark } else { rest };
+            let mut line = Vec::with_capacity(prefix.len() + segs.len());
+            line.extend_from_slice(prefix);
             line.extend(segs);
             line
         })
@@ -441,6 +445,8 @@ pub struct Renderer {
     title: Option<String>,
     /// The tool call under way: its name and arguments.
     tool: Option<(String, Value)>,
+    /// First line of the running bash command, cached so 30 fps activity redraws don't clone huge heredocs.
+    tool_command_line: String,
     /// Where the running command's output is being written.
     tool_file: Option<String>,
     /// The last lines read from it, and what they were read for: (path, size, fifth of a second).
@@ -484,6 +490,7 @@ impl Renderer {
             phase_t0: 0.0,
             title: None,
             tool: None,
+            tool_command_line: String::new(),
             tool_file: None,
             tail: (None, vec![]),
             retrying: None,
@@ -519,15 +526,14 @@ impl Renderer {
 
     /// The command running now, how many seconds it has run, and the last lines it has written so far.
     pub fn running(&mut self, now: f64) -> Option<(String, f64, Vec<String>)> {
-        let (name, args) = self.tool.as_ref()?;
+        let (name, _) = self.tool.as_ref()?;
         if name != "bash" {
             return None;
         }
-        let command = args.get("command").map(py).unwrap_or_default();
         let secs = now - self.phase_t0;
         let expanded = self.log.as_ref().is_some_and(|log| log.expanded());
         let tail = if expanded { vec![] } else { self.live_tail(TAIL_LINES, now) };
-        Some((command, secs, tail))
+        Some((self.tool_command_line.clone(), secs, tail))
     }
 
     /// The last lines the running command has written so far (Python's `Renderer.live_tail`): read from its output
@@ -1059,9 +1065,11 @@ impl Renderer {
         self.forget_command();
     }
 
-    fn end_group(&mut self) {
-        if let Some(group) = self.group.take() {
-            if self.log.is_none() {
+    pub(super) fn end_group(&mut self) {
+        if let Some(mut group) = self.group.take() {
+            if let Some(log) = self.log.as_deref() {
+                group.attach(log);
+            } else {
                 self.print(&group.plain(self.cols()));
             }
         }
@@ -1240,6 +1248,12 @@ impl Renderer {
                 self.tool_file = data.get("output").and_then(Value::as_str).map(String::from);
                 self.tail = (None, vec![]);
                 self.tool = Some((data.get("name").map(py).unwrap_or_default(), data["args"].clone()));
+                self.tool_command_line = if data["name"] == "bash" {
+                    let cmd = data["args"].get("command").map(py).unwrap_or_default();
+                    crate::util::splitlines(cmd.trim()).next().unwrap_or_default().to_owned()
+                } else {
+                    String::new()
+                };
                 (self.phase, self.phase_t0) = ("tool", crate::util::now());
                 let args = &data["args"];
                 if self.live && data["name"] == "bash" {
@@ -1265,6 +1279,7 @@ impl Renderer {
             "tool_end" => {
                 self.spinner.stop();
                 (self.tool, self.tool_file, self.heard) = (None, None, true);
+                self.tool_command_line.clear();
                 (self.phase, self.phase_t0) = ("thinking", crate::util::now());
                 let result = data.get("result").and_then(Value::as_str).unwrap_or("");
                 if data["name"] == "bash" {

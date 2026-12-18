@@ -94,30 +94,55 @@ pub fn validate(value: Option<&Value>) -> Result<(), String> {
 /// The resolved settings: defaults, the config's, then the provider/model override.
 pub fn settings(cfg: &Map<String, Value>) -> Map<String, Value> {
     let mut result = defaults().as_object().cloned().unwrap();
-    let value = cfg.get("compaction").and_then(Value::as_object).cloned().unwrap_or_default();
+    let Some(value) = cfg.get("compaction").and_then(Value::as_object) else {
+        return result;
+    };
     if validate(cfg.get("compaction")).is_err() {
         return result;
     }
-    for (k, v) in &value {
+    for (k, v) in value {
         if k != "model_overrides" {
             result.insert(k.clone(), v.clone());
         }
     }
-    let key = format!(
-        "{}/{}",
-        cfg.get("provider").and_then(Value::as_str).unwrap_or("openai-responses"),
-        cfg.get("model").and_then(Value::as_str).unwrap_or("")
-    );
-    if let Some(Value::Object(o)) = value.get("model_overrides").and_then(|m| m.get(&key)) {
-        for (k, v) in o {
-            result.insert(k.clone(), v.clone());
+    if let Some(overrides) = value.get("model_overrides").and_then(Value::as_object) {
+        if !overrides.is_empty() {
+            let key = format!(
+                "{}/{}",
+                cfg.get("provider").and_then(Value::as_str).unwrap_or("openai-responses"),
+                cfg.get("model").and_then(Value::as_str).unwrap_or("")
+            );
+            if let Some(Value::Object(o)) = overrides.get(&key) {
+                for (k, v) in o {
+                    result.insert(k.clone(), v.clone());
+                }
+            }
         }
     }
     result
 }
 
 pub fn enabled(cfg: &Map<String, Value>) -> bool {
-    settings(cfg).get("enabled").and_then(Value::as_bool).unwrap_or(false)
+    let Some(value) = cfg.get("compaction").and_then(Value::as_object) else {
+        return false;
+    };
+    if validate(cfg.get("compaction")).is_err() {
+        return false;
+    }
+    let mut on = value.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(overrides) = value.get("model_overrides").and_then(Value::as_object) {
+        if !overrides.is_empty() {
+            let key = format!(
+                "{}/{}",
+                cfg.get("provider").and_then(Value::as_str).unwrap_or("openai-responses"),
+                cfg.get("model").and_then(Value::as_str).unwrap_or("")
+            );
+            if let Some(ov) = overrides.get(&key).and_then(|o| o.get("enabled")).and_then(Value::as_bool) {
+                on = ov;
+            }
+        }
+    }
+    on
 }
 
 pub fn threshold(cfg: &Map<String, Value>, resolved: &Map<String, Value>) -> Option<i64> {
@@ -196,19 +221,38 @@ pub fn context_tokens(
     tools: &[Value],
     request: String,
 ) -> i64 {
+    context_tokens_and_prefix(meta, items, prompt, tools, &request, false).0
+}
+
+/// Computes `context_tokens` and, when `want_full` is true, also returns `fingerprint_slice(items)` in a single pass.
+pub(crate) fn context_tokens_and_prefix(
+    meta: &Map<String, Value>,
+    items: &[Value],
+    prompt: &str,
+    tools: &[Value],
+    request: &str,
+    want_full: bool,
+) -> (i64, Option<String>) {
     if let Some(baseline) = meta.get("compaction_usage").and_then(Value::as_object) {
         let count = baseline.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
         let tokens = baseline.get("tokens").and_then(Value::as_i64).unwrap_or(0);
-        if tokens > 0
-            && count <= items.len()
-            && baseline.get("request").and_then(Value::as_str) == Some(request.as_str())
-            && baseline.get("prefix").and_then(Value::as_str) == Some(fingerprint_slice(&items[..count]).as_str())
-        {
-            return tokens + estimate_slice(&items[count..]);
+        if tokens > 0 && count <= items.len() && baseline.get("request").and_then(Value::as_str) == Some(request) {
+            let (prefix_hash, full_hash) = if want_full {
+                let (p, f) = crate::pyjson::hash_sorted_slice_prefix_and_full(items, count, crate::pyjson::UNICODE);
+                (p, Some(f))
+            } else {
+                (fingerprint_slice(&items[..count]), None)
+            };
+            if baseline.get("prefix").and_then(Value::as_str) == Some(prefix_hash.as_str()) {
+                return (tokens + estimate_slice(&items[count..]), full_hash);
+            }
+            let prompt_chars = if prompt.is_ascii() { prompt.len() as i64 } else { prompt.chars().count() as i64 };
+            return ((prompt_chars + 3) / 4 + estimate_slice(tools) + estimate_slice(items), full_hash);
         }
     }
+    let full = want_full.then(|| fingerprint_slice(items));
     let prompt_chars = if prompt.is_ascii() { prompt.len() as i64 } else { prompt.chars().count() as i64 };
-    (prompt_chars + 3) / 4 + estimate_slice(tools) + estimate_slice(items)
+    ((prompt_chars + 3) / 4 + estimate_slice(tools) + estimate_slice(items), full)
 }
 
 fn calls_and_results(item: &Value) -> (Vec<String>, Vec<String>) {

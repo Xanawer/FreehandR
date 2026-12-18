@@ -70,7 +70,7 @@ fn signed_in(link: &Value) -> Result<bool, AuthError> {
 
 /// Recheck on each request: Claude Code may have signed out or switched to Console billing since linking.
 pub(crate) fn connected() -> Result<Command, AuthError> {
-    let data = Store::default().load();
+    let data = Store::default().load_arc();
     let link = data.get("oauth").map(|o| &o[OAuth::ClaudeCode.id()]).ok_or_else(|| OAuth::ClaudeCode.need_login())?;
     if !signed_in(link)? {
         return Err(AuthError::NeedLogin(SIGN_IN.into()));

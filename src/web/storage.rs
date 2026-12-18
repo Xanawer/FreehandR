@@ -12,14 +12,28 @@ use std::time::Duration;
 
 const KEYS: &[&str] = &["folded", "next", "theme", "sidebar", "drawer", "codeWrap", "wide", "noside"];
 
-type CachedDb = (PathBuf, u64, Connection);
+struct CachedDb {
+    path: PathBuf,
+    ino: u64,
+    db: Connection,
+    data_version: i64,
+    total_bytes: i64,
+}
 static DB: OnceLock<Mutex<Option<CachedDb>>> = OnceLock::new();
 
 fn db_error(_: rusqlite::Error) -> Error {
     Error::new(500, "Could not access Freehand's saved UI state.")
 }
 
-fn open_db() -> Result<(PathBuf, u64, Connection)> {
+fn query_data_version(db: &Connection) -> Result<i64> {
+    db.query_row("PRAGMA data_version", [], |r| r.get(0)).map_err(db_error)
+}
+
+fn query_total_bytes(db: &Connection) -> Result<i64> {
+    db.query_row("SELECT COALESCE(SUM(length(CAST(value AS BLOB))),0) FROM ui", [], |r| r.get(0)).map_err(db_error)
+}
+
+fn open_db() -> Result<CachedDb> {
     let root = auth::home();
     fs::DirBuilder::new().mode(0o700).recursive(true).create(&root)?;
     let path = root.join("workbench.sqlite3");
@@ -42,20 +56,25 @@ fn open_db() -> Result<(PathBuf, u64, Connection)> {
         CREATE TABLE IF NOT EXISTS revisions (key TEXT, client TEXT, seq INTEGER, PRIMARY KEY (key, client));",
     )
     .map_err(db_error)?;
-    Ok((path, ino, db))
+    let data_version = query_data_version(&db)?;
+    let total_bytes = query_total_bytes(&db)?;
+    Ok(CachedDb { path, ino, db, data_version, total_bytes })
 }
 
-fn with_db<T>(f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+fn with_cached<T>(f: impl FnOnce(&mut CachedDb) -> Result<T>) -> Result<T> {
     let lock = DB.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let path = auth::home().join("workbench.sqlite3");
-    let same = guard
-        .as_ref()
-        .is_some_and(|(p, ino, _)| p == &path && fs::symlink_metadata(&path).is_ok_and(|m| m.ino() == *ino));
+    let same =
+        guard.as_ref().is_some_and(|c| c.path == path && fs::symlink_metadata(&path).is_ok_and(|m| m.ino() == c.ino));
     if !same {
         *guard = Some(open_db()?);
     }
-    f(&mut guard.as_mut().unwrap().2)
+    f(guard.as_mut().unwrap())
+}
+
+fn with_db<T>(f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    with_cached(|c| f(&mut c.db))
 }
 
 pub(super) fn read() -> Result<Value> {
@@ -101,18 +120,21 @@ pub(super) fn patch(data: &Value) -> Result<Value> {
     if client.chars().count() > 80 || seq < 0 {
         return Err(invalid());
     }
-    with_db(|db| {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+    with_cached(|cached| {
+        let tx = cached.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        let dv = query_data_version(&tx)?;
+        let mut total_bytes = if dv == cached.data_version { cached.total_bytes } else { query_total_bytes(&tx)? };
         for (key, value) in changes {
             if key.chars().count() > 200 || !(key.starts_with("freehand.") || KEYS.contains(&key.as_str())) {
                 return Err(Error::bad("Unknown UI state key."));
             }
             let invalid = || Error::bad("UI state is too large or invalid.");
-            let saved = if let Some(map) = value.as_object() {
+            let (old_len, saved) = if let Some(map) = value.as_object() {
                 let current: Option<String> = tx
                     .query_row("SELECT value FROM ui WHERE key=?", [key], |r| r.get(0))
                     .optional()
                     .map_err(db_error)?;
+                let old_len = current.as_ref().map_or(0i64, |s| s.len() as i64);
                 let mut merged = current
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                     .filter(Value::is_object)
@@ -127,27 +149,35 @@ pub(super) fn patch(data: &Value) -> Result<Value> {
                         merged[name] = item.clone();
                     }
                 }
-                pyjson::to_string(&merged, pyjson::UNICODE)
+                (old_len, Some(pyjson::to_string(&merged, pyjson::UNICODE)))
             } else if !newer(&tx, key, client, seq)? {
                 continue;
-            } else if value.is_null() {
-                tx.execute("DELETE FROM ui WHERE key=?", [key]).map_err(db_error)?;
-                continue;
             } else {
-                value.as_str().ok_or_else(invalid)?.to_owned()
+                let old_len: i64 = tx
+                    .query_row("SELECT length(CAST(value AS BLOB)) FROM ui WHERE key=?", [key], |r| r.get(0))
+                    .optional()
+                    .map_err(db_error)?
+                    .unwrap_or(0);
+                if value.is_null() {
+                    tx.execute("DELETE FROM ui WHERE key=?", [key]).map_err(db_error)?;
+                    total_bytes -= old_len;
+                    continue;
+                }
+                (old_len, Some(value.as_str().ok_or_else(invalid)?.to_owned()))
             };
+            let saved = saved.unwrap();
             if saved.len() > 48_000_000 {
                 return Err(invalid());
             }
+            total_bytes += saved.len() as i64 - old_len;
             tx.execute("INSERT OR REPLACE INTO ui VALUES(?,?)", params![key, saved]).map_err(db_error)?;
         }
-        let size: i64 = tx
-            .query_row("SELECT COALESCE(SUM(length(CAST(value AS BLOB))),0) FROM ui", [], |r| r.get(0))
-            .map_err(db_error)?;
-        if size > 96_000_000 {
+        if total_bytes > 96_000_000 {
             return Err(Error::bad("Saved drafts exceed 96 MB. Remove some attachments before saving more."));
         }
         tx.commit().map_err(db_error)?;
+        cached.data_version = query_data_version(&cached.db)?;
+        cached.total_bytes = total_bytes;
         Ok(json!({"ok":true}))
     })
 }
@@ -169,7 +199,12 @@ pub(super) fn read_seen() -> Result<serde_json::Map<String, Value>> {
 pub(crate) fn update_seen(
     update: impl FnOnce(&mut serde_json::Map<String, Value>),
 ) -> std::result::Result<serde_json::Map<String, Value>, String> {
-    with_db(|db| update_seen_in(db, update)).map_err(|_| "Could not save conversation review times.".into())
+    with_cached(|c| {
+        let out = update_seen_in(&mut c.db, update)?;
+        c.data_version = -1; // refresh cached total_bytes on next patch()
+        Ok(out)
+    })
+    .map_err(|_| "Could not save conversation review times.".into())
 }
 
 #[cfg(feature = "gui")]

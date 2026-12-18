@@ -4,6 +4,7 @@ use crate::process::capture;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const MAX_FILES: usize = 20_000;
@@ -31,6 +32,7 @@ pub struct FileIndex {
     root: PathBuf,
     loaded: Option<Instant>,
     entries: Vec<Entry>,
+    refreshing: Option<mpsc::Receiver<Vec<Entry>>>,
 }
 
 fn generated(path: &str) -> bool {
@@ -44,57 +46,65 @@ fn generated(path: &str) -> bool {
 
 impl FileIndex {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.to_owned(), loaded: None, entries: Vec::new() }
+        Self { root: root.to_owned(), loaded: None, entries: Vec::new(), refreshing: None }
     }
 
     pub(crate) fn scan(&self) -> Vec<String> {
-        let mut cmd = Command::new("git");
-        cmd.current_dir(&self.root).args(["-c", "core.fsmonitor=false", "ls-files", "-z", "-co", "--exclude-standard"]);
-        if let Ok(output) = capture(&mut cmd, &[], Duration::from_secs(5), 32 * 1024 * 1024) {
-            if output.status.success() {
-                return output
-                    .stdout
-                    .split_inclusive(|&c| c == 0)
-                    .filter_map(|part| std::str::from_utf8(part.strip_suffix(&[0])?).ok())
-                    .filter(|s| !s.is_empty() && !generated(s))
-                    .take(MAX_FILES)
-                    .map(String::from)
-                    .collect();
+        scan_root(&self.root)
+    }
+
+    fn build_entries(files: Vec<String>, include_dirs: bool) -> Vec<Entry> {
+        if !include_dirs {
+            return files.into_iter().map(Entry::new).collect();
+        }
+        let mut dirs_seen: HashSet<&str> = HashSet::new();
+        for p in &files {
+            for (i, _) in p.match_indices('/') {
+                dirs_seen.insert(&p[..=i]);
             }
         }
-        let mut dirs = vec![self.root.clone()];
-        let mut files = vec![];
-        while let Some(dir) = dirs.pop() {
-            let Ok(entries) = dir.read_dir() else { continue };
-            for entry in entries.flatten() {
-                let Ok(kind) = entry.file_type() else { continue };
-                let path = entry.path();
-                if kind.is_dir() {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    if !name.starts_with('.') && !SKIP.contains(&name.as_ref()) {
-                        dirs.push(path);
-                    }
-                } else if let Ok(rel) = path.strip_prefix(&self.root) {
-                    let name = rel.to_string_lossy();
-                    if !generated(&name) {
-                        files.push(name.into_owned());
-                        if files.len() >= MAX_FILES {
-                            return files;
-                        }
-                    }
-                }
+        let dir_strings: Vec<String> = dirs_seen.into_iter().map(str::to_owned).collect();
+        let mut entries = Vec::with_capacity(files.len() + dir_strings.len());
+        entries.extend(files.into_iter().map(Entry::new));
+        entries.extend(dir_strings.into_iter().map(Entry::new));
+        entries
+    }
+
+    fn poll_refresh(&mut self) {
+        let Some(rx) = &self.refreshing else { return };
+        match rx.try_recv() {
+            Ok(entries) => {
+                self.entries = entries;
+                self.loaded = Some(Instant::now());
+                self.refreshing = None;
             }
+            Err(mpsc::TryRecvError::Disconnected) => self.refreshing = None,
+            Err(mpsc::TryRecvError::Empty) => {}
         }
-        files
+    }
+
+    fn start_refresh(&mut self, include_dirs: bool) {
+        if self.refreshing.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let root = self.root.clone();
+        self.refreshing = Some(rx);
+        let _ = std::thread::Builder::new().name("freehand-files".into()).spawn(move || {
+            let files = scan_root(&root);
+            let _ = tx.send(Self::build_entries(files, include_dirs));
+        });
     }
 
     /// File paths only for web `@` completion, ranked by basename match, basename prefix, and length.
     pub(crate) fn web_matches(&mut self, query: &str) -> Vec<String> {
-        if self.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+        self.poll_refresh();
+        if self.loaded.is_none() {
             let files = self.scan();
-            self.entries = files.into_iter().map(Entry::new).collect();
+            self.entries = Self::build_entries(files, false);
             self.loaded = Some(Instant::now());
+        } else if self.loaded.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
+            self.start_refresh(false);
         }
         let q = query.to_lowercase();
         let mut hits: Vec<(bool, bool, usize, usize)> = self
@@ -120,22 +130,17 @@ impl FileIndex {
 
     /// File and directory paths ranked by path prefix, basename prefix, basename, path and finally subsequence.
     pub fn matches(&mut self, query: &str) -> Vec<(String, String)> {
-        if self.loaded.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+        self.poll_refresh();
+        if self.loaded.is_none() {
             let files = self.scan();
-            let mut dirs_seen: HashSet<&str> = HashSet::new();
-            for p in &files {
-                for (i, _) in p.match_indices('/') {
-                    dirs_seen.insert(&p[..=i]);
-                }
-            }
-            let dir_strings: Vec<String> = dirs_seen.into_iter().map(str::to_owned).collect();
-            let mut entries = Vec::with_capacity(files.len() + dir_strings.len());
-            entries.extend(files.into_iter().map(Entry::new));
-            entries.extend(dir_strings.into_iter().map(Entry::new));
-            self.entries = entries;
+            self.entries = Self::build_entries(files, true);
             self.loaded = Some(Instant::now());
+        } else if self.loaded.is_some_and(|t| t.elapsed() > Duration::from_secs(15)) {
+            self.start_refresh(true);
         }
         let q = query.to_lowercase();
+        let q_ascii = q.is_ascii();
+        let qb = q.as_bytes();
         let mut scored: Vec<(u8, usize, &str, bool)> = self
             .entries
             .iter()
@@ -150,6 +155,21 @@ impl FileIndex {
                     2
                 } else if p.contains(&q) {
                     3
+                } else if q_ascii {
+                    let mut hay = p.as_bytes();
+                    let mut matched = true;
+                    for &needle in qb {
+                        if let Some(pos) = hay.iter().position(|&b| b == needle) {
+                            hay = &hay[pos + 1..];
+                        } else {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        return None;
+                    }
+                    4
                 } else {
                     let mut chars = p.chars();
                     if !q.chars().all(|ch| chars.any(|c| c == ch)) {
@@ -167,6 +187,48 @@ impl FileIndex {
         scored.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
         scored.into_iter().map(|(_, _, p, is_dir)| (p.to_owned(), if is_dir { "folder" } else { "" }.into())).collect()
     }
+}
+
+fn scan_root(root: &Path) -> Vec<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root).args(["-c", "core.fsmonitor=false", "ls-files", "-z", "-co", "--exclude-standard"]);
+    if let Ok(output) = capture(&mut cmd, &[], Duration::from_secs(5), 32 * 1024 * 1024) {
+        if output.status.success() {
+            return output
+                .stdout
+                .split_inclusive(|&c| c == 0)
+                .filter_map(|part| std::str::from_utf8(part.strip_suffix(&[0])?).ok())
+                .filter(|s| !s.is_empty() && !generated(s))
+                .take(MAX_FILES)
+                .map(String::from)
+                .collect();
+        }
+    }
+    let mut dirs = vec![root.to_owned()];
+    let mut files = vec![];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = dir.read_dir() else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with('.') && !SKIP.contains(&name.as_ref()) {
+                    dirs.push(path);
+                }
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                let name = rel.to_string_lossy();
+                if !generated(&name) {
+                    files.push(name.into_owned());
+                    if files.len() >= MAX_FILES {
+                        return files;
+                    }
+                }
+            }
+        }
+    }
+    files
 }
 
 #[cfg(test)]

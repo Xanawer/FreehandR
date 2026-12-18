@@ -116,19 +116,43 @@ impl Hub {
     }
 
     fn rows(&self, infos: &[Info]) -> HashMap<PathBuf, Value> {
-        let sessions = self.sessions.lock().unwrap().clone();
+        let sessions: Vec<(String, std::sync::Arc<super::live::Conversation>)> = {
+            let guard = self.sessions.lock().unwrap();
+            if guard.is_empty() {
+                Vec::new()
+            } else {
+                guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+        };
         infos
             .iter()
             .map(|info| {
-                let busy = sessions.get(&info.id()).is_some_and(|c| c.busy_or_elsewhere());
+                let busy = if sessions.is_empty() {
+                    false
+                } else {
+                    let id = info.id();
+                    sessions.iter().find(|(k, _)| k == &id).is_some_and(|(_, c)| c.busy_or_elsewhere())
+                };
                 (info.path.clone(), row(info, busy))
             })
             .collect()
     }
 
+    pub(super) fn overview_reply(&self, q: &Value, if_none_match: &str) -> Result<super::Reply> {
+        let value = self.overview(q)?;
+        let body = crate::pyjson::to_string(&value, crate::pyjson::UNICODE).into_bytes();
+        let etag = format!("W/\"{}\"", &util::sha_hex(&body)[..16]);
+        if !if_none_match.is_empty() && if_none_match == etag {
+            return Ok(super::Reply::data("application/json; charset=utf-8", Vec::new())
+                .status(304)
+                .header("ETag", etag));
+        }
+        Ok(super::Reply::data("application/json; charset=utf-8", body).header("ETag", etag))
+    }
+
     pub(super) fn overview(&self, q: &Value) -> Result<Value> {
         let cwd = self.location(q)?;
-        let settings = session::load_settings();
+        let settings = session::load_settings_arc();
         let options = projects::Settings::from_map(&settings);
         let found = self.listed();
         let rows = self.rows(&found);
@@ -205,6 +229,7 @@ impl Hub {
             "pinned":pins,"trust":trust,
             "project":project,"efforts":session::model_efforts(&fresh,None),
             "default_efforts":modelmetadata::DEFAULT_EFFORTS,"theme":options.theme,"show_thinking":options.thinking,
+            "notify":settings.get("notify").cloned().unwrap_or_default(),
             "ready":ready,"git":git_top.is_some()}))
     }
 

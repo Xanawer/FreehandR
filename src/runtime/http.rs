@@ -5,7 +5,7 @@
 //! waits on the network. On cancel the waiting side returns; the worker ends at its next read or write.
 
 use rustls_platform_verifier::ConfigVerifierExt;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -347,7 +347,7 @@ fn is_reply_data(line: &[u8]) -> bool {
 
 enum Msg {
     Head { content_type: String, retry_after: Option<f64> },
-    Line(Vec<u8>),
+    Chunk(Vec<u8>),
     End,
     Fail(PostError),
     ReadFail(NetError),
@@ -362,6 +362,9 @@ pub struct Streamed {
     done: bool,
     /// When the last reply data came, and how long keep-alives may go on without any.
     watch: Option<(Instant, Duration)>,
+    buf: Vec<u8>,
+    pos: usize,
+    chunk_reset: bool,
 }
 
 impl Streamed {
@@ -379,26 +382,63 @@ impl Streamed {
         }
     }
 
-    /// The next line with its line ending, or None at the end of the body.
-    pub fn next_line(&mut self) -> Result<Option<Vec<u8>>, ReadError> {
-        if self.done {
-            return Ok(None);
+    /// Reads the next line with its line ending into `out`. Returns `false` at EOF.
+    pub fn next_line_into(&mut self, out: &mut Vec<u8>) -> Result<bool, ReadError> {
+        out.clear();
+        if self.done && self.pos >= self.buf.len() {
+            return Ok(false);
         }
         loop {
+            if self.pos < self.buf.len() {
+                if let Some(nl) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
+                    let end = self.pos + nl + 1;
+                    out.extend_from_slice(&self.buf[self.pos..end]);
+                    self.pos = end;
+                    if self.pos >= self.buf.len() {
+                        self.buf.clear();
+                        self.pos = 0;
+                    }
+                    if let Some((seen, _)) = &mut self.watch {
+                        if is_reply_data(out) {
+                            if !self.chunk_reset {
+                                *seen = Instant::now();
+                                self.chunk_reset = true;
+                            }
+                        } else if !self.chunk_reset {
+                            self.check_stall()?;
+                        }
+                    }
+                    return Ok(true);
+                }
+                out.extend_from_slice(&self.buf[self.pos..]);
+                self.buf.clear();
+                self.pos = 0;
+            }
+            if self.done {
+                return Ok(!out.is_empty());
+            }
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(ReadError::Cancelled);
             }
             match self.rx.recv_timeout(TICK) {
-                Ok(Msg::Line(l)) => {
-                    match &mut self.watch {
-                        Some((seen, _)) if is_reply_data(&l) => *seen = Instant::now(),
-                        _ => self.check_stall()?,
-                    }
-                    return Ok(Some(l));
+                Ok(Msg::Chunk(c)) => {
+                    self.buf = c;
+                    self.pos = 0;
+                    self.chunk_reset = false;
                 }
                 Ok(Msg::End) => {
                     self.done = true;
-                    return Ok(None);
+                    if !out.is_empty() {
+                        if let Some((seen, _)) = &mut self.watch {
+                            if is_reply_data(out) {
+                                *seen = Instant::now();
+                            } else {
+                                self.check_stall()?;
+                            }
+                        }
+                        return Ok(true);
+                    }
+                    return Ok(false);
                 }
                 Ok(Msg::ReadFail(n)) => {
                     self.done = true;
@@ -414,11 +454,22 @@ impl Streamed {
         }
     }
 
+    /// The next line with its line ending, or None at the end of the body.
+    pub fn next_line(&mut self) -> Result<Option<Vec<u8>>, ReadError> {
+        let mut out = Vec::new();
+        if self.next_line_into(&mut out)? {
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// The whole remaining body.
     pub fn read_all(&mut self) -> Result<Vec<u8>, ReadError> {
         let mut out = vec![];
-        while let Some(l) = self.next_line()? {
-            out.extend_from_slice(&l);
+        let mut line = Vec::with_capacity(256);
+        while self.next_line_into(&mut line)? {
+            out.extend_from_slice(&line);
         }
         Ok(out)
     }
@@ -451,19 +502,20 @@ pub fn post_streamed(
                     if tx.send(Msg::Head { content_type, retry_after: ra }).is_err() {
                         return;
                     }
-                    let mut reader = BufReader::with_capacity(16 * 1024, resp.into_reader());
+                    let mut reader = resp.into_reader();
+                    let mut scratch = [0u8; 16 * 1024];
                     loop {
-                        let mut line = Vec::with_capacity(256);
-                        match reader.read_until(b'\n', &mut line) {
+                        match reader.read(&mut scratch) {
                             Ok(0) => {
                                 let _ = tx.send(Msg::End);
                                 return;
                             }
-                            Ok(_) => {
-                                if tx.send(Msg::Line(line)).is_err() {
+                            Ok(n) => {
+                                if tx.send(Msg::Chunk(scratch[..n].to_vec())).is_err() {
                                     return;
                                 }
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                             Err(e) => {
                                 let _ = tx.send(Msg::ReadFail(classify_io(&e)));
                                 return;
@@ -489,7 +541,17 @@ pub fn post_streamed(
         }
         match rx.recv_timeout(TICK) {
             Ok(Msg::Head { content_type, retry_after }) => {
-                return Ok(Streamed { content_type, retry_after, rx, cancel, done: false, watch: None });
+                return Ok(Streamed {
+                    content_type,
+                    retry_after,
+                    rx,
+                    cancel,
+                    done: false,
+                    watch: None,
+                    buf: Vec::new(),
+                    pos: 0,
+                    chunk_reset: false,
+                });
             }
             Ok(Msg::Fail(e)) => return Err(e),
             Ok(_) => continue,

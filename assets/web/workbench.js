@@ -672,10 +672,11 @@
         }
       };
       const render = () => {
-        tree.replaceChildren();
-        const found = items.filter((f) => f.name.toLowerCase().includes(search.value.toLowerCase()));
+        const q = search.value.toLowerCase();
+        const found = q ? items.filter((f) => f.name.toLowerCase().includes(q)) : items.slice();
         found.sort((a, b) => Number(b.directory) - Number(a.directory)
           || (order === "modified" ? b.modified - a.modified : a.name.localeCompare(b.name)));
+        const frag = document.createDocumentFragment();
         for (const f of found) {
           const item = el("div", "file-row");
           const name = button("", async () => {
@@ -691,12 +692,13 @@
           more.append(icon("more"));
           more.addEventListener("click", () => rowMenu(more, item, f));
           item.append(name, el("span", "sub", f.directory ? "" : size(f.bytes)), more);
-          tree.append(item);
+          frag.append(item);
         }
         if (!found.length) {
-          tree.append(text(search.value ? tr("Nothing here matches.", "没有匹配的文件。")
+          frag.append(text(search.value ? tr("Nothing here matches.", "没有匹配的文件。")
             : tr("This folder is empty.", "此文件夹为空。"), "lede empty"));
         }
+        tree.replaceChildren(frag);
       };
       const load = async () => {
         const data = await request("files", { root, path: folder }, sid);
@@ -1106,27 +1108,51 @@
             actions.append(done);
           }
         }
-        title.textContent = s.title || tr("(no title)", "（无标题）");
+        const nextTitle = s.title || tr("(no title)", "（无标题）");
+        if (title.textContent !== nextTitle) title.textContent = nextTitle;
         // where, with what, and how far it has got: one quiet line
         const project = s.project === "No project" ? tr("Conversation", "对话") : s.project;
         const progress = s.busy ? [s.steps ? tr(`${s.steps} steps`, `${s.steps} 步`) : "",
           s.commands ? tr(`${s.commands} commands`, `${s.commands} 条命令`) : ""] : [];
-        sub.textContent = [project, s.branch, modelLabel(s.model), ...progress].filter(Boolean).join(" · ");
+        const nextSub = [project, s.branch, modelLabel(s.model), ...progress].filter(Boolean).join(" · ");
+        if (sub.textContent !== nextSub) sub.textContent = nextSub;
         if (s.busy) {
           // what the conversation's own live line says: its latest step's description, kept while the model
           // thinks between steps; a command only when its step has none, as the conversation shows it
           const d = s.doing, raw = d?.kind === "command" && !d.label;
-          now.className = "act-now" + (raw ? " cmd" : "");
-          now.replaceChildren(...(raw ? [icon("prompt"), el("code", "", d.text)]
-            : [el("span", "shimmer", d?.label || doingText(d))]));
-          now.title = raw ? d.text : d?.label || "";
+          const nowText = raw ? d.text : d?.label || doingText(d);
+          const nowSig = `b:${raw ? 1 : 0}:${nowText}`;
+          if (card.dataset.nowSig !== nowSig) {
+            card.dataset.nowSig = nowSig;
+            now.className = "act-now" + (raw ? " cmd" : "");
+            now.replaceChildren(...(raw ? [icon("prompt"), el("code", "", d.text)]
+              : [el("span", "shimmer", nowText)]));
+            now.title = raw ? d.text : d?.label || "";
+          }
           card.dataset.since = String(s.since || s.updated);
-          side.replaceChildren(el("span", "act-clock", clock(Number(card.dataset.since))));
+          const nextClock = clock(Number(card.dataset.since));
+          const existingClock = side.firstElementChild;
+          if (existingClock?.classList.contains("act-clock")) {
+            if (existingClock.textContent !== nextClock) existingClock.textContent = nextClock;
+          } else {
+            side.replaceChildren(el("span", "act-clock", nextClock));
+          }
         } else {
-          now.className = "act-now" + (failed(s) ? " bad" : "");
-          now.title = s.summary || "";
-          now.textContent = failed(s) && s.summary ? `${statusText(s)}: ${s.summary}` : statusText(s);
-          side.replaceChildren(el("span", "act-ago", ago(s.updated)));
+          const statusMsg = failed(s) && s.summary ? `${statusText(s)}: ${s.summary}` : statusText(s);
+          const nowSig = `i:${failed(s) ? 1 : 0}:${s.summary || ""}:${statusMsg}`;
+          if (card.dataset.nowSig !== nowSig) {
+            card.dataset.nowSig = nowSig;
+            now.className = "act-now" + (failed(s) ? " bad" : "");
+            now.title = s.summary || "";
+            now.textContent = statusMsg;
+          }
+          const nextAgo = ago(s.updated);
+          const existingAgo = side.firstElementChild;
+          if (existingAgo?.classList.contains("act-ago")) {
+            if (existingAgo.textContent !== nextAgo) existingAgo.textContent = nextAgo;
+          } else {
+            side.replaceChildren(el("span", "act-ago", nextAgo));
+          }
         }
       };
       const empty = () => panelEmpty("activity", { running: tr("Nothing running", "没有运行中的会话"),
@@ -1773,15 +1799,15 @@
           const discovered = new Set(listed || []);
           const saved = new Set(p.models || []);
           const draft = modelListDrafts.get(p.id);
-          const typed = draft ? [...draft.added] : [];
+          const typed = new Set(draft ? draft.added : []);
           const all = candidateNames();
           const query = modelFilter.value.trim().toLowerCase();
           // a check that finishes while the person ticks must not drop their place
           const focusedName = checklist.contains(document.activeElement)
             ? document.activeElement.closest(".model-checklist-row")?.querySelector("input")?.dataset.name : null;
           const checklistScroll = checklist.scrollTop;
-          checklist.replaceChildren();
-          for (const name of all.filter((n) => !query || n.toLowerCase().includes(query))) {
+          const frag = document.createDocumentFragment();
+          for (const name of query ? all.filter((n) => n.toLowerCase().includes(query)) : all) {
             const row = el("label", "model-checklist-row");
             const box = el("input");
             box.type = "checkbox";
@@ -1796,11 +1822,12 @@
             });
             row.append(box, el("span", "model-checklist-name", name));
             if (saved.has(name)) row.append(el("span", "model-checklist-mark", tr("saved", "已保存")));
-            if (listed && !discovered.has(name) && !typed.includes(name)) {
+            if (listed && !discovered.has(name) && !typed.has(name)) {
               row.append(el("span", "model-checklist-mark", tr("not listed by the service", "服务未列出")));
             }
-            checklist.append(row);
+            frag.append(row);
           }
+          checklist.replaceChildren(frag);
           if (focusedName) {
             [...checklist.querySelectorAll(".model-checklist-row input")]
               .find((b) => b.dataset.name === focusedName)?.focus();
@@ -1821,7 +1848,11 @@
           addBox.value = "";
           drawModelsList();
         });
-        modelFilter.addEventListener("input", drawModelsList);
+        let filterTimer = 0;
+        modelFilter.addEventListener("input", () => {
+          clearTimeout(filterTimer);
+          filterTimer = setTimeout(drawModelsList, 80);
+        });
         addBox.addEventListener("keydown", (event) => {
           if (event.key === "Enter") { event.preventDefault(); addName.click(); }
         });
@@ -2789,21 +2820,30 @@
     async shortcuts(body) {
       body.replaceChildren();
       const bindings = recall("freehand.keybindings", {});
+      let cancelCapture = null;
+      const hostDialog = body.closest("dialog");
+      const stopCapture = () => { if (cancelCapture) { cancelCapture(); cancelCapture = null; } };
+      if (hostDialog) hostDialog.addEventListener("close", stopCapture, { once: true });
       for (const [id, fallback] of Object.entries(defaultKeys)) {
         const title = { new: tr("New conversation", "新建会话"), switcher: tr("Go anywhere", "快速跳转"),
           settings: tr("Settings", "设置"), sidebar: tr("Show or hide the sidebar", "显示或隐藏侧边栏"),
           terminal: tr("Terminal", "终端"), panel: tr("Side panel", "侧边面板"), files: tr("Files", "文件"),
           git: "Git", tasks: tr("Activity", "活动"), health: tr("About", "关于") }[id] || label(id);
         const bind = button(pretty(bindings[id] || fallback), () => {
+          stopCapture();
           bind.textContent = tr("Press keys…", "请按键…");
           bind.classList.add("recording");
           recordingKey = true;
-          const capture = (e) => {
-            e.preventDefault(); e.stopImmediatePropagation();
-            if (["Meta", "Control", "Alt", "Shift"].includes(e.key)) return;
+          const finishCapture = () => {
             document.removeEventListener("keydown", capture, true);
             recordingKey = false;
             bind.classList.remove("recording");
+            cancelCapture = null;
+          };
+          const capture = (e) => {
+            e.preventDefault(); e.stopImmediatePropagation();
+            if (["Meta", "Control", "Alt", "Shift"].includes(e.key)) return;
+            finishCapture();
             if (!active(body)) return;
             if (e.key === "Escape") { bind.textContent = pretty(bindings[id] || fallback); return; }
             const combo = chord(e);
@@ -2816,6 +2856,7 @@
             }
             bindings[id] = combo; keep("freehand.keybindings", bindings); bind.textContent = pretty(combo); syncKeys();
           };
+          cancelCapture = () => { finishCapture(); bind.textContent = pretty(bindings[id] || fallback); };
           document.addEventListener("keydown", capture, true);
         }, "keys-button");
         bind.dataset.combo = bindings[id] || fallback;

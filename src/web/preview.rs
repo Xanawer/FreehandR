@@ -102,24 +102,36 @@ fn handle(stream: TcpStream, host: &str, roots: &Grants) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let req = match Request::read(&mut BufReader::new(&stream)) {
-        Ok(Some(r)) => r,
-        Ok(None) | Err(_) => return Reply::text(400, "Invalid request.").send(&stream),
-    };
-    let (reply, source) = if req.header("host") != host {
-        (Reply::text(403, "Not a local preview address."), "'none'".into())
-    } else if req.post {
-        (Reply::text(501, "Unsupported method."), "'none'".into())
-    } else {
-        resource(&req.path, host, roots)
-            .unwrap_or_else(|| (Reply::text(404, "Preview file not found."), "'none'".into()))
-    };
-    let policy = format!(
-        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' {source}; \
-        style-src 'unsafe-inline' {source}; img-src data: blob: {source}; font-src data: {source}; \
-        media-src {source}; connect-src {source}; base-uri 'none'; form-action 'none'; object-src 'none'"
-    );
-    reply.header("Access-Control-Allow-Origin", "*").header("Content-Security-Policy", policy).send(&stream)
+    let mut reader = BufReader::new(&stream);
+    for served in 0..64usize {
+        let req = match Request::read(&mut reader) {
+            Ok(Some(r)) => r,
+            Ok(None) if served > 0 => return Ok(()),
+            Ok(None) | Err(_) => return Reply::text(400, "Invalid request.").send(&stream),
+        };
+        let (reply, source) = if req.header("host") != host {
+            (Reply::text(403, "Not a local preview address."), "'none'".into())
+        } else if req.post {
+            (Reply::text(501, "Unsupported method."), "'none'".into())
+        } else {
+            resource(&req.path, host, roots)
+                .unwrap_or_else(|| (Reply::text(404, "Preview file not found."), "'none'".into()))
+        };
+        let policy = format!(
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' {source}; \
+            style-src 'unsafe-inline' {source}; img-src data: blob: {source}; font-src data: {source}; \
+            media-src {source}; connect-src {source}; base-uri 'none'; form-action 'none'; object-src 'none'"
+        );
+        let alive = req.keep_alive && reply.status < 400 && served + 1 < 64;
+        reply
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Content-Security-Policy", policy)
+            .send_conn(&stream, alive)?;
+        if !alive {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn resource(raw: &str, host: &str, roots: &Grants) -> Option<(Reply, String)> {

@@ -12,7 +12,7 @@ use crate::{
 use connect::{Failure, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, sync::OnceLock, time::Duration};
+use std::{cell::RefCell, collections::VecDeque, sync::OnceLock, time::Duration};
 use tokio::time::{timeout, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -37,6 +37,10 @@ pub(crate) fn enabled(cfg: &Obj) -> bool {
 
 type Reply = Result<Value, CallError>;
 
+thread_local! {
+    static WS_RT: RefCell<Option<tokio::runtime::Runtime>> = const { RefCell::new(None) };
+}
+
 /// An upgrade refusal falls back immediately, before tracing a request. Once upgraded, a broken
 /// stream uses the regular stream retry budget before it can fall back to HTTP.
 pub(crate) fn exchange(
@@ -46,11 +50,13 @@ pub(crate) fn exchange(
     hooks: &mut dyn Hooks,
     shared: &Shared,
 ) -> Result<Reply, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    let runtime = WS_RT
+        .with(|slot| slot.borrow_mut().take())
+        .map(Ok)
+        .unwrap_or_else(|| tokio::runtime::Builder::new_current_thread().enable_all().build())
         .map_err(|_| "WebSocket connection failed (runtime unavailable).".to_owned())?;
     let idle = hooks.idle_timeout();
+    let mut handshake_timed_out = false;
     let run = async {
         let mut connection = None;
         let end = Instant::now() + idle.min(Duration::from_secs(15));
@@ -66,7 +72,10 @@ pub(crate) fn exchange(
                 return Err(format!("WebSocket mode refused (HTTP {status})."));
             }
             Ok(Err(Failure::Connection(e))) => return Err(format!("WebSocket connection failed ({e}).")),
-            Err(_) => return Err("WebSocket connection failed (timed out).".to_string()),
+            Err(_) => {
+                handshake_timed_out = true;
+                return Err("WebSocket connection failed (timed out).".to_string());
+            }
         };
         hooks.sending(&body, "input", &[]);
         hooks.started();
@@ -77,19 +86,18 @@ pub(crate) fn exchange(
         let _ = timeout(Duration::from_millis(50), ws.close(None)).await;
         Ok(reply)
     };
-    let cancel = async {
-        while !shared.is_cancelled() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    };
     let result = runtime.block_on(async {
         tokio::select! {biased;
-            _=cancel => Ok(Err(CallError::Cancelled)),
-            r=run => r,
+            _ = shared.cancelled() => Ok(Err(CallError::Cancelled)),
+            r = run => r,
         }
     });
-    // DNS on some systems blocks in the system resolver, even after the connect future is dropped.
-    runtime.shutdown_background();
+    if handshake_timed_out || matches!(result, Ok(Err(CallError::Cancelled))) {
+        // DNS on some systems blocks in the system resolver, even after the connect future is dropped.
+        runtime.shutdown_background();
+    } else {
+        WS_RT.with(|slot| *slot.borrow_mut() = Some(runtime));
+    }
     result
 }
 

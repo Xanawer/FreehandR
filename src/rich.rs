@@ -68,6 +68,9 @@ fn push(line: &mut Line, text: &str, style: &str) {
 /// *text* cut into lines at each newline; a newline at the end leaves an empty last line (rich's
 /// `Text.split("\n", allow_blank=True)`).
 pub fn split_lines(text: &[Seg]) -> Vec<Line> {
+    if !text.iter().any(|s| s.text.as_bytes().contains(&b'\n')) {
+        return vec![text.iter().filter(|s| !s.text.is_empty()).cloned().collect()];
+    }
     let mut lines: Vec<Line> = vec![vec![]];
     for s in text {
         for (i, part) in s.text.split('\n').enumerate() {
@@ -148,8 +151,36 @@ fn words(chars: &[char]) -> Vec<(usize, usize)> {
         matches!(c, '\u{2e80}'..='\u{2fff}' | '\u{3040}'..='\u{30ff}' | '\u{3100}'..='\u{31ff}'
             | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}')
     }
-    let open = |c: char| !c.is_ascii() && "（「『【《〈〔［｛“‘".contains(c);
-    let close = |c: char| !c.is_ascii() && "，。、；：！？）」』】》〉〕］｝”’…—·％".contains(c);
+    let open = |c: char| {
+        !c.is_ascii() && matches!(c, '（' | '「' | '『' | '【' | '《' | '〈' | '〔' | '［' | '｛' | '“' | '‘')
+    };
+    let close = |c: char| {
+        !c.is_ascii()
+            && matches!(
+                c,
+                '，' | '。'
+                    | '、'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '）'
+                    | '」'
+                    | '』'
+                    | '】'
+                    | '》'
+                    | '〉'
+                    | '〕'
+                    | '］'
+                    | '｝'
+                    | '”'
+                    | '’'
+                    | '…'
+                    | '—'
+                    | '·'
+                    | '％'
+            )
+    };
     let mut out = vec![];
     let mut i = 0;
     while i < chars.len() {
@@ -194,12 +225,14 @@ fn cells_of(chars: &[char]) -> usize {
     chars.iter().map(|&c| char_cells(c)).sum()
 }
 
-fn trimmed(chars: &[char]) -> &[char] {
-    let mut n = chars.len();
-    while n > 0 && chars[n - 1].is_whitespace() {
-        n -= 1;
+fn word_cells(word: &[char]) -> (usize, usize) {
+    let mut trim_end = word.len();
+    while trim_end > 0 && word[trim_end - 1].is_whitespace() {
+        trim_end -= 1;
     }
-    &chars[..n]
+    let trimmed_w = cells_of(&word[..trim_end]);
+    let trail_w = cells_of(&word[trim_end..]);
+    (trimmed_w, trimmed_w + trail_w)
 }
 
 /// The lengths, in chars, of the pieces *chars* is cut into so that each fits in *width* cells (rich's
@@ -226,9 +259,10 @@ pub fn divide_line(chars: &[char], width: usize, fold: bool) -> Vec<usize> {
     let mut offset = 0isize;
     for (start, end) in words(chars) {
         let word = &chars[start..end];
-        let length = cells_of(trimmed(word)) as isize;
+        let (trimmed_w, total_w) = word_cells(word);
+        let length = trimmed_w as isize;
         if width as isize - offset >= length {
-            offset += cells_of(word) as isize;
+            offset += total_w as isize;
         } else if length > width as isize {
             if fold {
                 let pieces = chop_cells(word, width);
@@ -248,11 +282,11 @@ pub fn divide_line(chars: &[char], width: usize, fold: bool) -> Vec<usize> {
                 if start > 0 {
                     breaks.push(start);
                 }
-                offset = cells_of(word) as isize;
+                offset = total_w as isize;
             }
         } else if offset > 0 && start > 0 {
             breaks.push(start);
-            offset = cells_of(word) as isize;
+            offset = total_w as isize;
         }
     }
     breaks
@@ -265,9 +299,11 @@ fn divide(line: &[Seg], at: &[usize]) -> Vec<Line> {
     let mut pos = 0;
     for s in line {
         let mut rest = s.text.as_str();
-        let end = pos + rest.chars().count();
+        let ascii = rest.is_ascii();
+        let end = pos + if ascii { rest.len() } else { rest.chars().count() };
         while let Some(&cut) = cuts.peek().filter(|&&cut| cut < end) {
-            let byte = rest.char_indices().nth(cut - pos).map_or(rest.len(), |(b, _)| b);
+            let byte =
+                if ascii { cut - pos } else { rest.char_indices().nth(cut - pos).map_or(rest.len(), |(b, _)| b) };
             push(out.last_mut().unwrap(), &rest[..byte], &s.style);
             out.push(vec![]);
             rest = &rest[byte..];
@@ -398,10 +434,22 @@ pub(crate) fn wrap_for(text: &[Seg], width: usize, tab_size: usize, marked: bool
             if marked {
                 if let Some(&cut) = at.get(i).filter(|&&n| n > 0 && n < chars.len()) {
                     let mark = if chars[cut - 1].is_whitespace() { "\u{2063}" } else { "\u{2062}" };
-                    let text = plain(&piece);
-                    let trim = text.trim_end();
-                    if !trim.is_empty() {
-                        piece = crop_chars(piece, text[trim.len()..].chars().count());
+                    let mut trailing_ws = 0usize;
+                    let mut has_non_ws = false;
+                    'scan: for s in piece.iter().rev() {
+                        for c in s.text.chars().rev() {
+                            if c.is_whitespace() {
+                                trailing_ws += 1;
+                            } else {
+                                has_non_ws = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    if has_non_ws {
+                        if trailing_ws > 0 {
+                            piece = crop_chars(piece, trailing_ws);
+                        }
                         piece.push(seg(mark, ""));
                     }
                 }

@@ -7,7 +7,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{atomic::Ordering, Arc, Mutex};
 
 const RESERVED: &[&str] = &[
     "new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp", "skills",
@@ -108,12 +108,14 @@ impl Hub {
 
     fn files(&self, q: &Value) -> Result<Value> {
         let Some(cwd) = self.location(q)? else { return Ok(json!({"files":[]})) };
-        let mut cache = self.file_indexes.lock().unwrap();
-        if !cache.contains_key(&cwd) && cache.len() >= 32 {
-            cache.clear();
-        }
-        let index = cache.entry(cwd.clone()).or_insert_with(|| inputs::FileIndex::new(&cwd));
-        let names = index.web_matches(s(q, "q"));
+        let index = {
+            let mut cache = self.file_indexes.lock().unwrap();
+            if !cache.contains_key(&cwd) && cache.len() >= 32 {
+                cache.clear();
+            }
+            cache.entry(cwd.clone()).or_insert_with(|| Arc::new(Mutex::new(inputs::FileIndex::new(&cwd)))).clone()
+        };
+        let names = index.lock().unwrap().web_matches(s(q, "q"));
         Ok(json!({"files":names}))
     }
 

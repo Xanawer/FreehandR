@@ -115,7 +115,7 @@ impl Drawer {
             self.open = false;
             return;
         };
-        let work = chat.workdir().to_owned();
+        let work = chat.workdir();
         if self.last.as_ref().is_some_and(|q| q.dir != *dir || q.work != work) {
             self.reset();
         }
@@ -125,9 +125,18 @@ impl Drawer {
                 self.reload = true;
             }
         }
-        let query =
-            Query { dir: dir.clone(), work, tab: self.tab, commit: self.commit.clone(), file: self.file.clone() };
-        if self.last.as_ref() != Some(&query) || self.reload {
+        let unchanged = !self.reload
+            && self.last.as_ref().is_some_and(|q| {
+                q.dir == *dir && q.work == work && q.tab == self.tab && q.commit == self.commit && q.file == self.file
+            });
+        if !unchanged {
+            let query = Query {
+                dir: dir.clone(),
+                work: work.to_owned(),
+                tab: self.tab,
+                commit: self.commit.clone(),
+                file: self.file.clone(),
+            };
             self.reload = false;
             self.data = None;
             self.review = None;

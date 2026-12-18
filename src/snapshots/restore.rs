@@ -194,6 +194,8 @@ impl Snapshots {
     fn check_overlap(&self, selected: &[Value]) -> Result<()> {
         let first = selected[0]["time"].as_f64().unwrap_or_default();
         let last = selected.last().unwrap()["end_time"].as_f64().unwrap_or(f64::INFINITY);
+        let selected_commits: std::collections::HashSet<&str> =
+            selected.iter().filter_map(|e| e["commit"].as_str()).collect();
         let Some(root) = self.index.parent().and_then(Path::parent) else { return Ok(()) };
         for dir in root.read_dir()?.flatten().map(|d| d.path()) {
             let index = dir.join("snapshots.json");
@@ -206,7 +208,9 @@ impl Snapshots {
                 continue;
             }
             for entry in entries(&index) {
-                if entry["owner"] != name(&dir) || selected.iter().any(|e| e["commit"] == entry["commit"]) {
+                if entry["owner"] != name(&dir)
+                    || entry["commit"].as_str().is_some_and(|c| selected_commits.contains(c))
+                {
                     continue;
                 }
                 if entry["time"].as_f64().unwrap_or_default() < last
@@ -401,11 +405,12 @@ impl Snapshots {
         truncate: Option<usize>,
     ) -> Result<Restore> {
         let now = self.commit("now")?;
+        let filter_set: Option<std::collections::HashSet<&str>> = paths.map(|f| f.iter().map(String::as_str).collect());
         let paths = self
             .pairs(commit, &now, &[])?
             .into_iter()
             .map(|(_, p)| p)
-            .filter(|p| paths.is_none_or(|filter| filter.contains(p)))
+            .filter(|p| filter_set.as_ref().is_none_or(|set| set.contains(p.as_str())))
             .collect::<Vec<_>>();
         let before = self.tree(commit, &paths)?;
         let current = self.tree(&now, &paths)?;

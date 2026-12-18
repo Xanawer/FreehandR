@@ -22,7 +22,7 @@ impl Conversation {
 
     pub fn suggest(self: &Arc<Self>, turn: &str, cancel: bool) -> Result<Value> {
         let mut v = self.inner.lock().unwrap();
-        self.follow(&mut v);
+        self.follow(&mut v, true);
         let answer = |status| result(turn, status, "");
         if turn.is_empty() || v.suggestion != turn {
             return Ok(answer("stale"));

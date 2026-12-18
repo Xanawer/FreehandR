@@ -367,7 +367,8 @@ main:has(#log > .welcome) #dock { margin-bottom: auto; }
 .you .sent-file-remove { width: 22px; height: 22px; flex: none; color: var(--muted); }
 .you .sent-file-remove .i { width: 12px; height: 12px; }
 
-.say { margin-top: 12px; margin-bottom: 12px; overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.68; }
+.say { margin-top: 12px; margin-bottom: 12px; overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.68;
+       content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .say > :first-child, .say > .copy-all + * { margin-top: 0; }
 .say > :last-child { margin-bottom: 0; }
 .say h1, .say h2, .say h3, .say h4 { font-weight: 600; line-height: 1.35; margin: 20px 0 8px; }
@@ -473,6 +474,7 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .diagnostic { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto;
               font-size: 13px; margin-top: 6px; color: var(--muted); }
 .transport-warning { border-left: 3px solid var(--amber); padding-left: 14px; }
+.turn:not(.live) { content-visibility: auto; contain-intrinsic-size: auto 60px; }
 .turn[open] { border-bottom: 1px solid var(--hair); padding-bottom: 10px; margin-bottom: 16px; }
 .turn > .body { max-height: min(320px, 50vh); overflow: auto; overscroll-behavior: contain;
                 scrollbar-width: thin; padding-right: 10px; }
@@ -709,7 +711,8 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .d-list .st.A { color: var(--ok); } .d-list .st.D { color: var(--red); }
 .d-list .path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl;
                 text-align: left; }
-.d-file { margin-bottom: 16px; border: 1px solid var(--hair); border-radius: 10px; overflow: hidden; }
+.d-file { margin-bottom: 16px; border: 1px solid var(--hair); border-radius: 10px; overflow: hidden;
+          content-visibility: auto; contain-intrinsic-size: auto 180px; }
 .d-file h3 { font: 500 12.5px/1.5 var(--mono); margin: 0; padding: 6px 12px; background: var(--side);
              border-bottom: 1px solid var(--hair); overflow-wrap: anywhere; }
 .d-body { font: 12px/1.55 var(--mono); overflow-x: auto; }

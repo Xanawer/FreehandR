@@ -32,6 +32,7 @@ impl Conversation {
         inner.refresh(&session);
         inner.session = Some(session);
         if change && result.is_ok() {
+            inner.asked = None;
             self.invalidate_suggestion(&mut inner, true);
         }
         result

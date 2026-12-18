@@ -306,21 +306,33 @@ function codeRules(lang) {
 }
 
 const HIGHLIGHT_CACHE = new Map();
-function highlight(code, lang) {
+const WS_RUN = /[ \t\r\n]+/y;
+function highlight(code, lang, useCache = true) {
   lang = String(lang || "").toLowerCase();
   lang = Object.hasOwn(CODE_ALIASES, lang) ? CODE_ALIASES[lang] : lang;
   if (code.length > 60000 || !(Object.hasOwn(CODE_WORDS, lang) || ["latex", "bibtex", "markup"].includes(lang))) {
     return esc(code);
   }
-  const cacheKey = `${lang}\0${code}`;
-  const hit = HIGHLIGHT_CACHE.get(cacheKey);
-  if (hit !== undefined) {
-    HIGHLIGHT_CACHE.delete(cacheKey);
-    HIGHLIGHT_CACHE.set(cacheKey, hit);
-    return hit;
+  let cacheKey = "";
+  if (useCache) {
+    cacheKey = `${lang}\0${code}`;
+    const hit = HIGHLIGHT_CACHE.get(cacheKey);
+    if (hit !== undefined) {
+      HIGHLIGHT_CACHE.delete(cacheKey);
+      HIGHLIGHT_CACHE.set(cacheKey, hit);
+      return hit;
+    }
   }
   const rules = codeRules(lang), out = [];
   for (let at = 0; at < code.length;) {
+    const ch = code.charCodeAt(at);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+      WS_RUN.lastIndex = at;
+      const ws = WS_RUN.exec(code);
+      out.push(ws[0]);
+      at += ws[0].length;
+      continue;
+    }
     let found = false;
     for (const [kind, re] of rules) {
       re.lastIndex = at;
@@ -334,8 +346,10 @@ function highlight(code, lang) {
     if (!found) out.push(esc(code[at++]));
   }
   const html = out.join("");
-  if (HIGHLIGHT_CACHE.size >= 256) HIGHLIGHT_CACHE.delete(HIGHLIGHT_CACHE.keys().next().value);
-  HIGHLIGHT_CACHE.set(cacheKey, html);
+  if (useCache) {
+    if (HIGHLIGHT_CACHE.size >= 256) HIGHLIGHT_CACHE.delete(HIGHLIGHT_CACHE.keys().next().value);
+    HIGHLIGHT_CACHE.set(cacheKey, html);
+  }
   return html;
 }
 
@@ -795,6 +809,7 @@ const looksLikeMath = (s) => /^\d+$/.test(s) || /^[A-Za-z]$/.test(s)
   && !/^\d+([.,]\d+)?$/.test(s.trim());
 // Where a line holds math, so that a | or a \| in a formula is left to the formula.
 function mathSpans(line) {
+  if (!line.includes("$") && !line.includes("\\(") && !line.includes("\\[")) return [];
   const spans = [];
   for (const m of line.replace(/`[^`\n]+`/g, (code) => " ".repeat(code.length)).matchAll(INLINE_MATH)) {
     if (m[4] === undefined || looksLikeMath(m[4])) spans.push([m.index, m.index + m[0].length]);
@@ -834,12 +849,15 @@ function inline(source) {
   let s = String(source).replace(/[\u0000-\u0003]/g, "").replace(/`([^`\n]+)`/g, (_, code) => {
     codes.push(esc(code));
     return `\u0000${codes.length - 1}\u0000`;
-  }).replace(INLINE_MATH, (whole, paren, bracket, double, dollar) => {
-    const body = paren ?? bracket ?? double ?? dollar;
-    if (dollar !== undefined && !looksLikeMath(dollar)) return whole;
-    maths.push(mathHtml(body, double !== undefined || bracket !== undefined));
-    return `\u0002${maths.length - 1}\u0002`;
   });
+  if (s.includes("$") || s.includes("\\(") || s.includes("\\[")) {
+    s = s.replace(INLINE_MATH, (whole, paren, bracket, double, dollar) => {
+      const body = paren ?? bracket ?? double ?? dollar;
+      if (dollar !== undefined && !looksLikeMath(dollar)) return whole;
+      maths.push(mathHtml(body, double !== undefined || bracket !== undefined));
+      return `\u0002${maths.length - 1}\u0002`;
+    });
+  }
   s = esc(s);
   const links = [];
   const hold = (html) => { links.push(html); return `\u0001${links.length - 1}\u0001`; };
@@ -1003,6 +1021,69 @@ function markdown(source) {
   return out.join("\n");
 }
 
+// Last safe top-level block split point in streaming Markdown: everything before it parses independently.
+function splitStableMarkdown(source) {
+  const text = String(source);
+  if (text.length < 120) return 0;
+  let fence = null, mathClose = null, inList = false, inQuote = false, inTable = false;
+  let pendingBlank = -1, best = 0;
+  for (let pos = 0; pos < text.length;) {
+    const nl = text.indexOf("\n", pos);
+    if (nl < 0) break;                                 // never split on an incomplete final line
+    const lineEnd = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const line = text.slice(pos, lineEnd);
+    const nextPos = nl + 1;
+    if (fence) {
+      if (line.trim().startsWith(fence)) { fence = null; pendingBlank = -1; }
+      pos = nextPos;
+      continue;
+    }
+    if (mathClose) {
+      if (line.includes(mathClose)) { mathClose = null; pendingBlank = -1; }
+      pos = nextPos;
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (pendingBlank < 0 && pos > 0) pendingBlank = nextPos;
+      pos = nextPos;
+      continue;
+    }
+    const isListCont = /^\s*([-*+]|\d+[.)])\s+/.test(line) || /^\s{2,}\S/.test(line);
+    const isQuote = /^\s*>/.test(line);
+    const isTable = /^\s*\|.*\|\s*$/.test(line);
+    if (pendingBlank >= 0) {
+      if (!(inList && isListCont) && !(inQuote && isQuote) && !(inTable && isTable)) {
+        best = pendingBlank;
+        inList = inQuote = inTable = false;
+      }
+      pendingBlank = -1;
+    }
+    const openFence = line.match(/^\s*(```+|~~~+)/);
+    if (openFence) {
+      fence = openFence[1];
+      inList = inQuote = inTable = false;
+      pos = nextPos;
+      continue;
+    }
+    const openMath = /^\s*(\$\$|\\\[)/.exec(line), bareMath = !openMath && BARE_ENVS.exec(line);
+    if (openMath || bareMath) {
+      const close = bareMath ? `\\end{${bareMath[1]}}` : openMath[1] === "$$" ? "$$" : "\\]";
+      const rest = bareMath ? line : line.slice(openMath.index + openMath[0].length);
+      if (!rest.includes(close)) mathClose = close;
+      inList = inQuote = inTable = false;
+      pos = nextPos;
+      continue;
+    }
+    if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) { inList = true; inQuote = inTable = false; }
+    else if (isQuote) { inQuote = true; inList = inTable = false; }
+    else if (isTable) { inTable = true; inList = inQuote = false; }
+    else if (!inList || !/^\s+/.test(line)) { inList = inQuote = inTable = false; }
+    pos = nextPos;
+  }
+  return best;
+}
+
 // ---- diffs ----------------------------------------------------------------------------------------------------------
 // A unified diff as one block per file, each line marked as added, removed, a hunk header or context.
 // A file's language by its name, for colouring the lines of its diff as code blocks are coloured.
@@ -1040,7 +1121,7 @@ function diffHtml(patch, split = false) {
       : line.startsWith("-") ? "d-del" : "d-ctx";
     if (line.startsWith("Binary files")) return '<div class="d-note">Binary file</div>';
     const text = cls === "d-hunk" ? line : line.slice(1);
-    const body = cls === "d-hunk" ? esc(text) : lang ? highlight(text, lang) : esc(text);
+    const body = cls === "d-hunk" ? esc(text) : lang ? highlight(text, lang, false) : esc(text);
     const number = cls === "d-hunk" ? "" : `<span class="d-num" data-line="${num}" title="Comment on line ${num}"`
       + ` role="button" tabindex="-1">${num}</span>`;
     return `<div class="${cls}">${number}<span class="d-sign">${cls === "d-add" ? "+" : cls === "d-del" ? "−" : ""}`
@@ -1073,8 +1154,18 @@ function diffHtml(patch, split = false) {
       } else if (line.startsWith(" ")) rows.push(`<div class="d-pair">${cell(row, lang)}${cell(row, lang)}</div>`);
       else rows.push(cell(row, lang));
     }
-    const width = f.rows.reduce((longest, line) => Math.max(longest, [...line.slice(1)]
-      .reduce((n, ch) => n + (ch.charCodeAt(0) > 255 ? 2 : 1), 0)), 12) + 10;
+    let longest = 12;
+    for (let r = 0; r < f.rows.length; r++) {
+      const line = f.rows[r];
+      let n = 0;
+      for (let k = 1; k < line.length; k++) {
+        const c = line.charCodeAt(k);
+        if (c >= 0xd800 && c <= 0xdbff && k + 1 < line.length) { k++; n += 2; }
+        else n += c > 255 ? 2 : 1;
+      }
+      if (n > longest) longest = n;
+    }
+    const width = longest + 10;
     return `<details class="d-file" data-path="${esc(f.path)}" open><summary>${fileIcon(f.path)}${esc(f.path)}`
       + `</summary><div class="d-body${split ? " split" : ""}" style="--split-width:${width}ch">`
       + `${rows.join("")}</div></details>`;

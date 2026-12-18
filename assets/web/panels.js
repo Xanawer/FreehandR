@@ -606,7 +606,7 @@
         return;
       }
       if (owner !== sid) { owner = sid; current = null; }
-      const found = await get("terminals", { session: sid });
+      const found = await get("terminals", { session: sid, meta: "1" });
       if (!live(version, sid)) return;
       list = found.items;
       if (!list.length) { await start(null, null, version); return; }
@@ -701,13 +701,20 @@
     grip.addEventListener("pointerdown", (event) => {
       event.preventDefault();
       const startY = event.clientY, from = dock.getBoundingClientRect().height;
+      let latestH = from, raf = 0;
       const move = (e) => {
-        const h = Math.max(120, Math.min(innerHeight - 200, from + startY - e.clientY));
-        document.documentElement.style.setProperty("--term-height", `${h}px`);
+        latestH = Math.max(120, Math.min(innerHeight - 200, from + startY - e.clientY));
+        if (!raf) raf = requestAnimationFrame(() => {
+          raf = 0;
+          document.documentElement.style.setProperty("--term-height", `${latestH}px`);
+        });
       };
       const up = (e) => {
+        if (raf) { cancelAnimationFrame(raf); raf = 0; }
         removeEventListener("pointermove", move); removeEventListener("pointerup", up);
-        keep("freehand.termHeight", Math.max(120, Math.min(innerHeight - 200, from + startY - e.clientY)));
+        const h = Math.max(120, Math.min(innerHeight - 200, from + startY - e.clientY));
+        document.documentElement.style.setProperty("--term-height", `${h}px`);
+        keep("freehand.termHeight", h);
         fit();
       };
       addEventListener("pointermove", move); addEventListener("pointerup", up);

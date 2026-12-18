@@ -1,15 +1,21 @@
 //! Desktop favorites and the active connection's default model.
-use crate::runtime::{auth::oauth::OAuth, cliproxy, providers};
-use crate::{session, util::Obj};
+use crate::runtime::{auth, auth::oauth::OAuth, cliproxy, providers};
+use crate::{
+    session,
+    util::{FileStamp, Obj},
+};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 const FAVORITES: &str = "app_model_favorites";
 
 pub(super) struct Connection {
     pub id: String,
     pub name: String,
+    pub name_lower: String,
     pub models: Vec<String>,
+    pub models_lower: Vec<String>,
+    pub labels_lower: Vec<String>,
     labels: HashMap<String, String>,
 }
 
@@ -21,9 +27,10 @@ impl Connection {
 
 pub(super) struct ModelPreferences {
     connections: Vec<Connection>,
-    settings: Obj,
+    settings: Arc<Obj>,
     favorites: HashMap<String, Vec<String>>,
     default: Option<String>,
+    stamps: (Option<FileStamp>, Option<FileStamp>),
 }
 
 /// The settings visible from this chat's model picker. Older connections cannot change the active default.
@@ -56,14 +63,20 @@ impl PickerPreferences<'_> {
     }
 }
 
+fn current_stamps() -> (Option<FileStamp>, Option<FileStamp>) {
+    let home = auth::home();
+    (FileStamp::path(&home.join("config.json")), FileStamp::path(&home.join("models.json")))
+}
+
 impl ModelPreferences {
     pub fn load() -> Self {
-        let settings = session::load_settings();
+        let stamps = current_stamps();
+        let settings = session::load_settings_arc();
         let favorites =
             settings.get(FAVORITES).cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         let config = session::config_from_settings(Path::new("."), true, &Obj::new(), &settings);
         let default = config.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned);
-        let metadata = session::models_cache();
+        let metadata = session::models_cache_arc();
         let connections = settings
             .get("connections")
             .and_then(Value::as_object)
@@ -72,6 +85,7 @@ impl ModelPreferences {
             .filter_map(|(id, profile)| {
                 let cfg = profile.get("config")?.as_object()?;
                 let name = profile["name"].as_str().unwrap_or(id).to_owned();
+                let name_lower = name.to_lowercase();
                 let mut models: Vec<String> = profile["models"]
                     .as_array()
                     .into_iter()
@@ -95,10 +109,21 @@ impl ModelPreferences {
                         }
                     }
                 }
-                Some(Connection { id: id.clone(), name, models, labels })
+                let models_lower = models.iter().map(|m| m.to_lowercase()).collect();
+                let labels_lower = models
+                    .iter()
+                    .map(|m| labels.get(m).cloned().unwrap_or_else(|| crate::modelicons::label(m)).to_lowercase())
+                    .collect();
+                Some(Connection { id: id.clone(), name, name_lower, models, models_lower, labels_lower, labels })
             })
             .collect();
-        Self { settings, favorites, default, connections }
+        Self { settings, favorites, default, connections, stamps }
+    }
+
+    pub fn refresh_if_changed(&mut self) {
+        if current_stamps() != self.stamps {
+            *self = Self::load();
+        }
     }
 
     pub fn picker(&self, source: &str, config: &Obj) -> PickerPreferences<'_> {

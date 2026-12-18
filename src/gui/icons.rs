@@ -135,32 +135,45 @@ struct ModelSvg {
 pub fn model(name: &str, size: f32, color: Color32) -> Option<Image<'static>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
-    type ModelCache = HashMap<String, Option<Arc<ModelSvg>>>;
-    static CACHE: OnceLock<Mutex<ModelCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    struct ModelCaches {
+        by_name: HashMap<String, Option<Arc<ModelSvg>>>,
+        by_slug: HashMap<String, Option<Arc<ModelSvg>>>,
+    }
+    static CACHE: OnceLock<Mutex<ModelCaches>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(ModelCaches { by_name: HashMap::new(), by_slug: HashMap::new() }));
     let entry = {
         let guard = cache.lock().unwrap();
-        guard.get(name).cloned()
+        guard.by_name.get(name).cloned()
     };
     let item = match entry {
         Some(cached) => cached,
         None => {
-            let built = (|| {
-                let slug = models::icon_for(name);
-                let body = models::svg(&slug)?;
-                // the LobeHub files are sized "1em" for a page: give them a size the SVG renderer knows
-                let mut body = body.replace("height=\"1em\"", "height=\"24\"").replace("width=\"1em\"", "width=\"24\"");
-                let colored = slug.ends_with("-color");
-                if !colored {
-                    body = body.replace("currentColor", "#ffffff");
-                }
-                Some(Arc::new(ModelSvg {
-                    uri: format!("bytes://model-icon/{slug}.svg"),
-                    bytes: body.into_bytes().into(),
-                    colored,
-                }))
-            })();
-            cache.lock().unwrap().insert(name.to_owned(), built.clone());
+            let slug = models::icon_for(name);
+            let mut guard = cache.lock().unwrap();
+            let built = if let Some(hit) = guard.by_slug.get(&slug) {
+                hit.clone()
+            } else {
+                let item = models::svg(&slug).map(|body| {
+                    // the LobeHub files are sized "1em" for a page: give them a size the SVG renderer knows
+                    let mut body =
+                        body.replace("height=\"1em\"", "height=\"24\"").replace("width=\"1em\"", "width=\"24\"");
+                    let colored = slug.ends_with("-color");
+                    if !colored {
+                        body = body.replace("currentColor", "#ffffff");
+                    }
+                    Arc::new(ModelSvg {
+                        uri: format!("bytes://model-icon/{slug}.svg"),
+                        bytes: body.into_bytes().into(),
+                        colored,
+                    })
+                });
+                guard.by_slug.insert(slug, item.clone());
+                item
+            };
+            if guard.by_name.len() >= 1024 {
+                guard.by_name.clear();
+            }
+            guard.by_name.insert(name.to_owned(), built.clone());
             built
         }
     }?;

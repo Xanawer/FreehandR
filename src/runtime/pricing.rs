@@ -123,7 +123,7 @@ pub fn base_model(model: &str) -> String {
 
 /// Per-token pricing from models.json (populated by `freehand models --sync`), when not in the table.
 pub fn cached_pricing(model: &str) -> Option<Value> {
-    let cache = crate::session::models_cache();
+    let cache = crate::session::models_cache_arc();
     let models = cache.get("models")?.as_object()?;
     let bm = base_model(model);
     let low = bm.to_lowercase();

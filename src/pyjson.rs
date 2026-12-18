@@ -155,6 +155,10 @@ pub fn to_string(v: &Value, style: Style) -> String {
     out
 }
 
+pub(crate) fn push_to(out: &mut String, v: &Value, style: Style) {
+    write_value_sink(out, v, style, 0);
+}
+
 pub fn to_string_with_newline(v: &Value, style: Style) -> String {
     let mut out = String::with_capacity(estimate_size(v, style) + 1);
     write_value_sink(&mut out, v, style, 0);
@@ -205,6 +209,62 @@ pub(crate) fn hash_object(m: &Map<String, Value>, style: Style) -> (String, usiz
     sink.finish()
 }
 
+pub(crate) fn hash_object_with_hole(m: &Map<String, Value>, key: &str, hole: &str, style: Style) -> (String, usize) {
+    let mut sink = HashSink::new();
+    write_object_with_hole_sink(&mut sink, m, key, hole, style);
+    sink.finish()
+}
+
+pub(crate) fn push_object_with_hole(out: &mut String, m: &Map<String, Value>, key: &str, hole: &str, style: Style) {
+    write_object_with_hole_sink(out, m, key, hole, style);
+}
+
+pub(crate) fn hash_object_with_marked(
+    m: &Map<String, Value>,
+    key: &str,
+    items: &[Value],
+    points: &[usize],
+    mark: impl Fn(&Value) -> Value,
+    style: Style,
+) -> (String, usize) {
+    let mut sink = HashSink::new();
+    let has_key = m.contains_key(key);
+    if m.is_empty() && !has_key {
+        sink.push_byte(b'{');
+        write_str_sink(&mut sink, key, style.ensure_ascii);
+        sink.push_str(style.key_sep);
+        write_marked_array_sink(&mut sink, items, points, &mark, style);
+        sink.push_byte(b'}');
+        return sink.finish();
+    }
+    sink.push_byte(b'{');
+    for (i, (k, x)) in m.iter().enumerate() {
+        if i > 0 {
+            sink.push_str(style.item_sep);
+        }
+        newline(&mut sink, style, 1);
+        write_str_sink(&mut sink, k, style.ensure_ascii);
+        sink.push_str(style.key_sep);
+        if k == key {
+            write_marked_array_sink(&mut sink, items, points, &mark, style);
+        } else {
+            write_value_sink(&mut sink, x, style, 1);
+        }
+    }
+    if !has_key {
+        if !m.is_empty() {
+            sink.push_str(style.item_sep);
+        }
+        newline(&mut sink, style, 1);
+        write_str_sink(&mut sink, key, style.ensure_ascii);
+        sink.push_str(style.key_sep);
+        write_marked_array_sink(&mut sink, items, points, &mark, style);
+    }
+    newline(&mut sink, style, 0);
+    sink.push_byte(b'}');
+    sink.finish()
+}
+
 /// SHA-256 of Python's `json.dumps(v, sort_keys=True, ...)` without cloning the value tree.
 pub(crate) fn hash_sorted(v: &Value, style: Style) -> String {
     let mut sink = HashSink::new();
@@ -216,6 +276,30 @@ pub(crate) fn hash_sorted_slice(items: &[Value], style: Style) -> String {
     let mut sink = HashSink::new();
     write_sorted_array_sink(&mut sink, items, style);
     sink.finish().0
+}
+
+/// Computes `hash_sorted_slice(&items[..prefix], style)` and `hash_sorted_slice(items, style)` in a single pass.
+pub(crate) fn hash_sorted_slice_prefix_and_full(items: &[Value], prefix: usize, style: Style) -> (String, String) {
+    let prefix = prefix.min(items.len());
+    let mut sink = HashSink::new();
+    sink.push_byte(b'[');
+    let mut prefix_hash = None;
+    for (i, x) in items.iter().enumerate() {
+        if i == prefix {
+            sink.flush();
+            let mut snap = sink.hasher.clone();
+            snap.update(b"]");
+            prefix_hash = Some(crate::util::digest_hex(&snap.finalize()));
+        }
+        if i > 0 {
+            sink.push_str(style.item_sep);
+        }
+        write_sorted_sink(&mut sink, x, style);
+    }
+    sink.push_byte(b']');
+    let full_hash = sink.finish().0;
+    let prefix_hash = prefix_hash.unwrap_or_else(|| full_hash.clone());
+    (prefix_hash, full_hash)
 }
 
 fn estimate_size(v: &Value, style: Style) -> usize {
@@ -298,6 +382,57 @@ fn write_i64<S: Sink>(out: &mut S, n: i64) {
     }
 }
 
+fn write_object_with_hole_sink<S: Sink>(out: &mut S, m: &Map<String, Value>, key: &str, hole: &str, style: Style) {
+    if m.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    out.push_byte(b'{');
+    for (i, (k, x)) in m.iter().enumerate() {
+        if i > 0 {
+            out.push_str(style.item_sep);
+        }
+        newline(out, style, 1);
+        write_str_sink(out, k, style.ensure_ascii);
+        out.push_str(style.key_sep);
+        if k == key {
+            write_str_sink(out, hole, style.ensure_ascii);
+        } else {
+            write_value_sink(out, x, style, 1);
+        }
+    }
+    newline(out, style, 0);
+    out.push_byte(b'}');
+}
+
+fn write_marked_array_sink<S: Sink>(
+    out: &mut S,
+    items: &[Value],
+    points: &[usize],
+    mark: &impl Fn(&Value) -> Value,
+    style: Style,
+) {
+    if items.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_byte(b'[');
+    for (i, x) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(style.item_sep);
+        }
+        newline(out, style, 2);
+        if points.contains(&i) {
+            let marked = mark(x);
+            write_value_sink(out, &marked, style, 2);
+        } else {
+            write_value_sink(out, x, style, 2);
+        }
+    }
+    newline(out, style, 1);
+    out.push_byte(b']');
+}
+
 fn write_object_sink<S: Sink>(out: &mut S, m: &Map<String, Value>, style: Style, level: usize) {
     if m.is_empty() {
         out.push_str("{}");
@@ -376,16 +511,42 @@ fn write_sorted_sink<S: Sink>(out: &mut S, v: &Value, style: Style) {
                 out.push_str("{}");
                 return;
             }
-            let mut entries: Vec<(&str, &Value)> = m.iter().map(|(k, x)| (k.as_str(), x)).collect();
-            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            out.push_byte(b'{');
-            for (i, (k, x)) in entries.into_iter().enumerate() {
-                if i > 0 {
-                    out.push_str(style.item_sep);
-                }
+            if m.len() == 1 {
+                let (k, x) = m.iter().next().unwrap();
+                out.push_byte(b'{');
                 write_str_sink(out, k, style.ensure_ascii);
                 out.push_str(style.key_sep);
                 write_sorted_sink(out, x, style);
+                out.push_byte(b'}');
+                return;
+            }
+            out.push_byte(b'{');
+            if m.len() <= 16 {
+                let mut stack = [("", &Value::Null); 16];
+                for (slot, (k, x)) in stack.iter_mut().zip(m.iter()) {
+                    *slot = (k.as_str(), x);
+                }
+                let entries = &mut stack[..m.len()];
+                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                for (i, (k, x)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(style.item_sep);
+                    }
+                    write_str_sink(out, k, style.ensure_ascii);
+                    out.push_str(style.key_sep);
+                    write_sorted_sink(out, x, style);
+                }
+            } else {
+                let mut entries: Vec<(&str, &Value)> = m.iter().map(|(k, x)| (k.as_str(), x)).collect();
+                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                for (i, (k, x)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(style.item_sep);
+                    }
+                    write_str_sink(out, k, style.ensure_ascii);
+                    out.push_str(style.key_sep);
+                    write_sorted_sink(out, x, style);
+                }
             }
             out.push_byte(b'}');
         }
@@ -595,5 +756,45 @@ mod tests {
         assert_eq!(to_string_sorted(&v, UNICODE), to_string(&sorted, UNICODE));
         let items = vec![json!({"role": "user", "content": "hi"})];
         assert_eq!(to_string_items_file(&items), to_string_with_newline(&json!({"items": items}), FILE));
+    }
+
+    #[test]
+    fn prefix_and_override_streaming_hashes_match_materialized() {
+        let items = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "one"}]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "two"}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "three"}]}),
+        ];
+        for prefix in 0..=items.len() {
+            let (p, f) = hash_sorted_slice_prefix_and_full(&items, prefix, UNICODE);
+            assert_eq!(p, hash_sorted_slice(&items[..prefix], UNICODE), "prefix={prefix}");
+            assert_eq!(f, hash_sorted_slice(&items, UNICODE), "full prefix={prefix}");
+        }
+        let body = json!({"model": "m", "messages": items, "max_tokens": 100});
+        let m = body.as_object().unwrap();
+        let mut with_hole = m.clone();
+        with_hole.insert("messages".into(), json!("<items>"));
+        assert_eq!(hash_object_with_hole(m, "messages", "<items>", COMPACT), hash_object(&with_hole, COMPACT));
+        let mut hole_str = String::new();
+        push_object_with_hole(&mut hole_str, m, "messages", "<items>", COMPACT);
+        assert_eq!(hole_str, to_string_object(&with_hole, COMPACT));
+        let mark_fn = |it: &Value| {
+            let mut c = it.clone();
+            if let Some(a) = c.get_mut("content").and_then(Value::as_array_mut) {
+                if let Some(last) = a.last_mut().and_then(Value::as_object_mut) {
+                    last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                }
+            }
+            c
+        };
+        let mut manual = m.clone();
+        manual.insert(
+            "messages".into(),
+            Value::Array(items.iter().enumerate().map(|(i, x)| if i == 1 { mark_fn(x) } else { x.clone() }).collect()),
+        );
+        assert_eq!(
+            hash_object_with_marked(m, "messages", &items, &[1], mark_fn, DEFAULT),
+            hash_object(&manual, DEFAULT)
+        );
     }
 }

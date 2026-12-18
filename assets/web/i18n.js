@@ -532,7 +532,8 @@
       "尚未创建。写好 $1 后，模型会在每个会话开始时读取。"],
   );
   const originals = new WeakMap();
-  let language = "en", scheduled = false, observing = false;
+  let language = "en", scheduled = false, observing = false, fullSweep = false;
+  const dirty = new Set();
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
   const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
@@ -541,42 +542,65 @@
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
   const observeOpts = { childList: true, subtree: true, characterData: true };
+  function translateRoot(root) {
+    if (!root || !root.isConnected) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.parentElement?.closest(excluded)) continue;
+      let source = originals.get(node) || node.nodeValue;
+      let translated = translate(source);
+      if (node.nodeValue !== source && node.nodeValue !== translated) {
+        source = node.nodeValue;
+        translated = translate(source);
+      }
+      if (!translated) continue;
+      originals.set(node, source);
+      const value = language === "zh" ? translated : source;
+      if (node.nodeValue !== value) node.nodeValue = value;
+    }
+    const attrNodes = root.matches?.("[placeholder],[aria-label],[title]")
+      ? [root, ...root.querySelectorAll("[placeholder],[aria-label],[title]")]
+      : root.querySelectorAll("[placeholder],[aria-label],[title]");
+    for (const node of attrNodes) {
+      if (node.closest(excluded)) continue;
+      for (const key of ["placeholder", "aria-label", "title"]) {
+        const originalKey = "data-i18n-" + key;
+        const now = node.getAttribute(key);
+        let original = node.getAttribute(originalKey) || now;
+        let to = original === null ? null : translate(original);
+        // set anew by the page since (a tooltip that says what is current): that is the original now
+        if (now !== null && now !== original && now !== to) {
+          original = now;
+          to = translate(original);
+        }
+        // a tooltip with a key in it ("Hide the sidebar (⌘B)") is found by pattern, as text is
+        if (!to) { if (node.hasAttribute(originalKey)) node.removeAttribute(originalKey); continue; }
+        if (node.getAttribute(originalKey) !== original) node.setAttribute(originalKey, original);
+        const next = language === "zh" ? to : original;
+        if (now !== next) node.setAttribute(key, next);
+      }
+    }
+  }
   function update() {
     scheduled = false;
     if (observing) observer.disconnect();
-    for (const root of document.querySelectorAll(roots)) {
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        if (node.parentElement?.closest(excluded)) continue;
-        let source = originals.get(node) || node.nodeValue;
-        let translated = translate(source);
-        if (node.nodeValue !== source && node.nodeValue !== translated) {
-          source = node.nodeValue;
-          translated = translate(source);
-        }
-        if (!translated) continue;
-        originals.set(node, source);
-        const value = language === "zh" ? translated : source;
-        if (node.nodeValue !== value) node.nodeValue = value;
-      }
-      for (const node of root.querySelectorAll("[placeholder],[aria-label],[title]")) {
-        if (node.closest(excluded)) continue;
-        for (const key of ["placeholder", "aria-label", "title"]) {
-          const originalKey = "data-i18n-" + key;
-          const now = node.getAttribute(key);
-          let original = node.getAttribute(originalKey) || now;
-          let to = original === null ? null : translate(original);
-          // set anew by the page since (a tooltip that says what is current): that is the original now
-          if (now !== null && now !== original && now !== to) {
-            original = now;
-            to = translate(original);
+    if (fullSweep) {
+      fullSweep = false;
+      dirty.clear();
+      for (const root of document.querySelectorAll(roots)) translateRoot(root);
+    } else if (dirty.size) {
+      const batch = [...dirty];
+      dirty.clear();
+      for (const node of batch) {
+        if (!node.isConnected) continue;
+        if (node.matches?.(roots)) translateRoot(node);
+        else {
+          const ancestor = node.closest?.(roots);
+          if (ancestor) translateRoot(node);
+          else if (node.querySelectorAll) {
+            for (const sub of node.querySelectorAll(roots)) translateRoot(sub);
           }
-          // a tooltip with a key in it ("Hide the sidebar (⌘B)") is found by pattern, as text is
-          if (!to) { if (node.hasAttribute(originalKey)) node.removeAttribute(originalKey); continue; }
-          if (node.getAttribute(originalKey) !== original) node.setAttribute(originalKey, original);
-          const next = language === "zh" ? to : original;
-          if (now !== next) node.setAttribute(key, next);
         }
       }
     }
@@ -587,13 +611,40 @@
       observing = false;
     }
   }
-  const observer = new MutationObserver(() => {
-    if (language === "zh" && !scheduled) { scheduled = true; requestAnimationFrame(update); }
+  const observer = new MutationObserver((records) => {
+    if (language !== "zh") return;
+    let relevant = false;
+    for (const r of records) {
+      const target = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+      if (!target) continue;
+      if (r.type === "characterData") {
+        if (target.closest(excluded)) continue;
+        if (target.closest(roots)) { dirty.add(target); relevant = true; }
+      } else {
+        if (target.closest(excluded)) continue;
+        if (r.addedNodes.length) {
+          for (const n of r.addedNodes) {
+            if (n.nodeType === 1) {
+              if (n.matches(excluded) && !n.matches(roots)) continue;
+              dirty.add(n);
+              relevant = true;
+            } else if (n.nodeType === 3 && target.closest(roots)) {
+              dirty.add(target);
+              relevant = true;
+            }
+          }
+        } else if (target.closest(roots)) {
+          dirty.add(target);
+          relevant = true;
+        }
+      }
+    }
+    if (relevant && !scheduled) { scheduled = true; requestAnimationFrame(update); }
   });
   window.freehandLanguage = (value) => {
     const prev = language;
     language = value;
     document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
-    if (value === "zh" || prev === "zh") update();
+    if (value === "zh" || prev === "zh") { fullSweep = true; update(); }
   };
 })();

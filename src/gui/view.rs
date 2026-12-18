@@ -55,11 +55,79 @@ struct ConvLayout {
     heights: Vec<f32>,
 }
 
+struct StreamingMd {
+    prefix_len: usize,
+    prefix_hash: u64,
+    prefix_blocks: Vec<md::Block>,
+    full_key: u64,
+    full_blocks: Arc<Vec<md::Block>>,
+}
+
+/// Find the end of the last top-level block boundary (`\n\n`) outside any open code fence so streaming
+/// only re-parses the active tail block instead of the entire reply on every chunk.
+fn stable_markdown_prefix(text: &str) -> usize {
+    if text.len() < 1024 || text.contains("]:") {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut best = 0usize;
+    let mut offset = 0usize;
+    let mut prev_blank = false;
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if let Some((ch, min_len)) = fence {
+            if indent <= 3 {
+                let run = trimmed.bytes().take_while(|&b| b == ch).count();
+                if run >= min_len && trimmed[run..].bytes().all(|b| b == b' ' || b == b'\t') {
+                    fence = None;
+                }
+            }
+            prev_blank = false;
+        } else {
+            let blank = trimmed.is_empty();
+            if prev_blank && !blank && indent == 0 {
+                let first = trimmed.as_bytes()[0];
+                // Lists, tables, blockquotes, and setext underlines can couple with neighboring blocks.
+                let safe_start = !matches!(first, b'|' | b'>' | b'-' | b'*' | b'+' | b'=' | b'0'..=b'9');
+                if safe_start {
+                    best = offset;
+                }
+            }
+            if indent <= 3 {
+                let first = trimmed.as_bytes().first().copied();
+                if matches!(first, Some(b'`' | b'~')) {
+                    let ch = first.unwrap();
+                    let run = trimmed.bytes().take_while(|&b| b == ch).count();
+                    if run >= 3 && (ch == b'~' || !trimmed.as_bytes()[run..].contains(&b'`')) {
+                        fence = Some((ch, run));
+                    }
+                }
+            }
+            prev_blank = blank;
+        }
+        offset += raw_line.len();
+    }
+    if best > 0 && best < bytes.len() {
+        best
+    } else {
+        0
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
 /// Parsed replies, streaming buffer, and per-entry heights for virtualized scrolling.
 #[derive(Default)]
 pub struct MdCache {
     blocks: HashMap<u64, Arc<Vec<md::Block>>>,
-    streaming: Option<(u64, Arc<Vec<md::Block>>)>,
+    streaming: Option<StreamingMd>,
     layouts: HashMap<String, ConvLayout>,
 }
 
@@ -69,17 +137,53 @@ impl MdCache {
     }
 
     fn parsed(&mut self, text: &str, live: bool) -> Arc<Vec<md::Block>> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut h);
-        let key = h.finish();
+        let key = hash_str(text);
         if live {
-            if let Some((k, ref blocks)) = self.streaming {
-                if k == key {
-                    return blocks.clone();
+            if let Some(ref mut s) = self.streaming {
+                if s.full_key == key {
+                    return s.full_blocks.clone();
+                }
+                if s.prefix_len > 0
+                    && s.prefix_len < text.len()
+                    && text.is_char_boundary(s.prefix_len)
+                    && hash_str(&text[..s.prefix_len]) == s.prefix_hash
+                {
+                    let rest = &text[s.prefix_len..];
+                    let extra = stable_markdown_prefix(rest);
+                    let tail = if extra > 0 {
+                        s.prefix_blocks.extend(md::parse(&rest[..extra]));
+                        s.prefix_len += extra;
+                        s.prefix_hash = hash_str(&text[..s.prefix_len]);
+                        &text[s.prefix_len..]
+                    } else {
+                        rest
+                    };
+                    let mut all = Vec::with_capacity(s.prefix_blocks.len() + 4);
+                    all.extend(s.prefix_blocks.iter().cloned());
+                    all.extend(md::parse(tail));
+                    let blocks = Arc::new(all);
+                    s.full_key = key;
+                    s.full_blocks = blocks.clone();
+                    return blocks;
                 }
             }
-            let blocks = Arc::new(md::parse(text));
-            self.streaming = Some((key, blocks.clone()));
+            let prefix_len = stable_markdown_prefix(text);
+            let (prefix_hash, prefix_blocks, all) = if prefix_len > 0 {
+                let p_blocks = md::parse(&text[..prefix_len]);
+                let mut all = p_blocks.clone();
+                all.extend(md::parse(&text[prefix_len..]));
+                (hash_str(&text[..prefix_len]), p_blocks, all)
+            } else {
+                (0, Vec::new(), md::parse(text))
+            };
+            let blocks = Arc::new(all);
+            self.streaming = Some(StreamingMd {
+                prefix_len,
+                prefix_hash,
+                prefix_blocks,
+                full_key: key,
+                full_blocks: blocks.clone(),
+            });
             return blocks;
         }
         if let Some(blocks) = self.blocks.get(&key) {
@@ -224,7 +328,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                         }
                     });
                 };
-                if entries.len() <= 16 {
+                if entries.len() <= 8 {
                     for i in 0..entries.len() {
                         render_entry(ui, i, cache, actions);
                     }
@@ -372,11 +476,22 @@ fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, p: &Palette) {
 }
 
 fn clip_lines(text: &str, n: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= n {
+    let mut lines = text.lines();
+    let mut kept = String::new();
+    let mut count = 0usize;
+    for line in lines.by_ref() {
+        if count < n {
+            if count > 0 {
+                kept.push('\n');
+            }
+            kept.push_str(line);
+        }
+        count += 1;
+    }
+    if count <= n {
         return text.to_string();
     }
-    format!("{}\n… {} more lines", lines[..n].join("\n"), lines.len() - n)
+    format!("{kept}\n… {} more lines", count - n)
 }
 
 /// A small icon button (`.act`, `.icon`): the icon in *color*, ink and a tint when hovered.
@@ -649,15 +764,16 @@ fn pre(ui: &mut Ui, text: &str, id: Id, p: &Palette) {
                     ui.add(egui::Label::new(job).selectable(true));
                 });
             } else {
-                let lines: Vec<&str> = text.split('\n').collect();
+                let offsets = cached_line_offsets(text);
                 ScrollArea::vertical().id_salt(id).max_height(200.0).auto_shrink([false, true]).show_rows(
                     ui,
                     18.6,
-                    lines.len(),
+                    offsets.len(),
                     |ui, range| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let font = theme::mono(12.0);
-                        for line in &lines[range] {
+                        for &(start, end) in &offsets[range] {
+                            let line = &text[start..end];
                             let shown = if line.is_empty() { " " } else { line };
                             let mut job = LayoutJob::default();
                             job.wrap.max_width = ui.available_width();
@@ -684,6 +800,37 @@ pub fn composer_id() -> Id {
     Id::unique("composer")
 }
 
+type LineOffsetsMap = HashMap<(u64, usize), Arc<Vec<(usize, usize)>>>;
+
+fn cached_line_offsets(text: &str) -> Arc<Vec<(usize, usize)>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<LineOffsetsMap> = RefCell::new(HashMap::new());
+    }
+    let key = (hash_str(text), text.len());
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return Arc::clone(hit);
+        }
+        if map.len() > 64 {
+            map.clear();
+        }
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        for (i, &b) in text.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                ranges.push((start, i));
+                start = i + 1;
+            }
+        }
+        ranges.push((start, text.len()));
+        let arc = Arc::new(ranges);
+        map.insert(key, Arc::clone(&arc));
+        arc
+    })
+}
+
 fn cached_credentials_problem(chat: &Chat) -> Option<String> {
     use std::cell::RefCell;
     use std::time::{Duration, Instant};
@@ -691,16 +838,16 @@ fn cached_credentials_problem(chat: &Chat) -> Option<String> {
     thread_local! {
         static CACHE: RefCell<Option<(Key, Instant, Option<String>)>> = const { RefCell::new(None) };
     }
-    let get = |k: &str| chat.cfg.get(k).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
-    let key: Key = (get("provider"), get("auth"), get("api_base"), get("api_key_env"));
+    let get = |k: &str| chat.cfg.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
+    let (p, a, b, e) = (get("provider"), get("auth"), get("api_base"), get("api_key_env"));
     CACHE.with(|cell| {
         if let Some((ref ck, at, ref val)) = *cell.borrow() {
-            if *ck == key && at.elapsed() < Duration::from_secs(1) {
+            if ck.0 == p && ck.1 == a && ck.2 == b && ck.3 == e && at.elapsed() < Duration::from_secs(1) {
                 return val.clone();
             }
         }
         let val = chat.credentials_problem();
-        *cell.borrow_mut() = Some((key, Instant::now(), val.clone()));
+        *cell.borrow_mut() = Some(((p.into(), a.into(), b.into(), e.into()), Instant::now(), val.clone()));
         val
     })
 }
@@ -1179,7 +1326,7 @@ fn models_panel(
         });
     ui.add_space(4.0);
     let q = find.trim().to_lowercase();
-    let current_matches = prefs.current.is_some_and(|c| c.name.to_lowercase().contains(&q));
+    let current_matches = prefs.current.is_some_and(|c| c.name_lower.contains(&q));
     let listed = listed_models(&models.models, model, prefs, if current_matches { "" } else { &q });
     let mut others = Vec::new();
     if !q.is_empty() {
@@ -1187,9 +1334,9 @@ fn models_panel(
             if prefs.current.is_some_and(|current| current.id == c.id) {
                 continue;
             }
-            let all = c.name.to_lowercase().contains(&q);
-            for m in &c.models {
-                if all || m.to_lowercase().contains(&q) || c.label(m).to_lowercase().contains(&q) {
+            let all = c.name_lower.contains(&q);
+            for (idx, m) in c.models.iter().enumerate() {
+                if all || c.models_lower[idx].contains(&q) || c.labels_lower[idx].contains(&q) {
                     others.push((c, m));
                 }
             }
@@ -1320,5 +1467,20 @@ mod tests {
             offered_efforts("none", crate::modelmetadata::DEFAULT_EFFORTS),
             ["none", "low", "medium", "high", "xhigh", "max"]
         );
+    }
+
+    #[test]
+    fn stable_markdown_prefix_respects_fences_and_matches_full_parse() {
+        assert_eq!(stable_markdown_prefix("short\n\nparagraph"), 0);
+        let intro = format!("{}\n\n", "Intro paragraph text. ".repeat(60));
+        let open_fence = format!("{intro}```rust\nfn main() {{\n\nprintln!(\"hi\");\n");
+        let split = stable_markdown_prefix(&open_fence);
+        assert_eq!(&open_fence[..split], intro);
+        let closed = format!("{intro}```rust\nfn main() {{}}\n```\n\nSecond paragraph.\n\nTail");
+        let split2 = stable_markdown_prefix(&closed);
+        assert_eq!(&closed[..split2], format!("{intro}```rust\nfn main() {{}}\n```\n\nSecond paragraph.\n\n"));
+        let mut inc = md::parse(&closed[..split2]);
+        inc.extend(md::parse(&closed[split2..]));
+        assert_eq!(inc.len(), md::parse(&closed).len());
     }
 }

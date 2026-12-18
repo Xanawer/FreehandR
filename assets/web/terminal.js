@@ -24,6 +24,20 @@
   const blank = (attr) => ({ ch: " ", attr });
   const PLAIN = Object.freeze({ fg: null, bg: null, bold: false, dim: false, italic: false, underline: false,
     inverse: false });
+  // Intern frozen attribute objects so STYLE_CACHE hits ~99.9% and rowRuns compares styles by identity.
+  const ATTR_CACHE = new Map();
+  function internAttr(a) {
+    if (!a.fg && !a.bg && !a.bold && !a.dim && !a.italic && !a.underline && !a.inverse) return PLAIN;
+    const key = `${a.fg || ""}|${a.bg || ""}|${(a.bold ? 1 : 0) | (a.dim ? 2 : 0) | (a.italic ? 4 : 0)
+      | (a.underline ? 8 : 0) | (a.inverse ? 16 : 0)}`;
+    let hit = ATTR_CACHE.get(key);
+    if (hit) return hit;
+    hit = Object.freeze({ fg: a.fg, bg: a.bg, bold: a.bold, dim: a.dim, italic: a.italic,
+      underline: a.underline, inverse: a.inverse });
+    if (ATTR_CACHE.size >= 4096) ATTR_CACHE.clear();
+    ATTR_CACHE.set(key, hit);
+    return hit;
+  }
 
   class Screen {
     constructor(rows = 24, cols = 80, respond = () => {}) {
@@ -38,7 +52,10 @@
       this.main = this.grid(this.rows);
       this.alt = null;
       this.lines = this.main;
-      this.scrollback = [];
+      this._sbBuf = [];
+      this._sbHead = 0;
+      this._sbLen = 0;
+      this._sbRev = (this._sbRev || 0) + 1;
       this.x = 0; this.y = 0; this.pendingWrap = false;
       this.top = 0; this.bottom = this.rows - 1;
       this.saved = { x: 0, y: 0, attr: PLAIN };
@@ -47,9 +64,72 @@
       this.title = "";
       this.version = (this.version || 0) + 1;
     }
+    get scrollback() {
+      const out = new Array(this._sbLen);
+      const cap = this._sbBuf.length;
+      for (let i = 0; i < this._sbLen; i++) out[i] = this._sbBuf[(this._sbHead + i) % cap];
+      return out;
+    }
+    _sbAt(i) {
+      return this._sbBuf[(this._sbHead + i) % this._sbBuf.length];
+    }
+    _sbPush(line) {
+      const max = this.scrollbackMax;
+      if (max <= 0) return null;
+      this._sbRev++;
+      if (this._sbBuf.length < max) {
+        if (this._sbHead === 0) {
+          this._sbBuf.push(line);
+          this._sbLen++;
+          return null;
+        }
+        const idx = (this._sbHead + this._sbLen) % this._sbBuf.length;
+        if (this._sbLen < this._sbBuf.length) {
+          this._sbBuf[idx] = line;
+          this._sbLen++;
+          return null;
+        }
+      }
+      if (this._sbLen < this._sbBuf.length) {
+        const idx = (this._sbHead + this._sbLen) % this._sbBuf.length;
+        this._sbBuf[idx] = line;
+        this._sbLen++;
+        return null;
+      }
+      const evicted = this._sbBuf[this._sbHead];
+      this._sbBuf[this._sbHead] = line;
+      this._sbHead = (this._sbHead + 1) % this._sbBuf.length;
+      return evicted;
+    }
+    _sbPop() {
+      if (this._sbLen === 0) return null;
+      this._sbRev++;
+      this._sbLen--;
+      const idx = (this._sbHead + this._sbLen) % this._sbBuf.length;
+      const line = this._sbBuf[idx];
+      this._sbBuf[idx] = undefined;
+      return line;
+    }
+    _sbClear() {
+      this._sbBuf = [];
+      this._sbHead = 0;
+      this._sbLen = 0;
+      this._sbRev++;
+    }
     grid(n) { return Array.from({ length: n }, () => this.row()); }
-    row(fillAttr = PLAIN) {
-      const cells = Array.from({ length: this.cols }, () => blank(fillAttr));
+    row(fillAttr = PLAIN, reuse = null) {
+      if (reuse && reuse.length === this.cols) {
+        for (let i = 0; i < this.cols; i++) {
+          const cell = reuse[i];
+          cell.ch = " ";
+          cell.attr = fillAttr;
+        }
+        reuse._id = this._nextRowId++;
+        reuse._rev = 0;
+        return reuse;
+      }
+      const cells = new Array(this.cols);
+      for (let i = 0; i < this.cols; i++) cells[i] = blank(fillAttr);
       cells._id = this._nextRowId++;
       cells._rev = 0;
       return cells;
@@ -57,29 +137,29 @@
     resize(rows, cols) {
       rows = Math.max(2, rows | 0); cols = Math.max(10, cols | 0);
       if (rows === this.rows && cols === this.cols) return;
-      const fit = (lines) => {
-        for (const line of lines) {
-          if (line.length !== cols) {
-            if (line.length > cols) line.length = cols;
-            while (line.length < cols) line.push(blank(PLAIN));
-            line._rev = (line._rev || 0) + 1;
-          }
+      const fitLine = (line) => {
+        if (line.length !== cols) {
+          if (line.length > cols) line.length = cols;
+          while (line.length < cols) line.push(blank(PLAIN));
+          line._rev = (line._rev || 0) + 1;
         }
       };
       this.cols = cols;
-      fit(this.main); fit(this.scrollback); if (this.alt) fit(this.alt);
+      for (const line of this.main) fitLine(line);
+      for (let i = 0; i < this._sbLen; i++) fitLine(this._sbAt(i));
+      if (this._sbLen > 0) this._sbRev++;
+      if (this.alt) for (const line of this.alt) fitLine(line);
       const adjust = (lines, isMain) => {
         while (lines.length > rows) {
           // keep the cursor's line in sight: the lines above it go to the scrollback first
           if (this.lines === lines && this.y > 0) {
             const gone = lines.shift();
-            if (isMain) this.scrollback.push(gone);
+            if (isMain) this._sbPush(gone);
             this.y -= 1;
           } else lines.pop();
         }
         while (lines.length < rows) {
-          if (isMain && this.lines === lines &&
-            this.scrollback.length) { lines.unshift(this.scrollback.pop()); this.y++; }
+          if (isMain && this.lines === lines && this._sbLen > 0) { lines.unshift(this._sbPop()); this.y++; }
           else lines.push(this.row());
         }
       };
@@ -92,21 +172,19 @@
       const bg = this.bgOnly();
       for (let i = 0; i < n; i++) {
         const gone = this.lines.splice(top, 1)[0];
-        if (this.lines === this.main && top === 0) {
-          this.scrollback.push(gone);
-          if (this.scrollback.length > this.scrollbackMax) this.scrollback.shift();
-        }
-        this.lines.splice(bottom, 0, this.row(bg));
+        let reuse = gone;
+        if (this.lines === this.main && top === 0) reuse = this._sbPush(gone);
+        this.lines.splice(bottom, 0, this.row(bg, reuse));
       }
     }
     scrollDown(n = 1, top = this.top, bottom = this.bottom) {
       const bg = this.bgOnly();
       for (let i = 0; i < n; i++) {
-        this.lines.splice(bottom, 1);
-        this.lines.splice(top, 0, this.row(bg));
+        const gone = this.lines.splice(bottom, 1)[0];
+        this.lines.splice(top, 0, this.row(bg, gone));
       }
     }
-    bgOnly() { return this.attr.bg === null ? PLAIN : { ...PLAIN, bg: this.attr.bg }; }
+    bgOnly() { return this.attr.bg === null ? PLAIN : internAttr({ ...PLAIN, bg: this.attr.bg }); }
     newline() {
       if (this.y === this.bottom) this.scrollUp();
       else if (this.y < this.rows - 1) this.y++;
@@ -114,26 +192,68 @@
     put(ch) {
       const code = ch.codePointAt(0), width = wide(code) ? 2 : 1;
       if (this.pendingWrap || this.x + width > this.cols) {
-        if (this.pendingWrap || this.x + width > this.cols) { this.x = 0; this.newline(); }
+        this.x = 0; this.newline();
         this.pendingWrap = false;
       }
       const line = this.lines[this.y];
-      line[this.x] = { ch, attr: this.attr };
-      if (width === 2 && this.x + 1 < this.cols) line[this.x + 1] = { ch: "", attr: this.attr };
+      const cell = line[this.x];
+      cell.ch = ch;
+      cell.attr = this.attr;
+      if (width === 2 && this.x + 1 < this.cols) {
+        const next = line[this.x + 1];
+        next.ch = "";
+        next.attr = this.attr;
+      }
       line._rev = (line._rev || 0) + 1;
       this.x += width;
       if (this.x >= this.cols) { this.x = this.cols - 1; this.pendingWrap = true; }
     }
     write(data) {
-      for (const ch of String(data)) this.step(ch);
+      const str = String(data);
+      const len = str.length;
+      let i = 0;
+      while (i < len) {
+        if (this.state === "text") {
+          const code = str.charCodeAt(i);
+          if (code >= 0x20 && code <= 0x7e) {
+            if (this.pendingWrap || this.x >= this.cols) {
+              this.x = 0; this.newline(); this.pendingWrap = false;
+            }
+            const line = this.lines[this.y];
+            const attr = this.attr;
+            const cols = this.cols;
+            let x = this.x;
+            while (i < len && x < cols) {
+              const c = str.charCodeAt(i);
+              if (c < 0x20 || c > 0x7e) break;
+              const cell = line[x];
+              cell.ch = str[i];
+              cell.attr = attr;
+              x++;
+              i++;
+            }
+            line._rev = (line._rev || 0) + 1;
+            if (x >= cols) { this.x = cols - 1; this.pendingWrap = true; }
+            else this.x = x;
+            continue;
+          }
+          if (code === 0x0a || code === 0x0b || code === 0x0c) { this.pendingWrap = false; this.newline(); i++; continue; }
+          if (code === 0x0d) { this.x = 0; this.pendingWrap = false; i++; continue; }
+          if (code === 0x1b) { this.state = "esc"; i++; continue; }
+        }
+        const cp = str.codePointAt(i);
+        const stepLen = cp > 0xffff ? 2 : 1;
+        this.step(stepLen === 2 ? str.slice(i, i + 2) : str[i]);
+        i += stepLen;
+      }
       this.version++;
     }
     step(ch) {
       const state = this.state;
       if (state === "esc") return this.escape(ch);
       if (state === "csi") {
-        if (/[0-9;?>=!:<]/.test(ch)) { this.params += ch; return; }
-        if (ch >= " " && ch <= "/") { this.params += ch; return; }   // intermediate bytes, as in CSI ! p
+        const c = ch.charCodeAt(0);
+        if ((c >= 0x30 && c <= 0x3f) || (c >= 0x20 && c <= 0x2f) || c === 0x21) { this.params += ch; return; }
         this.state = "text";
         return this.csi(ch, this.params);
       }
@@ -158,8 +278,9 @@
       }
     }
     endOsc() {
-      const [code, ...rest] = this.osc.split(";");
-      if (code === "0" || code === "2") this.title = rest.join(";");
+      const sep = this.osc.indexOf(";");
+      const code = sep === -1 ? this.osc : this.osc.slice(0, sep);
+      if (code === "0" || code === "2") this.title = sep === -1 ? "" : this.osc.slice(sep + 1);
       this.osc = ""; this.state = "text";
     }
     escape(ch) {
@@ -179,12 +300,27 @@
     }
     clear(line, from, to) {
       const bg = this.bgOnly();
-      for (let i = from; i < to; i++) line[i] = blank(bg);
+      for (let i = from; i < to; i++) {
+        const cell = line[i];
+        cell.ch = " ";
+        cell.attr = bg;
+      }
       line._rev = (line._rev || 0) + 1;
     }
     csi(final, raw) {
-      const priv = raw.startsWith("?");
-      const args = raw.replace(/^[?>=!]/, "").split(";").map((v) => parseInt(v, 10));
+      const priv = raw.length > 0 && raw.charCodeAt(0) === 63; // '?'
+      let start = 0;
+      if (raw.length > 0) {
+        const c0 = raw.charCodeAt(0);
+        if (c0 === 63 || c0 === 62 || c0 === 61 || c0 === 33) start = 1; // ? > = !
+      }
+      const args = [];
+      let val = 0, hasNum = false;
+      for (let i = start; i <= raw.length; i++) {
+        const c = i < raw.length ? raw.charCodeAt(i) : 59; // ';'
+        if (c >= 48 && c <= 57) { val = val * 10 + (c - 48); hasNum = true; }
+        else if (c === 59) { args.push(hasNum ? val : NaN); val = 0; hasNum = false; }
+      }
       const n = (i = 0, d = 1) => (Number.isFinite(args[i]) && args[i] > 0 ? args[i] : d);
       const line = this.lines[this.y];
       this.pendingWrap = false;
@@ -207,7 +343,7 @@
             this.x + 1); for (let r = 0; r < this.y; r++) this.clear(this.lines[r], 0, this.cols); }
           else if (mode === 2 || mode === 3) {
             for (let r = 0; r < this.rows; r++) this.clear(this.lines[r], 0, this.cols);
-            if (mode === 3) this.scrollback = [];
+            if (mode === 3) this._sbClear();
           }
           break;
         }
@@ -235,7 +371,10 @@
         }
         case "s": this.saved = { x: this.x, y: this.y, attr: this.attr }; break;
         case "u": ({ x: this.x, y: this.y, attr: this.attr } = this.saved); break;
-        case "m": this.sgr(raw === "" ? [0] : args); break;
+        case "m":
+          if (raw === "" || (args.length === 1 && (!Number.isFinite(args[0]) || args[0] === 0))) this.attr = PLAIN;
+          else this.sgr(args);
+          break;
         case "n": if (args[0] === 6) this.respond(`\x1b[${this.y + 1};${this.x + 1}R`);
           else if (args[0] === 5) this.respond("\x1b[0n"); break;
         case "c": if (!raw.startsWith(">")) this.respond("\x1b[?1;2c"); break;
@@ -290,7 +429,7 @@
           }
         }
       }
-      this.attr = Object.freeze(a);
+      this.attr = internAttr(a);
     }
     // the visible text, for tests and for copying the screen
     text(withScrollback = false) {
@@ -300,11 +439,18 @@
     // the screen as HTML-free rows of runs: [{text, style}] per line, the cursor marked
     rowRuns(line, cursorCol) {
       const out = [];
+      let prevAttr = null;
+      let prevStyle = "";
       for (let c = 0; c < line.length; c++) {
         const cell = line[c];
         if (cell.ch === "") continue;
         const cursor = c === cursorCol;
-        const style = styleOf(cell.attr, cursor);
+        let style;
+        if (!cursor && cell.attr === prevAttr) style = prevStyle;
+        else {
+          style = styleOf(cell.attr, cursor);
+          if (!cursor) { prevAttr = cell.attr; prevStyle = style; }
+        }
         const last = out[out.length - 1];
         if (last && last.style === style && !cursor && !last.cursor) last.text += cell.ch;
         else out.push({ text: cell.ch, style, cursor });
@@ -365,32 +511,53 @@
   // written again, and scrollback eviction shifts head DOM nodes instead of rewriting the whole buffer.
   function render(screen, node) {
     const atEnd = node.scrollHeight - node.scrollTop - node.clientHeight < 30;
-    const useScroll = screen.lines === screen.main && screen.scrollback.length > 0;
-    const sbLen = useScroll ? screen.scrollback.length : 0;
+    const useScroll = screen.lines === screen.main && screen._sbLen > 0;
+    const sbLen = useScroll ? screen._sbLen : 0;
     const total = sbLen + screen.lines.length;
-    const lineAt = (i) => (i < sbLen ? screen.scrollback[i] : screen.lines[i - sbLen]);
+    const lineAt = (i) => (i < sbLen ? screen._sbAt(i) : screen.lines[i - sbLen]);
     const firstId = total > 0 ? lineAt(0)._id : 0;
-    if (firstId && node.childElementCount > 0 && node.firstElementChild._rowId !== firstId) {
+    let rows = node._rowNodes;
+    if (!rows || rows.length !== node.childElementCount) rows = node._rowNodes = Array.from(node.children);
+    let sbChanged = node._lastSbLen !== sbLen || node._lastSbRev !== screen._sbRev || node._lastFirstId !== firstId
+      || node._lastUseScroll !== useScroll;
+    if (firstId && rows.length > 0 && rows[0]._rowId !== firstId) {
       let drop = 0;
-      let cur = node.firstElementChild;
-      while (cur && drop < 128 && cur._rowId !== firstId) { cur = cur.nextElementSibling; drop++; }
-      if (cur && cur._rowId === firstId) {
-        while (drop-- > 0) node.firstElementChild.remove();
+      while (drop < rows.length && rows[drop]._rowId !== firstId) drop++;
+      if (drop < rows.length) {
+        const range = document.createRange();
+        range.setStartBefore(rows[0]);
+        range.setEndAfter(rows[drop - 1]);
+        range.deleteContents();
+        rows.splice(0, drop);
       }
+      sbChanged = true;
     }
-    while (node.childElementCount > total) node.lastElementChild.remove();
-    if (node.childElementCount < total) {
+    if (rows.length > total) {
+      const range = document.createRange();
+      range.setStartBefore(rows[total]);
+      range.setEndAfter(rows[rows.length - 1]);
+      range.deleteContents();
+      rows.length = total;
+      sbChanged = true;
+    } else if (rows.length < total) {
       const frag = document.createDocumentFragment();
-      for (let k = node.childElementCount; k < total; k++) frag.append(document.createElement("div"));
+      for (let k = rows.length; k < total; k++) {
+        const div = document.createElement("div");
+        rows.push(div);
+        frag.append(div);
+      }
       node.append(frag);
+      sbChanged = true;
     }
     const offset = total - screen.rows;
-    const children = node.children;
-    for (let i = 0; i < total; i++) {
+    const start = sbChanged ? 0 : Math.max(0, offset);
+    let mutated = sbChanged;
+    for (let i = start; i < total; i++) {
       const line = lineAt(i);
       const cursorCol = screen.cursorVisible && i - offset === screen.y ? screen.x : -1;
-      const div = children[i];
+      const div = rows[i];
       if (div._rowId === line._id && div._rowRev === line._rev && div._cursorCol === cursorCol) continue;
+      mutated = true;
       div._rowId = line._id;
       div._rowRev = line._rev;
       div._cursorCol = cursorCol;
@@ -412,7 +579,11 @@
         return span;
       }));
     }
-    if (atEnd) node.scrollTop = node.scrollHeight;
+    node._lastSbLen = sbLen;
+    node._lastSbRev = screen._sbRev;
+    node._lastFirstId = firstId;
+    node._lastUseScroll = useScroll;
+    if (atEnd && mutated) node.scrollTop = node.scrollHeight;
   }
 
   const api = { Screen, keyInput, render, wide };

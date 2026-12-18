@@ -212,6 +212,43 @@ fn rejects_ambiguous_or_unauthorized_posts_and_closes_instead_of_parsing_their_b
 }
 
 #[test]
+fn http11_keeps_connection_alive_by_default_and_state_supports_etag_304() {
+    let a = App::start(None);
+    let host = a.base.strip_prefix("http://").unwrap();
+    let mut sock = TcpStream::connect(host).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let auth = format!("Authorization: Bearer {}", a.token);
+    // Two HTTP/1.1 requests over one socket without explicit Connection: keep-alive on the first.
+    write!(
+        sock,
+        "GET /api/state HTTP/1.1\r\nHost: {host}\r\n{auth}\r\n\r\n\
+         GET /api/ping HTTP/1.1\r\nHost: {host}\r\n{auth}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    sock.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.to_lowercase().contains("connection: keep-alive"), "{response}");
+    assert!(response.contains("\"pid\""), "second request over keep-alive failed: {response}");
+    let etag = response
+        .lines()
+        .find_map(|l| l.strip_prefix("ETag: ").or_else(|| l.strip_prefix("etag: ")))
+        .expect("ETag header on /api/state")
+        .trim()
+        .to_owned();
+    let mut sock2 = TcpStream::connect(host).unwrap();
+    sock2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write!(
+        sock2,
+        "GET /api/state HTTP/1.1\r\nHost: {host}\r\n{auth}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp304 = String::new();
+    sock2.read_to_string(&mut resp304).unwrap();
+    assert!(resp304.starts_with("HTTP/1.1 304 Not Modified\r\n"), "{resp304}");
+}
+
+#[test]
 fn draft_revisions_merge_tabs_and_roll_back_a_bad_patch() {
     let a = App::start(None);
     let state = "/api/workbench/state";
