@@ -62,6 +62,48 @@ impl Shell {
             .collect::<Vec<_>>()
             .join("\n")
     }
+
+    /// Return `(total_lines, last_keep_lines)` without materializing all 200k buffered chars.
+    pub fn tail_lines(&self, keep: usize) -> (usize, Vec<String>) {
+        let mut end = self.output.tail.len();
+        while end > 0 && self.output.tail[end - 1] == '\n' {
+            end -= 1;
+            if end > 0 && self.output.tail[end - 1] == '\r' {
+                end -= 1;
+            }
+        }
+        if end == 0 {
+            return (0, vec![]);
+        }
+        let mut total = 1usize;
+        let mut take_from = 0usize;
+        let mut found_keep = false;
+        for idx in (0..end).rev() {
+            if self.output.tail[idx] == '\n' {
+                if !found_keep && total == keep {
+                    take_from = idx + 1;
+                    found_keep = true;
+                }
+                total += 1;
+            }
+        }
+        let raw: String = self.output.tail.range(take_from..end).copied().collect();
+        let lines = raw
+            .split('\n')
+            .map(|line| {
+                if !line.contains('\r') {
+                    line.to_owned()
+                } else {
+                    line.trim_end_matches('\r').rsplit('\r').next().unwrap_or("").to_owned()
+                }
+            })
+            .collect();
+        (total, lines)
+    }
+
+    pub fn pipe_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.pipe)
+    }
 }
 
 impl Drop for Shell {
@@ -105,25 +147,35 @@ impl Output {
     }
 
     fn push(&mut self, bytes: &[u8]) {
+        let max = 200_000.max(self.limit.div_ceil(2));
+        let half = self.limit / 2;
+        if self.pending.is_empty() {
+            let mut start = 0;
+            while start < bytes.len() {
+                let (valid, invalid) = match std::str::from_utf8(&bytes[start..]) {
+                    Ok(s) => (s, None),
+                    Err(e) => (std::str::from_utf8(&bytes[start..start + e.valid_up_to()]).unwrap(), e.error_len()),
+                };
+                start += valid.len() + invalid.unwrap_or(0);
+                push_chars(&mut self.head, &mut self.tail, &mut self.count, valid, invalid.is_some(), half, max);
+                if invalid.is_none() {
+                    break;
+                }
+            }
+            if start < bytes.len() {
+                self.pending.extend_from_slice(&bytes[start..]);
+            }
+            return;
+        }
         self.pending.extend_from_slice(bytes);
         let mut start = 0;
-        let max = 200_000.max(self.limit.div_ceil(2));
         while start < self.pending.len() {
             let (valid, invalid) = match std::str::from_utf8(&self.pending[start..]) {
                 Ok(s) => (s, None),
                 Err(e) => (std::str::from_utf8(&self.pending[start..start + e.valid_up_to()]).unwrap(), e.error_len()),
             };
             start += valid.len() + invalid.unwrap_or(0);
-            for c in valid.chars().chain(invalid.map(|_| '\u{fffd}')) {
-                if self.count < self.limit / 2 {
-                    self.head.push(c);
-                }
-                if self.tail.len() == max {
-                    self.tail.pop_front();
-                }
-                self.tail.push_back(c);
-                self.count += 1;
-            }
+            push_chars(&mut self.head, &mut self.tail, &mut self.count, valid, invalid.is_some(), half, max);
             if invalid.is_none() {
                 break;
             }
@@ -144,6 +196,27 @@ impl Output {
         }
         text.extend(self.tail.iter().skip(self.tail.len() - last));
         text
+    }
+}
+
+fn push_chars(
+    head: &mut String,
+    tail: &mut VecDeque<char>,
+    count: &mut usize,
+    valid: &str,
+    replacement: bool,
+    half: usize,
+    max: usize,
+) {
+    for c in valid.chars().chain(replacement.then_some('\u{fffd}')) {
+        if *count < half {
+            head.push(c);
+        }
+        if tail.len() == max {
+            tail.pop_front();
+        }
+        tail.push_back(c);
+        *count += 1;
     }
 }
 

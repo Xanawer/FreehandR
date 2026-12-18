@@ -27,32 +27,72 @@ fn key_env(cfg: &Obj) -> String {
         .or_else(|| providers::key_env(cfg, provider(cfg)))
         .unwrap_or_default()
 }
-pub(in crate::web) fn credential(cfg: &Obj) -> Value {
-    let store = auth::Store::default();
+struct CredContext {
+    auth_data: std::sync::Arc<Obj>,
+    google_problem: Option<Option<String>>,
+    copilot_ready: Option<bool>,
+}
+
+impl CredContext {
+    fn new() -> Self {
+        Self { auth_data: auth::Store::default().load_arc(), google_problem: None, copilot_ready: None }
+    }
+    fn has_oauth(&self, p: OAuth) -> bool {
+        let Some(rec) = self.auth_data.get("oauth").and_then(|o| o.get(p.id())) else {
+            return false;
+        };
+        if p == OAuth::ClaudeCode {
+            rec.get("binary").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        } else {
+            util::truthy(rec.get("refresh_token"))
+        }
+    }
+    fn has_login(&self) -> bool {
+        let active = self.auth_data.get("active").and_then(Value::as_str);
+        let acct = active.and_then(|a| self.auth_data.get("accounts")?.get(a));
+        acct.is_some_and(|a| util::truthy(a.get("refresh_token")))
+    }
+    fn has_api_key(&self, env: &str) -> bool {
+        self.auth_data
+            .get("api_keys")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(env))
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty())
+    }
+    fn google(&mut self) -> Option<&str> {
+        self.google_problem.get_or_insert_with(auth::google_problem).as_deref()
+    }
+    fn copilot(&mut self) -> bool {
+        *self.copilot_ready.get_or_insert_with(crate::runtime::copilot::ready)
+    }
+}
+
+fn credential_with(cfg: &Obj, ctx: &mut CredContext) -> Value {
     let mode = cfg.get("auth").and_then(Value::as_str).unwrap_or("auto");
     if let Some(p) = OAuth::from_id(mode) {
-        let ready = OAuth::selected(cfg).is_ok() && store.has_oauth(p);
+        let ready = OAuth::selected(cfg).is_ok() && ctx.has_oauth(p);
         return json!({"source":if ready{"sign-in"}else{""},"ready":ready,"variable":"","saved":false});
     }
     let env = key_env(cfg);
-    let saved = store.api_keys().contains_key(&env);
+    let saved = !env.is_empty() && ctx.has_api_key(&env);
     if cliproxy::active(cfg) {
         let source = cliproxy::credential().map(|(_, source)| source).unwrap_or_default();
         return json!({"source":source,"variable":env,"ready":!source.is_empty(),"saved":saved,"cliproxy":true});
     }
     if mode == "google" {
-        let ready = auth::google_problem().is_none();
+        let ready = ctx.google().is_none();
         return json!({"source":if ready{"sign-in"}else{""},"ready":ready,"variable":"","saved":false});
     }
     if provider(cfg) == COPILOT {
-        let ready = crate::runtime::copilot::ready();
+        let ready = ctx.copilot();
         return json!({"source":if ready{"sign-in"}else{""},"ready":ready,"variable":"COPILOT_GITHUB_TOKEN",
             "saved":false});
     }
     let source = if mode == "none" {
         "none"
     } else if plan_signs(cfg) {
-        if store.has_login() {
+        if ctx.has_login() {
             "sign-in"
         } else {
             ""
@@ -67,7 +107,11 @@ pub(in crate::web) fn credential(cfg: &Obj) -> Value {
     json!({"source":source,"variable":env,"ready":!source.is_empty(),"saved":saved})
 }
 
-fn preset(svc: &session::Service) -> Value {
+pub(in crate::web) fn credential(cfg: &Obj) -> Value {
+    credential_with(cfg, &mut CredContext::new())
+}
+
+fn preset(svc: &session::Service, ctx: &mut CredContext) -> Value {
     let mut cfg = json!({"provider":svc.provider,"auth":svc.auth.unwrap_or("api_key")});
     for (k, v) in [("api_key_env", svc.api_key_env), ("api_base", svc.api_base), ("model", svc.model)] {
         if let Some(value) = v {
@@ -93,7 +137,7 @@ fn preset(svc: &session::Service) -> Value {
         value["deployment"] = json!(true);
     }
     if svc.auth == Some("google") {
-        value["signin"] = json!(auth::google_problem().unwrap_or_default());
+        value["signin"] = json!(ctx.google().unwrap_or_default());
     }
     value
 }
@@ -106,6 +150,7 @@ fn read() -> Result<Obj> {
 
 pub(super) fn overview() -> Result<Value> {
     let data = read()?;
+    let mut ctx = CredContext::new();
     let mut presets = vec![
         json!({"id":"custom","name":"Custom compatible service","config":{"provider":CHAT,"auth":"api_key"}}),
         json!({"id":"copilot","name":"GitHub Copilot","config":{"provider":COPILOT,"auth":"auto"}}),
@@ -119,13 +164,13 @@ pub(super) fn overview() -> Result<Value> {
     for p in OAuth::ALL {
         let mut cfg = session::oauth_settings(p);
         cfg.insert("provider".into(), json!(p.provider()));
-        presets.push(json!({"id":p.id(),"name":p.label(),"config":cfg,"ready":auth::Store::default().has_oauth(p)}));
+        presets.push(json!({"id":p.id(),"name":p.label(),"config":cfg,"ready":ctx.has_oauth(p)}));
     }
-    presets.extend(session::services().iter().map(preset));
+    presets.extend(session::services().iter().map(|svc| preset(svc, &mut ctx)));
     let mut items = vec![];
     for (id, p) in data["connections"].as_object().unwrap() {
         let cfg = p["config"].as_object().unwrap();
-        items.push(json!({"id":id,"name":p["name"],"config":cfg,"credential":credential(cfg),
+        items.push(json!({"id":id,"name":p["name"],"config":cfg,"credential":credential_with(cfg, &mut ctx),
             "default_model":session::default_model(provider(cfg)),"models":p["models"].as_array()}));
     }
     Ok(json!({"active":data["active_connection"],"items":items,"presets":presets}))

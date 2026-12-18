@@ -126,11 +126,23 @@ impl Updates {
                 let left = control::OUTPUT_MAX.saturating_sub(self.output_chars);
                 if left > 0 {
                     let delta = s(&event, "delta");
-                    let mut added = 0;
-                    for c in delta.chars().take(left) {
-                        self.output.push(c);
-                        added += 1;
-                    }
+                    let added = if delta.is_ascii() {
+                        let take = delta.len().min(left);
+                        self.output.push_str(&delta[..take]);
+                        take
+                    } else {
+                        let mut count = 0;
+                        let mut byte_end = 0;
+                        for (i, c) in delta.char_indices() {
+                            if count == left {
+                                break;
+                            }
+                            byte_end = i + c.len_utf8();
+                            count += 1;
+                        }
+                        self.output.push_str(&delta[..byte_end]);
+                        count
+                    };
                     self.output_chars += added;
                     if added > 0 {
                         self.progress(&self.output, "in_progress");
@@ -154,11 +166,12 @@ impl Updates {
             return;
         }
         let path = folder.join(name);
-        if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES as u64) {
+        let Ok(meta) = path.symlink_metadata() else { return };
+        if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
             return;
         }
         let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) else { return };
-        let mut bytes = vec![];
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
         if file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > MAX_BYTES {
             return;
         }

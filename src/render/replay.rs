@@ -1,9 +1,8 @@
 //! Feed a recorded turn through the same Markdown layout and command groups as a live one.
 use super::{compaction_note, duration, footer, seg, Agent, Renderer, PIPE};
-use crate::export;
+use crate::export::{self, OutputReader};
 use crate::util::{s, truthy};
 use serde_json::{json, Value};
-use std::path::Path;
 
 const REPLAY_STEPS: usize = 40;
 
@@ -21,16 +20,18 @@ impl Renderer {
                 hidden += 1
             }
         }
+        let outputs = OutputReader::new(&agent.h);
         let (mut started, mut last) = (None, None);
         for e in &entries[hidden..] {
             if e["kind"] == "user" && !truthy(e.get("queued")) {
                 self.receipt(started, last);
                 started = e["ts"].as_f64();
             }
-            self.replay_one(&agent.h, e);
+            self.replay_one(&outputs, e);
             last = e["ts"].as_f64().or_else(|| e["result"]["ts"].as_f64()).or(last);
         }
         self.receipt(started, last);
+        self.end_group();
         self.attempt.clear();
         if resumed {
             let foot = footer(agent);
@@ -58,7 +59,7 @@ impl Renderer {
         }
     }
 
-    fn replay_one(&mut self, dir: &Path, e: &Value) {
+    fn replay_one(&mut self, outputs: &OutputReader, e: &Value) {
         match s(e, "kind") {
             "user" => {
                 let n = e["images"].as_u64().unwrap_or(0);
@@ -105,11 +106,21 @@ impl Renderer {
                 } else {
                     format!("[exit {}, {:.1}s]", r["exit_code"], r["duration_s"].as_f64().unwrap_or(0.0))
                 };
-                let mut data = json!({"name":"bash","args":e["args"]});
-                self.observe("tool_start", &data);
-                let body = export::bash_output(dir, e);
-                data["result"] = json!(format!("{}\n{tail}", body.trim_end_matches('\n')));
-                self.observe("tool_end", &data);
+                let body = outputs.bash_output(e);
+                let result = format!("{}\n{tail}", body.trim_end_matches('\n'));
+                if self.live {
+                    self.settle();
+                    self.close_line();
+                    if self.group.is_none() {
+                        self.gap("tool");
+                    }
+                    self.group.get_or_insert_with(Default::default).add_completed(&e["args"], result);
+                } else {
+                    let mut data = json!({"name":"bash","args":e["args"]});
+                    self.observe("tool_start", &data);
+                    data["result"] = json!(result);
+                    self.observe("tool_end", &data);
+                }
             }
             kind @ ("bash" | "apply_patch" | "view_image") => {
                 let args = &e["args"];

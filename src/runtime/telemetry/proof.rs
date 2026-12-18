@@ -90,7 +90,7 @@ fn read_local(dir: &Path, file: &str, max: u64) -> ResultOf<String> {
     if meta.len() > max {
         return Err(LARGE);
     }
-    let mut data = String::new();
+    let mut data = String::with_capacity(meta.len() as usize);
     f.take(max + 1).read_to_string(&mut data).map_err(|_| CHANGED)?;
     if data.len() as u64 > max {
         return Err(LARGE);
@@ -231,7 +231,7 @@ fn body(dir: &Path, index: &HashMap<String, (i64, &str)>, a: &Value) -> ResultOf
     Ok((n, row, preview(before, shown)))
 }
 
-fn receipts(reader: &Reader, a: &Value) -> ResultOf<(i64, Savings, Value)> {
+fn receipts(reader: &Reader, a: &Value, token_cache: &mut HashMap<String, i64>) -> ResultOf<(i64, Savings, Value)> {
     let n = a[0].as_i64().ok_or(CHANGED)?;
     let request = reader.requests.get(&n).ok_or(MISSING)?;
     let list = request["list"].as_array().ok_or(CHANGED)?;
@@ -241,7 +241,6 @@ fn receipts(reader: &Reader, a: &Value) -> ResultOf<(i64, Savings, Value)> {
     let mut row = Savings::default();
     let mut sample = Value::Null;
     let mut seen = HashSet::new();
-    let mut token_cache = std::collections::HashMap::new();
     let pairs = a[1].as_array().filter(|a| !a.is_empty() && a.len() <= 2048).ok_or(CHANGED)?;
     for pair in pairs {
         let i = pair[0].as_u64().ok_or(CHANGED)? as usize;
@@ -260,7 +259,7 @@ fn receipts(reader: &Reader, a: &Value) -> ResultOf<(i64, Savings, Value)> {
             return Err(CHANGED);
         }
         // Independent of the fast v5 digit-count rule used in the request path.
-        row.measure_cached(&before, after, &mut token_cache);
+        row.measure_cached(&before, after, token_cache);
         if sample.is_null() {
             sample = preview(&before, after);
         }
@@ -284,10 +283,11 @@ pub(crate) fn verify(dir: &Path, days: i32, show: bool) -> ResultOf<Audit> {
         report["requests_checked"] = json!(reader.requests.len());
         let index = summaries(&reader);
         let mut seen = HashSet::new();
+        let mut token_cache = HashMap::new();
         for (helper, a) in anchors {
             let (n, row, sample) = match helper.as_str() {
                 "rtk" => body(dir, &index, &a)?,
-                "pxpipe" => receipts(&reader, &a)?,
+                "pxpipe" => receipts(&reader, &a, &mut token_cache)?,
                 _ => return Err(CHANGED),
             };
             let locator = if helper == "rtk" { a[4].as_str().ok_or(CHANGED)?.to_owned() } else { n.to_string() };

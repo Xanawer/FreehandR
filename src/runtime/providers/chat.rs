@@ -368,11 +368,18 @@ pub fn normalize_parts(items: &[Value]) -> Vec<Value> {
     }
     items
         .iter()
-        .map(|m| match m.get("content") {
-            Some(Value::Array(c)) => {
-                let mut m = m.clone();
-                m["content"] = Value::Array(c.iter().map(part).collect());
-                m
+        .map(|m| match m {
+            Value::Object(map) if map.get("content").is_some_and(Value::is_array) => {
+                let mut out = Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if k == "content" {
+                        let c = v.as_array().unwrap();
+                        out.insert(k.clone(), Value::Array(c.iter().map(part).collect()));
+                    } else {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+                Value::Object(out)
             }
             _ => m.clone(),
         })
@@ -447,8 +454,10 @@ impl Chat {
                 }
                 if role == "tool" {
                     // A tool result the model wrote as content parts is refused by a gateway that wants a string.
-                    let text = plain(it.get("content").unwrap_or(&Value::Null));
-                    it["content"] = Value::String(text);
+                    if !it.get("content").is_some_and(Value::is_string) {
+                        let text = plain(it.get("content").unwrap_or(&Value::Null));
+                        it["content"] = Value::String(text);
+                    }
                     messages.push(it);
                 } else {
                     messages.push(it);
@@ -565,8 +574,10 @@ impl Chat {
                 let code = err.get("code").or_else(|| err.get("type")).and_then(Value::as_str).map(str::to_string);
                 return Err(CallError::stream_failure(code, pyjson::dumps(&json!({"error": err}))));
             }
-            if truthy(chunk.get("model")) {
-                model = chunk["model"].clone();
+            if let Some(m) = chunk.get("model").filter(|v| truthy(Some(v))) {
+                if model != *m {
+                    model = m.clone();
+                }
             }
             if truthy(chunk.get("usage")) {
                 usage = chunk["usage"].clone();

@@ -402,6 +402,15 @@ impl Queue {
         messages
     }
 
+    fn sync_visible(&self, out: &mut Vec<String>) {
+        if self.messages.is_empty() && out.is_empty() {
+            return;
+        }
+        out.clear();
+        out.extend(self.messages.iter().map(|m| m.visible.clone()));
+    }
+
+    #[cfg(test)]
     fn visible(&self) -> Vec<String> {
         self.messages.iter().map(|m| m.visible.clone()).collect()
     }
@@ -1217,16 +1226,20 @@ impl Live {
             }
             self.sync_window();
             let playing = tick_stage(&self.stage, &self.renderer, tui::take_panics);
-            self.input.slam = self.stage.lock().slam.clone();
+            let footer = {
+                let stage = self.stage.lock();
+                self.input.slam = stage.slam.clone();
+                self.footer_with(&stage)
+            };
             let now = Instant::now();
             self.input.busy = self.turn.is_some();
-            self.input.queued = self.queued.lock().unwrap().visible();
+            self.queued.lock().unwrap().sync_visible(&mut self.input.queued);
             let (width, height) = screen.size();
             self.log.reflow(width);
             self.input.height = height;
             self.input.activity = self.activity(width);
-            let frame = tui::input_frame(&self.input, width, &self.footer(), now);
-            screen.draw(&tui::compose(&self.log, &frame, height))?;
+            let frame = tui::input_frame(&self.input, width, &footer, now);
+            screen.draw_composed(&self.log, &frame, (width, height))?;
             // while the model works what it prints is drawn as it comes; between turns only keys and notes change
             let wait = if playing {
                 Some(Duration::from_secs_f64(1.0 / meter::REFRESH))
@@ -1348,12 +1361,11 @@ impl Live {
     }
 
     /// The last usage reported by the worker, or an estimate if the context has changed since then.
-    fn footer(&self) -> tui::Footer {
+    fn footer_with(&self, stage: &Stage) -> tui::Footer {
         match (&self.repl, &self.turn) {
             (Some(repl), _) => render::footer(&repl.agent),
             // after a context edit, the estimate the stage landed on
             (None, Some(t)) => {
-                let stage = self.stage.lock();
                 let footer = stage
                     .usage
                     .as_ref()

@@ -101,6 +101,12 @@ impl Imports {
 /// Shift-drop inserts literal paths at the current selection. Normal drops attach to the current draft.
 pub fn input(ctx: &Context, draft: &mut Draft, imports: &mut Imports, wake: Notify) {
     let focused = ctx.memory(|m| m.has_focus(view::composer_id()));
+    let has_work = ctx.input(|i| {
+        !i.raw.dropped_files.is_empty() || (focused && i.events.iter().any(|e| matches!(e, egui::Event::PasteImage(_))))
+    });
+    if !has_work {
+        return;
+    }
     let mut files = vec![];
     let mut paths = vec![];
     ctx.input_mut(|i| {
@@ -268,21 +274,20 @@ pub fn modal(ctx: &Context) -> bool {
 }
 
 fn cache(ui: &Ui) -> Arc<Mutex<Cache>> {
+    let id = Id::unique("local-pictures");
+    if let Some(existing) = ui.ctx().data(|d| d.get_temp::<Arc<Mutex<Cache>>>(id)) {
+        return existing;
+    }
     let ctx = ui.ctx().clone();
-    ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_insert_with(Id::unique("local-pictures"), || Arc::new(Mutex::new(Cache::new(ctx)))).clone()
-    })
+    ui.ctx().data_mut(|d| d.get_temp_mut_or_insert_with(id, || Arc::new(Mutex::new(Cache::new(ctx)))).clone())
 }
 
 pub fn formula(ui: &mut Ui, source: &str, width: f32, color: egui::Color32) {
     let (body, display) = super::math::parts(source);
     let key = Id::unique(("formula", body, display, color));
     let nat_key = key.with("nat");
-    let size = ui
-        .ctx()
-        .data(|d| d.get_temp::<Vec2>(nat_key))
-        .map(|nat| nat * (width.max(1.) / nat.x).min(1.))
-        .unwrap_or(egui::vec2(width.min(40.), 24.));
+    let prev_nat = ui.ctx().data(|d| d.get_temp::<Vec2>(nat_key));
+    let size = prev_nat.map(|nat| nat * (width.max(1.) / nat.x).min(1.)).unwrap_or(egui::vec2(width.min(40.), 24.));
     let place = egui::Rect::from_min_size(ui.next_widget_position(), size);
     if !ui.is_rect_visible(place.expand(180.)) {
         ui.allocate_exact_size(size, Sense::hover());
@@ -292,7 +297,9 @@ pub fn formula(ui: &mut Ui, source: &str, width: f32, color: egui::Color32) {
     if let Some(Some(tex)) = &stored {
         let nat = tex.resolution_vec2() / 2.;
         let scale = (width.max(1.) / nat.x).min(1.);
-        ui.ctx().data_mut(|d| d.insert_temp(nat_key, nat));
+        if prev_nat != Some(nat) {
+            ui.ctx().data_mut(|d| d.insert_temp(nat_key, nat));
+        }
         let r = ui.add(egui::Image::new(tex).fit_to_exact_size(nat * scale).sense(Sense::click()));
         if r.on_hover_text(format!("{source}\nClick to copy TeX")).clicked() {
             ui.ctx().copy_text(source.into());
@@ -305,7 +312,8 @@ pub fn formula(ui: &mut Ui, source: &str, width: f32, color: egui::Color32) {
 fn show(ui: &mut Ui, key: Id, src: impl FnOnce() -> Source, label: &str, max: Vec2) {
     // Offscreen entries keep their layout, without endlessly reloading evicted large textures while scrolling.
     let remembered = key.with("size");
-    let size = ui.ctx().data(|d| d.get_temp::<Vec2>(remembered)).unwrap_or(max);
+    let prev_size = ui.ctx().data(|d| d.get_temp::<Vec2>(remembered));
+    let size = prev_size.unwrap_or(max);
     let place = egui::Rect::from_min_size(ui.next_widget_position(), size);
     if !ui.is_rect_visible(place.expand(180.)) {
         ui.allocate_exact_size(size, Sense::hover());
@@ -317,9 +325,12 @@ fn show(ui: &mut Ui, key: Id, src: impl FnOnce() -> Source, label: &str, max: Ve
         Some(Some(tex)) => {
             let size = tex.resolution_vec2();
             let scale = (max.x / size.x).min(max.y / size.y).min(1.0);
-            ui.ctx().data_mut(|d| d.insert_temp(remembered, size * scale));
+            let scaled = size * scale;
+            if prev_size != Some(scaled) {
+                ui.ctx().data_mut(|d| d.insert_temp(remembered, scaled));
+            }
             let response = ui
-                .add(egui::Image::new(&tex).fit_to_exact_size(size * scale).sense(Sense::click()).corner_radius(6))
+                .add(egui::Image::new(&tex).fit_to_exact_size(scaled).sense(Sense::click()).corner_radius(6))
                 .on_hover_text(label);
             if response.clicked() {
                 ui.ctx().data_mut(|d| d.insert_temp(selected(), (label.to_owned(), tex)));

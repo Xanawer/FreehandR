@@ -156,13 +156,15 @@ impl Adapter {
     fn request(
         &mut self,
         operation: &str,
-        body: &Obj,
+        body: Obj,
         timeout: Duration,
         cancel: &AtomicBool,
         mut notify: impl FnMut(&Value) -> Result<(), CallError>,
     ) -> Result<Value, CallError> {
-        let mut request = json!({"operation":operation});
-        request.as_object_mut().unwrap().extend(body.clone());
+        let mut request = Obj::with_capacity(body.len() + 1);
+        request.insert("operation".into(), json!(operation));
+        request.extend(body);
+        let request = Value::Object(request);
         let mut end = Instant::now() + timeout;
         let stopped = |end: Instant| {
             if cancel.load(Ordering::Relaxed) {
@@ -199,10 +201,11 @@ impl Adapter {
 
 pub fn login(cancel: &AtomicBool, mut notify: impl FnMut(&str, &str)) -> Result<String, String> {
     // Interfaces call this only after the person consents to SDK file storage.
-    let data = json!({"allow_plaintext":true});
+    let mut data = Obj::new();
+    data.insert("allow_plaintext".into(), json!(true));
     let result = Adapter::start()
         .map_err(describe)?
-        .request("login", data.as_object().unwrap(), Duration::from_secs(600), cancel, |msg| {
+        .request("login", data, Duration::from_secs(600), cancel, |msg| {
             if let Some(v) = msg.get("login") {
                 let (url, code) = (s(v, "url"), s(v, "code"));
                 if url.trim_end_matches('/') != "https://github.com/login/device"
@@ -228,7 +231,7 @@ pub fn login(cancel: &AtomicBool, mut notify: impl FnMut(&str, &str)) -> Result<
 fn invoke(operation: &str) -> Result<Value, String> {
     Adapter::start()
         .map_err(describe)?
-        .request(operation, &Obj::new(), Duration::from_secs(300), &AtomicBool::new(false), |_| Ok(()))
+        .request(operation, Obj::new(), Duration::from_secs(300), &AtomicBool::new(false), |_| Ok(()))
         .map_err(describe)
 }
 
@@ -328,10 +331,12 @@ impl Provider for Copilot {
                 request_extra and max_output_tokens are not supported.",
             ));
         }
-        let body = json!({"model":cfg.get("model"),"prompt":req.prompt,"items":req.items,
-            "tools":req.tools,"effort":cfg.get("reasoning_effort")});
-        let body = body.as_object().unwrap();
-        hooks.sending(body, "items", &[]);
+        let Value::Object(body) = json!({"model":cfg.get("model"),"prompt":req.prompt,"items":req.items,
+            "tools":req.tools,"effort":cfg.get("reasoning_effort")})
+        else {
+            unreachable!()
+        };
+        hooks.sending(&body, "items", &[]);
         let cancel = hooks.cancel_flag();
         let mut live = self.live.lock().unwrap();
         let first = live.is_none();
@@ -387,7 +392,7 @@ mod tests {
             }
             let timeout = if interrupt { Duration::from_secs(6) } else { Duration::from_millis(100) };
             let start = Instant::now();
-            let outcome = helper.request("call", input.as_object().unwrap(), timeout, &cancel, |_| Ok(()));
+            let outcome = helper.request("call", input.as_object().unwrap().clone(), timeout, &cancel, |_| Ok(()));
             if interrupt {
                 assert!(matches!(outcome, Err(CallError::Cancelled)));
             } else {

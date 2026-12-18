@@ -13,9 +13,10 @@ use crate::runtime::{auth, auth::oauth::OAuth, cliproxy};
 use crate::util::{self, truthy, FileLock};
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Only interfaces that can display a reply’s local images add this to the saved prompt.
 const DISPLAY_NOTE: &str = r#"
@@ -452,16 +453,19 @@ pub fn settings_path() -> PathBuf {
     auth::home().join("config.json")
 }
 
-/// The person's settings; {} when there is no file. A file that is not a JSON object is an error, so that nothing goes
-/// on as if the settings were the defaults (and nothing writes over what is in the file).
-pub fn read_settings() -> Result<Map<String, Value>, String> {
-    use std::sync::Mutex;
-    type JsonCache = Option<(PathBuf, util::FileStamp, Map<String, Value>)>;
+fn empty_map_arc() -> Arc<Map<String, Value>> {
+    static EMPTY: OnceLock<Arc<Map<String, Value>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Map::new())))
+}
+
+/// Shared read-only view of the person's settings; avoids deep-cloning the JSON map on cache hits.
+pub(crate) fn read_settings_arc() -> Result<Arc<Map<String, Value>>, String> {
+    type JsonCache = Option<(PathBuf, util::FileStamp, Arc<Map<String, Value>>)>;
     static CACHE: OnceLock<Mutex<JsonCache>> = OnceLock::new();
     let path = settings_path();
     let meta = match std::fs::metadata(&path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty_map_arc()),
         Err(e) => return Err(format!("{} cannot be read ({e}).", path.display())),
     };
     let stamp = util::FileStamp::of(&meta);
@@ -470,14 +474,14 @@ pub fn read_settings() -> Result<Map<String, Value>, String> {
         if let Ok(guard) = cache.lock() {
             if let Some((cp, cs, data)) = guard.as_ref() {
                 if *cp == path && *cs == st {
-                    return Ok(data.clone());
+                    return Ok(Arc::clone(data));
                 }
             }
         }
     }
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty_map_arc()),
         Err(e) => return Err(format!("{} cannot be read ({e}).", path.display())),
     };
     let data: Value = serde_json::from_slice(&bytes).map_err(|e| {
@@ -495,12 +499,23 @@ pub fn read_settings() -> Result<Map<String, Value>, String> {
         ));
     };
     crate::runtime::compaction::validate(data.get("compaction")).map_err(|e| format!("{}: {e}", path.display()))?;
+    let data = Arc::new(data);
     if let Some(st) = stamp {
         if let Ok(mut guard) = cache.lock() {
-            *guard = Some((path, st, data.clone()));
+            *guard = Some((path, st, Arc::clone(&data)));
         }
     }
     Ok(data)
+}
+
+pub(crate) fn load_settings_arc() -> Arc<Map<String, Value>> {
+    read_settings_arc().unwrap_or_else(|_| empty_map_arc())
+}
+
+/// The person's settings; {} when there is no file. A file that is not a JSON object is an error, so that nothing goes
+/// on as if the settings were the defaults (and nothing writes over what is in the file).
+pub fn read_settings() -> Result<Map<String, Value>, String> {
+    read_settings_arc().map(|m| (*m).clone())
 }
 
 /// The settings, or {} when the file cannot be used: the command line refuses to start with such a file.
@@ -896,13 +911,12 @@ Anthropic API key and use Claude models"
     ))
 }
 
-pub fn models_cache() -> Map<String, Value> {
-    use std::sync::Mutex;
-    type JsonCache = Option<(PathBuf, util::FileStamp, Map<String, Value>)>;
+pub(crate) fn models_cache_arc() -> Arc<Map<String, Value>> {
+    type JsonCache = Option<(PathBuf, util::FileStamp, Arc<Map<String, Value>>)>;
     static CACHE: OnceLock<Mutex<JsonCache>> = OnceLock::new();
     let path = auth::home().join("models.json");
     let Ok(meta) = std::fs::metadata(&path) else {
-        return Map::new();
+        return empty_map_arc();
     };
     let stamp = util::FileStamp::of(&meta);
     let cache = CACHE.get_or_init(|| Mutex::new(None));
@@ -910,26 +924,33 @@ pub fn models_cache() -> Map<String, Value> {
         if let Ok(guard) = cache.lock() {
             if let Some((cp, cs, data)) = guard.as_ref() {
                 if *cp == path && *cs == st {
-                    return data.clone();
+                    return Arc::clone(data);
                 }
             }
         }
     }
-    let data = util::read_json(&path).ok().and_then(|v| match v {
-        Value::Object(m) => Some(m),
-        _ => None,
-    });
-    let data = data.unwrap_or_default();
+    let data = util::read_json(&path)
+        .ok()
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let data = Arc::new(data);
     if let Some(st) = stamp {
         if let Ok(mut guard) = cache.lock() {
-            *guard = Some((path, st, data.clone()));
+            *guard = Some((path, st, Arc::clone(&data)));
         }
     }
     data
 }
 
+pub fn models_cache() -> Map<String, Value> {
+    (*models_cache_arc()).clone()
+}
+
 pub(crate) fn models_stale() -> bool {
-    let fetched = models_cache().get("fetched").and_then(Value::as_f64).unwrap_or_default();
+    let fetched = models_cache_arc().get("fetched").and_then(Value::as_f64).unwrap_or_default();
     util::now() - fetched > 24.0 * 3600.0
 }
 
@@ -1012,7 +1033,7 @@ pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
 
 pub fn model_efforts(config: &Map<String, Value>, model: Option<&str>) -> Vec<&'static str> {
     let name = model.or_else(|| config.get("model").and_then(Value::as_str)).unwrap_or("");
-    efforts_with_cache(config, name, &models_cache())
+    efforts_with_cache(config, name, &models_cache_arc())
 }
 
 pub(crate) fn efforts_with_cache(
@@ -1025,7 +1046,7 @@ pub(crate) fn efforts_with_cache(
 }
 
 pub fn context_window(model: &str) -> Option<i64> {
-    let cache = models_cache();
+    let cache = models_cache_arc();
     window_with(model, cache.get("models"))
 }
 
@@ -1388,11 +1409,45 @@ fn info_with_data(d: &Path, data: Map<String, Value>) -> Info {
     }
 }
 
+fn parse_tail_time(tail: &[u8]) -> Option<f64> {
+    let s = std::str::from_utf8(tail).ok()?.trim_end();
+    let before_bracket = s.strip_suffix(']')?.trim_end();
+    let before_brace = before_bracket.strip_suffix('}')?.trim_end();
+    let key_idx = before_brace.rfind("\"time\"")?;
+    let after_key = before_brace[key_idx + 6..].trim_start().strip_prefix(':')?.trim();
+    if after_key.is_empty()
+        || !after_key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
+    {
+        return None;
+    }
+    after_key.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
 fn messages_summary(path: &Path) -> (f64, bool) {
-    let Ok(bytes) = std::fs::read(path) else {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
         return (0.0, false);
     };
-    if bytes.len() <= 3 {
+    let Ok(meta) = file.metadata() else {
+        return (0.0, false);
+    };
+    let len = meta.len();
+    if len <= 3 {
+        return (0.0, false);
+    }
+    if len > 4096 {
+        let mut tail = vec![0u8; 4096];
+        if file.seek(SeekFrom::Start(len - 4096)).is_ok() && file.read_exact(&mut tail).is_ok() {
+            if let Some(t) = parse_tail_time(&tail) {
+                return (t, true);
+            }
+        }
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return (0.0, false);
+        }
+    }
+    let mut bytes = Vec::with_capacity(len.min(16 * 1024 * 1024) as usize);
+    if file.read_to_end(&mut bytes).is_err() {
         return (0.0, false);
     }
     let Ok(Value::Array(r)) = serde_json::from_slice::<Value>(&bytes) else {
@@ -1405,11 +1460,57 @@ fn messages_summary(path: &Path) -> (f64, bool) {
     }
 }
 
+struct CachedInfo {
+    session: util::FileStamp,
+    meta: Option<util::FileStamp>,
+    messages: Option<util::FileStamp>,
+    transcript: Option<Option<util::FileStamp>>,
+    info: Info,
+}
+
+fn info_cache() -> &'static Mutex<HashMap<PathBuf, CachedInfo>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedInfo>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn info(d: &Path) -> Option<Info> {
-    let Value::Object(data) = util::read_json(&d.join("session.json")).ok()? else {
+    let session_path = d.join("session.json");
+    let session_stamp = util::FileStamp::path(&session_path);
+    let meta_stamp = util::FileStamp::path(&d.join(".state").join("meta.json"));
+    let msg_stamp = util::FileStamp::path(&d.join("messages.json"));
+    if let Some(s_st) = session_stamp {
+        if let Ok(guard) = info_cache().lock() {
+            if let Some(entry) = guard.get(d) {
+                if entry.session == s_st && entry.meta == meta_stamp && entry.messages == msg_stamp {
+                    let transcript_ok = match entry.transcript {
+                        None => true,
+                        Some(t_st) => util::FileStamp::path(&d.join("transcript.json")) == t_st,
+                    };
+                    if transcript_ok {
+                        return Some(entry.info.clone());
+                    }
+                }
+            }
+        }
+    }
+    let Value::Object(data) = util::read_json(&session_path).ok()? else {
         return None;
     };
-    Some(info_with_data(d, data))
+    let has_explicit_title = data.get("title").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
+    let transcript = (!has_explicit_title).then(|| util::FileStamp::path(&d.join("transcript.json")));
+    let info = info_with_data(d, data);
+    if let Some(s_st) = session_stamp {
+        if let Ok(mut guard) = info_cache().lock() {
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+            guard.insert(
+                d.to_path_buf(),
+                CachedInfo { session: s_st, meta: meta_stamp, messages: msg_stamp, transcript, info: info.clone() },
+            );
+        }
+    }
+    Some(info)
 }
 
 /// transcript.json whether wrapped in {"items": [...]} or edited as a bare list.
@@ -2689,5 +2790,30 @@ mod tests {
             .unwrap()
             .success());
         assert_eq!(git_root(&wt), Some(wt));
+    }
+
+    #[test]
+    fn messages_tail_time_and_info_cache_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("20261212-000000-abcdef");
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        util::write_json(&dir.join("session.json"), &json!({"title": "first", "cwd": "/tmp"})).unwrap();
+        util::write_json(&dir.join(".state/meta.json"), &json!({"turn": 1, "t0": 100.0})).unwrap();
+        let mut msgs = vec![];
+        for i in 0..80 {
+            msgs.push(json!({"items": i, "text": "x".repeat(120), "time": 1000.0 + i as f64}));
+        }
+        util::write_json(&dir.join("messages.json"), &Value::Array(msgs)).unwrap();
+        assert_eq!(messages_summary(&dir.join("messages.json")), (1079.0, true));
+        let a = info(&dir).unwrap();
+        assert_eq!(a.title, "first");
+        assert_eq!(a.turns, 1);
+        assert_eq!(a.asked, 1079.0);
+        // Update session.json and meta.json (different sizes guarantee FileStamp changes even on coarse mtime FS)
+        util::write_json(&dir.join("session.json"), &json!({"title": "renamed title", "cwd": "/tmp"})).unwrap();
+        util::write_json(&dir.join(".state/meta.json"), &json!({"turn": 12, "t0": 100.0})).unwrap();
+        let b = info(&dir).unwrap();
+        assert_eq!(b.title, "renamed title");
+        assert_eq!(b.turns, 12);
     }
 }

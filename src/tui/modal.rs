@@ -1,6 +1,6 @@
 //! Lists, line prompts and password fields share the same alternate screen as the conversation. In particular a
 //! question can be active while a worker writes new lines. Its input never passes through the message history.
-use super::{compose, drawn_over, fit, paint, width_of, Frame, FullScreen, Input, Key, ScreenLog};
+use super::{drawn_over, fit, paint, width_of, Frame, FullScreen, Input, Key, ScreenLog};
 use crate::render::clean;
 use crossterm::event::MouseEventKind;
 use std::sync::{atomic::AtomicBool, mpsc, Arc};
@@ -25,6 +25,7 @@ pub struct Choices {
     rows: Rows,
     meta: Vec<RowMeta>,
     visible_cache: Vec<usize>,
+    max_widths: (usize, usize),
     at: usize,
     filter: String,
     filterable: bool,
@@ -121,13 +122,15 @@ impl Choices {
                 detail_width: width_of(detail),
             });
         }
-        let visible_cache = (0..rows.len()).collect();
+        let visible_cache: Vec<usize> = (0..rows.len()).collect();
+        let max_widths = meta.iter().fold((0, 0), |(a, b), m| (a.max(m.label_width), b.max(m.detail_width)));
         Self {
             title: one_line(title),
             subtitle: String::new(),
             rows,
             meta,
             visible_cache,
+            max_widths,
             at: 0,
             filter: String::new(),
             filterable: true,
@@ -180,6 +183,8 @@ impl Choices {
         if self.typed.is_some() && !q.is_empty() && !self.rows.iter().any(|(label, _)| label == q) {
             self.visible_cache.push(self.rows.len());
         }
+        self.max_widths =
+            self.visible_cache.iter().map(|&i| self.row_widths(i)).fold((0, 0), |(a, b), (x, y)| (a.max(x), b.max(y)));
     }
 
     fn row(&self, i: usize) -> (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) {
@@ -262,8 +267,7 @@ impl Choices {
         if shown.is_empty() {
             rows.push(paint("2", "   nothing matches"));
         }
-        let (max_label, max_detail) =
-            shown.iter().map(|&i| self.row_widths(i)).fold((0, 0), |(a, b), (x, y)| (a.max(x), b.max(y)));
+        let (max_label, max_detail) = self.max_widths;
         let short = self.rows.len() + usize::from(shown.contains(&self.rows.len())) <= SHORT;
         let room = width.saturating_sub(4).max(12);
         let stack = max_detail > 0 && short && (max_label + 2 + max_detail > room || max_label > 36);
@@ -355,17 +359,13 @@ fn modal<T>(
                 return outcome;
             }
             frame.rows.insert(0, String::new());
-            frame.cursor.0 += 1;
-            let mut combined = compose(log, &frame, h);
-            if !cursor {
-                combined.cursor = (0, 0);
-            }
-            if screen.draw(&combined).is_err() {
+            frame.cursor = if cursor { (frame.cursor.0 + 1, frame.cursor.1) } else { (0, 0) };
+            if screen.draw_composed(log, &frame, (w, h)).is_err() {
                 drawn_over();
                 return None;
             }
         }
-        match screen.key(Some(Duration::from_millis(100))) {
+        match screen.key(Some(Duration::from_millis(if animated { 100 } else { 250 }))) {
             Ok(Some(Key::Redraw)) => {
                 screen.invalidate();
                 first = true;
@@ -465,6 +465,8 @@ pub fn wait<T: Send + 'static>(
     });
     let start = Instant::now();
     let mut notes = vec![];
+    let mut wrapped: Vec<String> = vec![];
+    let mut wrapped_for = (0usize, 0usize);
     let result = modal(log, false, true, |key, w, h| {
         let got = match rx.try_recv() {
             Ok(v) => Some(Some(v)),
@@ -475,15 +477,18 @@ pub fn wait<T: Send + 'static>(
         for text in read.try_iter() {
             notes.push(clean(&text));
         }
-        let mut rows = vec![];
-        for text in &notes {
-            for line in text.lines() {
-                rows.extend(super::wrap(line, line.len(), w.max(1), 0).0);
+        let wrap_w = w.max(1);
+        if wrapped_for != (notes.len(), wrap_w) {
+            wrapped.clear();
+            for text in &notes {
+                for line in text.lines() {
+                    wrapped.extend(super::wrap(line, line.len(), wrap_w, 0).0);
+                }
             }
+            wrapped_for = (notes.len(), wrap_w);
         }
-        if rows.len() >= h {
-            rows.drain(..rows.len() + 1 - h);
-        }
+        let skip = wrapped.len().saturating_sub(h.saturating_sub(1));
+        let mut rows: Vec<String> = wrapped[skip..].to_vec();
         let elapsed = start.elapsed();
         let spin = ['◜', '◠', '◝', '◞', '◡', '◟'][(elapsed.as_millis() as usize / 125) % 6];
         let time = crate::render::duration(elapsed.as_secs_f64());

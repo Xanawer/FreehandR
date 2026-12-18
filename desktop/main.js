@@ -50,22 +50,48 @@ function requestedSession(args = []) {
 let selected = requestedSession(process.argv);
 
 // What the app keeps between starts: the folder last worked in, and where the window was.
+let cachedState = null;
+let stateWriteTimer = null;
+let stateDirty = false;
 function readState() {
+  if (cachedState) return cachedState;
   try {
     const state = JSON.parse(fs.readFileSync(statePath(), "utf8"));
-    return state && typeof state === "object" ? state : {};
+    cachedState = state && typeof state === "object" ? state : {};
   } catch {
-    return {};                                        // first start
+    cachedState = {};                                 // first start
+  }
+  return cachedState;
+}
+
+function flushStateSync() {
+  if (stateWriteTimer) { clearTimeout(stateWriteTimer); stateWriteTimer = null; }
+  if (!stateDirty || !cachedState) return;
+  stateDirty = false;
+  try {
+    fs.mkdirSync(path.dirname(statePath()), { recursive: true });
+    fs.writeFileSync(statePath(), JSON.stringify(cachedState) + "\n");
+  } catch {
+    // not worth stopping for
   }
 }
 
 function remember(changes) {
-  try {
-    fs.mkdirSync(path.dirname(statePath()), { recursive: true });
-    fs.writeFileSync(statePath(), JSON.stringify({ ...readState(), ...changes }) + "\n");
-  } catch {
-    // not worth stopping for
-  }
+  const state = { ...readState(), ...changes };
+  cachedState = state;
+  stateDirty = true;
+  if (!fs.promises) { flushStateSync(); return; }
+  if (stateWriteTimer) return;
+  stateWriteTimer = setTimeout(() => {
+    stateWriteTimer = null;
+    if (!stateDirty) return;
+    stateDirty = false;
+    const file = statePath();
+    const body = JSON.stringify(cachedState) + "\n";
+    fs.promises.mkdir(path.dirname(file), { recursive: true })
+      .then(() => fs.promises.writeFile(file, body))
+      .catch(() => {});
+  }, 150);
 }
 
 const isFolder = (folder) => {
@@ -337,7 +363,7 @@ if (!app.requestSingleInstanceLock()) {
     win.focus();
     if (id) win.emit("open-session", id);
   });
-  app.on("before-quit", () => { app.isQuitting = true; });   // the server and its running turns carry on
+  app.on("before-quit", () => { app.isQuitting = true; flushStateSync(); });   // the server and its running turns carry on
   app.on("window-all-closed", () => app.quit());
   app.whenReady().then(async () => {
     if (app.dock && !app.isPackaged) app.dock.setIcon(DOCK_ICON);   // run from source, the Dock would show Electron's

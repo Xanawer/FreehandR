@@ -39,17 +39,23 @@ impl Checkpoint {
 
     /// Save the same per-turn changes for a live listener and for a conversation reopened later.
     pub(crate) fn record(self, agent: &mut Agent, emit: impl FnOnce(Value)) {
-        let snaps = self.snapshots.clone();
-        self.finish_with(agent, |agent, id, end| {
-            if let Ok(diff) = snaps.diff(id, Some(end), 0, &[]) {
-                if let Some(files) = diff["files"].as_array().filter(|a| !a.is_empty()) {
-                    let mut record = json!({"files":&files[..files.len().min(200)],"commit":id,"to":end});
-                    agent.journal("changes", record.clone());
-                    record["type"] = json!("changes");
-                    emit(record);
+        agent.tools_gate = None;
+        if let Ok(Some(id)) = self.ready.join() {
+            match self.snapshots.finish_and_diff(&id, 0, &[]) {
+                Ok((end, diff)) => {
+                    if let Some(files) = diff["files"].as_array().filter(|a| !a.is_empty()) {
+                        let mut record = json!({"files":&files[..files.len().min(200)],"commit":id,"to":end});
+                        agent.journal("changes", record.clone());
+                        record["type"] = json!("changes");
+                        emit(record);
+                    }
+                }
+                Err(e) => {
+                    let mut state = self.snapshots.state.lock().unwrap();
+                    state.disabled = Some(format!("undo is off until the next checkpoint succeeds: {e}"));
                 }
             }
-        });
+        }
     }
 
     fn finish_with(self, agent: &mut Agent, report: impl FnOnce(&mut Agent, &str, &str)) {

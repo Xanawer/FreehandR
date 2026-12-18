@@ -51,6 +51,23 @@ fn re(pattern: &'static str, cell: &'static OnceLock<Regex>) -> &'static Regex {
 
 /// A model's name as people say it: "claude-opus-5-5" is "Claude Opus 5.5"; a gateway's prefix and a date go.
 pub fn label(id: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, RwLock};
+    static CACHE: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(RwLock::default);
+    if let Some(hit) = CACHE.read().unwrap_or_else(|e| e.into_inner()).get(id) {
+        return hit.clone();
+    }
+    let text = compute_label(id);
+    if let Ok(mut guard) = CACHE.write() {
+        if guard.len() >= 2048 {
+            guard.clear();
+        }
+        guard.insert(id.to_owned(), text.clone());
+    }
+    text
+}
+
+fn compute_label(id: &str) -> String {
     static DATE: OnceLock<Regex> = OnceLock::new();
     static TAIL: OnceLock<Regex> = OnceLock::new();
     static O: OnceLock<Regex> = OnceLock::new();

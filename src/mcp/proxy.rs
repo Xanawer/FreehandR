@@ -132,6 +132,7 @@ impl Proxy {
         crate::platform::new_session(&mut cmd);
         let mut daemon = cmd.spawn().map_err(io)?;
         let end = Instant::now() + t.min(Duration::from_secs(15));
+        let mut wait = Duration::from_millis(2);
         while Instant::now() < end && !cancel.load(Ordering::Relaxed) {
             if ident(path).is_some() && ping().is_ok() {
                 std::thread::spawn(move || {
@@ -142,7 +143,8 @@ impl Proxy {
             if daemon.try_wait().map_err(io)?.is_some() && ident(path).is_none() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_millis(40));
         }
         let _ = daemon.kill();
         let _ = daemon.wait();

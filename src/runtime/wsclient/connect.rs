@@ -110,7 +110,9 @@ fn hostname(u: &Url) -> Result<&str, Failure> {
 async fn tunnel((proxy, port): (Url, u16), destination: &str) -> Result<Stream, Failure> {
     let host = hostname(&proxy)?;
     let secure = proxy.scheme() == "https";
-    let mut pipe: Stream = Box::new(TcpStream::connect((host, port)).await?);
+    let socket = TcpStream::connect((host, port)).await?;
+    socket.set_nodelay(true)?;
+    let mut pipe: Stream = Box::new(socket);
     if secure {
         pipe = tls(pipe, host).await?;
     }

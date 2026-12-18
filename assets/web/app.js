@@ -72,15 +72,26 @@ const activityGlyph = () => {
                                         x1: "3", y1: "0", x2: "21", y2: "0" });
   const colors = ["#ffc42e", "#ff8a2a", "#ff4a4a", "#ff4d8d", "#d43dd0", "#7a4dff", "#3a78ff", "#22c3f3"];
   colors.forEach((c, n) => grad.append(node("stop", { offset: String(n / (colors.length - 1)), "stop-color": c })));
-  if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    grad.append(node("animateTransform", { attributeName: "gradientTransform", type: "translate", from: "0 0",
-                                           to: "36 0", dur: "4s", repeatCount: "indefinite" }));
-  }
   const defs = node("defs", {});
   defs.append(grad);
   svg.prepend(defs);
   return svg;
 };
+function syncActivityAnimation(live) {
+  const grad = document.getElementById("activity-flow");
+  if (!grad) return;
+  const anim = grad.querySelector("animateTransform");
+  if (live && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    if (!anim) {
+      const n = document.createElementNS("http://www.w3.org/2000/svg", "animateTransform");
+      for (const [k, v] of Object.entries({ attributeName: "gradientTransform", type: "translate", from: "0 0",
+                                            to: "36 0", dur: "4s", repeatCount: "indefinite" })) n.setAttribute(k, v);
+      grad.append(n);
+    }
+  } else if (anim) {
+    anim.remove();
+  }
+}
 const desktop = window.freehandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const touchScreen = matchMedia("(hover: none) and (pointer: coarse)");
@@ -249,12 +260,20 @@ function syncToastObserver() {
   if (need && !toastObserving) {
     if (!toastObserver) {
       toastObserver = new MutationObserver((records) => {
+        for (const r of records) {
+          for (const n of r.addedNodes) {
+            if (n instanceof HTMLDialogElement) toastObserver.observe(n, { attributes: true, attributeFilter: ["open"] });
+          }
+        }
         if (records.some((r) => r.target === toastHost || r.target instanceof HTMLDialogElement
           || [...r.addedNodes, ...r.removedNodes].some((n) => n instanceof HTMLDialogElement))) placeToasts();
       });
     }
-    toastObserver.observe(document.body, { childList: true, subtree: true, attributes: true,
-      attributeFilter: ["open"] });
+    toastObserver.observe(document.body, { childList: true });
+    toastObserver.observe(toastHost, { childList: true });
+    for (const d of document.querySelectorAll("dialog")) {
+      toastObserver.observe(d, { attributes: true, attributeFilter: ["open"] });
+    }
     toastObserving = true;
   } else if (!need && toastObserving) {
     toastObserver.disconnect();
@@ -746,11 +765,16 @@ const toBottom = () => {
   lastScrollTop = log.scrollTop;
   syncLatest();
 };
+let followScrollFrame = 0;
 function followScroll() {
+  followScrollFrame = 0;
   if (log.scrollTop < lastScrollTop - 1) view.stuck = fromBottom() < 8;      // up: let go, unless at the bottom
   else if (fromBottom() < 24) { view.stuck = true; view.unseenContent = false; }
   lastScrollTop = log.scrollTop;
   syncLatest();
+}
+function scheduleFollowScroll() {
+  if (!followScrollFrame) followScrollFrame = requestAnimationFrame(followScroll);
 }
 
 function add(node, where) {
@@ -941,7 +965,9 @@ function addTool(name, args) {
   output.setAttribute("aria-label", "Command output");
   box.append(output);
   box.open = !description;
-  return { box, output, status, args, command: String(args.command ?? name), started: Date.now(), live: "" };
+  const tool = { box, output, status, args, command: String(args.command ?? name), started: Date.now(), live: "" };
+  syncTickTimer(true);
+  return tool;
 }
 
 function endTool(tool, data) {
@@ -953,6 +979,7 @@ function endTool(tool, data) {
   tool.status.textContent = data.status || "";
   tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
   tool.box.open = data.ok === false;
+  syncTickTimer();
 }
 
 // A turn that is over keeps its answer in sight. Its commands and context edits fold into one line above the
@@ -1159,9 +1186,17 @@ function foldTurn(end = view.clock) {
   else if (anchor) log.scrollTop += anchor.getBoundingClientRect().top - top;
 }
 
+let tickTimer = 0;
+function syncTickTimer(force = false) {
+  const active = force || Boolean(view.turnStart || view.tool);
+  if (active && !tickTimer) tickTimer = setInterval(tick, 1000);
+  else if (!active && tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
+}
+
 function setWorking(on) {
   if (on) view.turnStart = view.turnStart || Date.now();
   else view.turnStart = 0;
+  syncTickTimer();
   tick();
 }
 
@@ -1177,8 +1212,8 @@ function tick() {
   const took = boxes[boxes.length - 1];
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
   if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
+  syncTickTimer();
 }
-setInterval(tick, 1000);
 const working = (label) => { view.label = label; tick(); };
 
 const ENDINGS = {
@@ -2059,29 +2094,17 @@ function drawHistory(history, busy = false) {
 }
 
 // Toolbars and images have state of their own: keep focus, loaded pixels and pending requests as tokens arrive.
-function renderMarkdown(node, text) {
-  const selected = getSelection();
-  if (!selected.isCollapsed && node.contains(selected.anchorNode)) {
-    clearTimeout(node._renderTimer);
-    node._renderTimer = setTimeout(() => { if (node.isConnected) renderMarkdown(node, text); }, 200);
-    return;
-  }
-  clearTimeout(node._renderTimer);
-  const template = document.createElement("template");
-  template.innerHTML = markdown(text);
-  // Moving a live image into a template's inert document restarts its load, even if its src is unchanged.
-  const content = document.adoptNode(template.content);
-  const focus = node.contains(document.activeElement) ? document.activeElement : null;
-  const old = [...node.querySelectorAll(".code")];
-  const scrolls = old.map((block) => block.querySelector("pre").scrollLeft);
-  content.querySelectorAll(".code").forEach((block, i) => {
-    const previous = old[i];
+function patchMarkdownFragment(content, oldCodes, oldScrolls, oldImages) {
+  const usedCodes = [];
+  content.querySelectorAll(".code").forEach((block) => {
+    const previous = oldCodes.shift();
     if (!previous) {
       const code = block.querySelector("code");
       if (code) block._codeHtml = code.innerHTML;
       block._lang = block.querySelector(".code-bar > span")?.textContent || "";
       return;
     }
+    const scroll = oldScrolls.shift() || 0;
     const code = previous.querySelector("code"), next = block.querySelector("code");
     const nextHtml = next.innerHTML;
     if (previous._codeHtml !== nextHtml) {
@@ -2094,28 +2117,99 @@ function renderMarkdown(node, text) {
       previous._lang = nextLang;
     }
     block.replaceWith(previous);
+    usedCodes.push([previous, scroll]);
   });
-  const images = new Map();
   const imageKey = (img) => JSON.stringify([img.dataset.path, img.alt ?? img.dataset.alt]);
-  for (const img of node.querySelectorAll("img.md-img, code.md-img-error")) {
-    const key = imageKey(img), matches = images.get(key) || [];
-    matches.push(img);
-    images.set(key, matches);
-  }
   content.querySelectorAll("img.md-img").forEach((img) => {
     // Each occurrence owns a node, including failed loads so each token cannot start another failing request.
-    const previous = images.get(imageKey(img))?.shift();
+    const previous = oldImages.get(imageKey(img))?.shift();
     if (previous) img.replaceWith(previous);
   });
+  return usedCodes;
+}
+
+function collectMarkdownState(nodes) {
+  const oldCodes = [], oldScrolls = [], oldImages = new Map();
+  const imageKey = (img) => JSON.stringify([img.dataset.path, img.alt ?? img.dataset.alt]);
+  for (const elNode of nodes) {
+    if (elNode.nodeType !== 1) continue;
+    const codes = elNode.matches(".code") ? [elNode] : [...elNode.querySelectorAll(".code")];
+    for (const block of codes) {
+      oldCodes.push(block);
+      oldScrolls.push(block.querySelector("pre")?.scrollLeft || 0);
+    }
+    const imgs = elNode.matches("img.md-img, code.md-img-error")
+      ? [elNode] : [...elNode.querySelectorAll("img.md-img, code.md-img-error")];
+    for (const img of imgs) {
+      const key = imageKey(img), matches = oldImages.get(key) || [];
+      matches.push(img);
+      oldImages.set(key, matches);
+    }
+  }
+  return { oldCodes, oldScrolls, oldImages };
+}
+
+function renderMarkdown(node, text) {
+  const selected = getSelection();
+  if (!selected.isCollapsed && node.contains(selected.anchorNode)) {
+    clearTimeout(node._renderTimer);
+    node._renderTimer = setTimeout(() => { if (node.isConnected) renderMarkdown(node, text); }, 200);
+    return;
+  }
+  clearTimeout(node._renderTimer);
+  const src = String(text);
+  const frozenPrefix = node._frozenPrefix || "";
+  const frozenCount = node._frozenCount || 0;
   const foot = node.querySelector(":scope > .foot"), copyButton = node.querySelector(":scope > .copy-all");
   const changed = node.querySelector(":scope > .note.changed");   // folded in by foldTurn while it still flowed
-  node.replaceChildren(content);
-  old.forEach((block, i) => { block.querySelector("pre").scrollLeft = scrolls[i]; });
-  if (copyButton) node.prepend(copyButton);
-  if (changed) node.append(changed);
-  if (foot) node.append(foot);
+  const tailEnd = changed || foot || null;
+  const incremental = Boolean(frozenPrefix) && src.startsWith(frozenPrefix);
+  const split = typeof splitStableMarkdown === "function" ? splitStableMarkdown(src) : 0;
+
+  if (!incremental && frozenCount) {
+    node._frozenPrefix = "";
+    node._frozenCount = 0;
+  }
+  const activeFrozenLen = incremental ? frozenPrefix.length : 0;
+  let activeFrozenCount = incremental ? frozenCount : 0;
+  let cursor = copyButton ? copyButton.nextSibling : node.firstChild;
+  for (let k = 0; k < activeFrozenCount && cursor && cursor !== tailEnd; k++) cursor = cursor.nextSibling;
+  const tailNodes = [];
+  for (let n = cursor; n && n !== tailEnd; n = n.nextSibling) tailNodes.push(n);
+
+  const focus = node.contains(document.activeElement) ? document.activeElement : null;
+  const { oldCodes, oldScrolls, oldImages } = collectMarkdownState(tailNodes);
+  const restoredScrolls = [];
+  let hasImages = false;
+
+  const parseFrag = (chunk) => {
+    const template = document.createElement("template");
+    template.innerHTML = markdown(chunk);
+    // Moving a live image into a template's inert document restarts its load, even if its src is unchanged.
+    const frag = document.adoptNode(template.content);
+    if (frag.querySelector("img.md-img")) hasImages = true;
+    restoredScrolls.push(...patchMarkdownFragment(frag, oldCodes, oldScrolls, oldImages));
+    return frag;
+  };
+
+  let newFrozenFrag = null;
+  if (split > activeFrozenLen) {
+    newFrozenFrag = parseFrag(src.slice(activeFrozenLen, split));
+    activeFrozenCount += newFrozenFrag.childNodes.length;
+    node._frozenPrefix = src.slice(0, split);
+    node._frozenCount = activeFrozenCount;
+  }
+  const tailText = src.slice(split > activeFrozenLen ? split : activeFrozenLen);
+  const tailFrag = tailText ? parseFrag(tailText) : null;
+
+  for (const n of tailNodes) n.remove();
+  if (newFrozenFrag) node.insertBefore(newFrozenFrag, tailEnd);
+  if (tailFrag) node.insertBefore(tailFrag, tailEnd);
+  for (const [block, sLeft] of restoredScrolls) {
+    if (sLeft) block.querySelector("pre").scrollLeft = sLeft;
+  }
   if (focus?.isConnected) focus.focus({ preventScroll: true });
-  bindReplyImages(node);
+  if (hasImages) bindReplyImages(node);
 }
 
 // Keep a character at the same screen height when wrapping changes, not merely the old scrollTop in pixels.
@@ -2421,9 +2515,15 @@ function commandPalette() {
     results.setAttribute("aria-label", "Quick switcher results");
     const status = el("p", "lede");
     status.setAttribute("role", "status");
-    let choices = [], at = 0, generation = 0, timer;
+    let choices = [], optionNodes = [], at = 0, prevAt = -1, generation = 0, timer;
     let pressing = false, redraw = false, pendingFound = null;
     results.addEventListener("pointerdown", () => { pressing = true; });
+    results.addEventListener("pointermove", (event) => {
+      const btn = event.target.closest?.(".palette-option");
+      if (!btn) return;
+      const i = Number(btn.dataset.idx);
+      if (Number.isInteger(i) && at !== i) { at = i; mark(); }
+    });
     const release = () => {
       pressing = false;
       // Preserve the pressed row until its click fires, even if a search finishes between down and up.
@@ -2436,15 +2536,20 @@ function commandPalette() {
     box.addEventListener("pointercancel", release);
     const run = (item) => { done(null); item.run(); };
     const mark = () => {
-      results.querySelectorAll('[role="option"]').forEach((row, i) => {
-        row.classList.toggle("on", i === at);
-        row.setAttribute("aria-selected", String(i === at));
-        if (i === at) {
-          search.setAttribute("aria-activedescendant", row.id);
-          row.scrollIntoView({ block: "nearest" });
-        }
-      });
-      if (!choices.length) search.removeAttribute("aria-activedescendant");
+      if (prevAt >= 0 && prevAt !== at && optionNodes[prevAt]) {
+        optionNodes[prevAt].classList.remove("on");
+        optionNodes[prevAt].setAttribute("aria-selected", "false");
+      }
+      const cur = optionNodes[at];
+      if (cur) {
+        cur.classList.add("on");
+        cur.setAttribute("aria-selected", "true");
+        search.setAttribute("aria-activedescendant", cur.id);
+        cur.scrollIntoView({ block: "nearest" });
+      } else {
+        search.removeAttribute("aria-activedescendant");
+      }
+      prevAt = at;
     };
     const draw = (found = null) => {
       if (pressing) { redraw = true; pendingFound = found; return; }
@@ -2475,10 +2580,12 @@ function commandPalette() {
         ]],
       ];
       choices = [];
-      results.replaceChildren();
+      optionNodes = [];
+      prevAt = -1;
+      const frag = document.createDocumentFragment();
       for (const [title, items] of groups) {
         if (!items.length) continue;
-        results.append(el("h3", "model-heading", title));
+        frag.append(el("h3", "model-heading", title));
         for (const item of items) {
           const i = choices.length;
           choices.push(item);
@@ -2486,7 +2593,9 @@ function commandPalette() {
           button.type = "button";
           button.tabIndex = -1;
           button.id = `palette-option-${i}`;
+          button.dataset.idx = String(i);
           button.setAttribute("role", "option");
+          button.setAttribute("aria-selected", "false");
           // a row's own shortcut is always shown; the Enter mark only on the row Enter would open
           const name = el("span", "name", item.label);
           // found in the conversation, not the title: the line it is in tells two sessions with like titles apart
@@ -2494,10 +2603,11 @@ function commandPalette() {
           if (item.line) { button.classList.add("hit"); main.append(name, hitLine(item.line, q)); }
           button.append(main, el("small", "", item.detail), el("kbd", item.hint ? "" : "enter", item.hint || "↵"));
           button.addEventListener("click", () => run(item));
-          button.addEventListener("pointermove", () => { if (at === i) return; at = i; mark(); });
-          results.append(button);
+          optionNodes.push(button);
+          frag.append(button);
         }
       }
+      results.replaceChildren(frag);
       at = 0;
       status.textContent = choices.length ? "↑ ↓ to choose · Enter to open · Esc to close" : "No matches";
       mark();
@@ -2539,15 +2649,19 @@ function initPanelResize() {
     handle.setAttribute("role", "separator");
     handle.setAttribute("aria-label", `Resize ${id === "side" ? "sessions sidebar" : "details panel"}`);
     handle.setAttribute("aria-orientation", "vertical");
-    const set = (size, save = true) => {
-      const reading = readingPosition();
+    const applyWidth = (size) => {
       const limit = id === "drawer" ? Math.min(max, innerWidth - 350) : max;
       size = Math.round(Math.max(min, Math.min(limit, size)));
       $("app").style.setProperty(prop, `${size}px`);
       handle.setAttribute("aria-valuemin", String(min));
       handle.setAttribute("aria-valuemax", String(Math.max(min, limit)));
       handle.setAttribute("aria-valuenow", String(size));
-      if (save) keep(`freehand.${id}Width`, size);
+      return size;
+    };
+    const set = (size, save = true) => {
+      const reading = readingPosition();
+      const clamped = applyWidth(size);
+      if (save) keep(`freehand.${id}Width`, clamped);
       restoreReading(reading);
     };
     const stored = recall(`freehand.${id}Width`, null);
@@ -2561,10 +2675,19 @@ function initPanelResize() {
       if (event.button !== 0) return;
       event.preventDefault();
       const start = event.clientX, width = panel.getBoundingClientRect().width;
+      const reading = readingPosition();
       handle.setPointerCapture(event.pointerId);
       document.body.classList.add("resizing");
-      const move = (e) => set(width + direction * (e.clientX - start));
+      let latest = width, raf = 0;
+      const move = (e) => {
+        latest = width + direction * (e.clientX - start);
+        if (!raf) raf = requestAnimationFrame(() => { raf = 0; applyWidth(latest); });
+      };
       const end = () => {
+        if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        const clamped = applyWidth(latest);
+        keep(`freehand.${id}Width`, clamped);
+        restoreReading(reading);
         document.body.classList.remove("resizing");
         handle.removeEventListener("pointermove", move);
         handle.removeEventListener("lostpointercapture", end);
@@ -2868,8 +2991,25 @@ async function loadOverview(cwd, current = () => true) {
   if (view.projectsShown) query.set("projects", String(view.projectsShown));
   if (view.unfolded.size) query.set("all", [...view.unfolded].filter((p) => p !== null).join("\n"));
   if (view.unfolded.has(null)) query.set("all_no_project", "1");
-  const data = await api("/api/state" + (String(query) ? `?${query}` : ""));
+  const url = "/api/state" + (String(query) ? `?${query}` : "");
+  const headers = { ...window.freehandAuthHeaders() };
+  if (view.overview && view.overviewUrl === url && view.overviewEtag) headers["If-None-Match"] = view.overviewEtag;
+  let response;
+  try {
+    response = await fetch(url, { headers });
+  } catch (err) {
+    if (err?.name === "AbortError") throw err;
+    throw Object.assign(new Error(GONE), { code: "gone" });
+  }
+  if (response.status === 304 && view.overview) {
+    if (req !== loadOverview.req || !current()) return view.overview;
+    return view.overview;
+  }
+  const data = await readResponse(response);
   if (req !== loadOverview.req || !current()) return data;
+  view.overviewUrl = url;
+  view.overviewEtag = response.headers.get("ETag") || "";
+  if (view.notify === undefined && data.notify !== undefined) view.notify = data.notify;
   noticeFinished(data);
   if (view.cwd !== data.cwd) loadCommands(data.cwd);
   view.overview = data;
@@ -3216,13 +3356,21 @@ function stuck(id) {
   return natural > at + 1 ? "bottom" : natural < at - 1 ? "top" : "";
 }
 
+let stuckFrame = 0;
 function markStuck() {
+  stuckFrame = 0;
+  const states = [];
   for (const id of SECTIONS) {
     if ($(id).hidden) continue;
-    const where = stuck(id), head = $(id).querySelector(".side-head");
+    states.push([$(id).querySelector(".side-head"), stuck(id)]);
+  }
+  for (const [head, where] of states) {
     head.classList.toggle("stuck-top", where === "top");
     head.classList.toggle("stuck-bottom", where === "bottom");
   }
+}
+function scheduleMarkStuck() {
+  if (!stuckFrame) stuckFrame = requestAnimationFrame(markStuck);
 }
 
 function setupSection(id) {
@@ -3274,6 +3422,7 @@ function drawActivity() {
   // be read: green and still, as their dots in the sidebar
   link.classList.toggle("live", busy);
   link.classList.toggle("unread", !busy && ids.size > 0);
+  syncActivityAnimation(busy);
 }
 
 // Archived sessions stay out of both lists until restored from their menu.
@@ -3427,21 +3576,32 @@ function pickProject(anchor) {
   add.type = "button";
   add.append(icon("plus"), el("span", "menu-label", "Add a project…"));
   add.addEventListener("click", () => { closeMenus(); addProject(); });
-  let shown = [], at = -1;
+  let shown = [], rowNodes = [], at = -1, prevAt = -1;
   const pick = (p) => { closeMenus(); openFolder(p.path); };
-  const mark = () => list.querySelectorAll("button").forEach((b, i) => {
-    b.classList.toggle("on", i === at);
-    if (i === at) b.scrollIntoView({ block: "nearest" });
+  const mark = () => {
+    if (prevAt >= 0 && prevAt !== at) rowNodes[prevAt]?.classList.remove("on");
+    const cur = rowNodes[at];
+    if (cur) { cur.classList.add("on"); cur.scrollIntoView({ block: "nearest" }); }
+    prevAt = at;
+  };
+  list.addEventListener("pointermove", (event) => {
+    const btn = event.target.closest?.("button");
+    if (!btn || btn.dataset.idx === undefined) return;
+    const i = Number(btn.dataset.idx);
+    if (at !== i) { at = i; mark(); }
   });
   const draw = () => {
     const q = search.value.trim().toLowerCase();
     shown = projects.filter((p) => !q || `${p.name} ${p.path || ""}`.toLowerCase().includes(q));
-    list.replaceChildren();
+    rowNodes = [];
+    prevAt = -1;
+    const frag = document.createDocumentFragment();
     shown.forEach((p, i) => {
       const current = p.path === view.cwd;
       const row = el("button", (current ? "current" : "") + (p.path === null ? " loose" : ""));
       row.type = "button";
       row.tabIndex = -1;
+      row.dataset.idx = String(i);
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", String(current));
       row.title = p.path === null ? "Each conversation has its own local folder" : p.path;
@@ -3451,10 +3611,11 @@ function pickProject(anchor) {
       row.append(icon("folder"), text);
       if (current) row.append(icon("check"));
       row.addEventListener("click", () => pick(p));
-      row.addEventListener("pointermove", () => { if (at !== i) { at = i; mark(); } });
-      list.append(row);
+      rowNodes.push(row);
+      frag.append(row);
     });
-    if (!shown.length) list.append(el("p", "empty", "No project matches"));
+    if (!shown.length) frag.append(el("p", "empty", "No project matches"));
+    list.replaceChildren(frag);
     at = q ? (shown.length ? 0 : -1) : shown.findIndex((p) => p.path === view.cwd);
     mark();
   };
@@ -4335,8 +4496,7 @@ function showPopup(items, pick) {
   view.popupItems = items;
   view.popupPick = pick;
   view.popupAt = Math.min(view.popupAt, Math.max(items.length - 1, 0));
-  popup.replaceChildren();
-  popup.hidden = !items.length;
+  const frag = document.createDocumentFragment();
   items.forEach((item, i) => {
     const button = el("button", i === view.popupAt ? "on" : "");
     button.type = "button";
@@ -4344,9 +4504,22 @@ function showPopup(items, pick) {
     button.setAttribute("aria-selected", String(i === view.popupAt));
     button.append(el("span", "k", item.key), el("span", "d", item.detail || ""));
     button.addEventListener("mousedown", (event) => { event.preventDefault(); pick(item); });
-    popup.append(button);
+    frag.append(button);
   });
-  popup.querySelector(".on")?.scrollIntoView({ block: "nearest" });
+  popup.replaceChildren(frag);
+  popup.hidden = !items.length;
+  popup.children[view.popupAt]?.scrollIntoView({ block: "nearest" });
+}
+function markPopup(prev) {
+  const popup = $("popup");
+  const oldBtn = popup.children[prev];
+  if (oldBtn) { oldBtn.classList.remove("on"); oldBtn.setAttribute("aria-selected", "false"); }
+  const curBtn = popup.children[view.popupAt];
+  if (curBtn) {
+    curBtn.classList.add("on");
+    curBtn.setAttribute("aria-selected", "true");
+    curBtn.scrollIntoView({ block: "nearest" });
+  }
 }
 
 let fileSuggestTimer = 0, fileSuggestAbort = null;
@@ -4635,7 +4808,7 @@ function pickModelAndEffort() {
   list.setAttribute("aria-label", "Models");
   const groups = el("div", "model-groups");        // appended (role, label and all) only when there are groups
   groups.id = "model-groups";
-  let shown = [], at = -1, lastQuery = null, seq = 0;
+  let shown = [], rowButtons = [], at = -1, prevAt = -1, lastQuery = null, seq = 0;
   let groupOrder = [];                                // the other saved connections, in the overview's order
   let mainName = "";                                  // the default connection's name, once groups are shown
   const groupData = new Map();                        // connection id -> what its group shows, once it answered
@@ -4654,28 +4827,36 @@ function pickModelAndEffort() {
     if (!touchScreen.matches) search.focus();          // a keyboard would rise over the list just starred in
   };
   // A connection's models with its favorites first, then the ones it used last, then the rest in listed order.
-  const ordered = (connection, available) => {
-    const favorites = [...starredOn(connection)].filter((name) => available.has(name));
+  const ordered = (connection, available, favorites) => {
+    const favs = [...favorites].filter((name) => available.has(name));
     const recent = modelList("recent", connection?.id ?? pickerConnection()).filter((name) => available.has(name));
-    return [...new Set([...favorites, ...recent, ...available])];
+    return [...new Set([...favs, ...recent, ...available])];
   };
   const mark = () => {
-    const buttons = [...list.querySelectorAll("button"), ...groups.querySelectorAll("button")];
-    buttons.forEach((b, i) => {
-      b.classList.toggle("on", i === at);
-      if (i === at) b.scrollIntoView({ block: "nearest" });
-    });
-    const active = at >= 0 ? buttons[at] : null;
-    if (active) search.setAttribute("aria-activedescendant", active.id);
-    else search.removeAttribute("aria-activedescendant");
+    if (prevAt >= 0 && prevAt !== at) rowButtons[prevAt]?.classList.remove("on");
+    const active = at >= 0 ? rowButtons[at] : null;
+    if (active) {
+      active.classList.add("on");
+      active.scrollIntoView({ block: "nearest" });
+      search.setAttribute("aria-activedescendant", active.id);
+    } else search.removeAttribute("aria-activedescendant");
+    prevAt = at;
   };
+  const onHover = (event) => {
+    const btn = event.target.closest?.("button[data-idx]");
+    if (!btn) return;
+    const i = Number(btn.dataset.idx);
+    if (at !== i) { at = i; mark(); }
+  };
+  list.addEventListener("pointermove", onHover);
+  groups.addEventListener("pointermove", onHover);
   // One row shape for the default list and every group, so the search, the stars and the keyboard behave the same
   // across them. A group row carries its connection and is never marked current: exactly one row is.
-  const modelRow = (name, listed, connection, index) => {
-    const now = modelNow();
+  const modelRow = (name, listed, connection, index, now, favorites) => {
     const current = !connection && name === now;
     const button = el("button", current ? "current" : "");
     button.id = `model-option-${index}`;
+    button.dataset.idx = String(index);
     button.type = "button";
     button.tabIndex = -1;
     button.setAttribute("role", "option");
@@ -4687,7 +4868,7 @@ function pickModelAndEffort() {
     if (source) button.append(el("span", "source", source));
     button.title = name;
     if (listed) {                                     // a name only typed is not one to keep
-      const starred = starredOn(connection).has(name);
+      const starred = favorites.has(name);
       const star = el("span", starred ? "star on" : "star");
       star.title = `${starred ? "Remove from favorites" : "Add to favorites"} (${MOD}D)`;
       star.append(icon("star"));
@@ -4698,10 +4879,7 @@ function pickModelAndEffort() {
       else if (connection) chooseConnectionModel(connection, name);
       else chooseModel(name);
     });
-    button.addEventListener("pointermove", () => {
-      const i = [...list.querySelectorAll("button"), ...groups.querySelectorAll("button")].indexOf(button);
-      if (at !== i) { at = i; mark(); }
-    });
+    rowButtons.push(button);
     return button;
   };
   const draw = () => {
@@ -4712,23 +4890,26 @@ function pickModelAndEffort() {
     // query, otherwise the default connection's current model.
     const queryChanged = lastQuery !== q;
     const prev = !queryChanged && at >= 0 && at < shown.length ? shown[at] : null;
-    const matches = (name) => `${name} ${modelLabel(name)}`.toLowerCase().includes(q);
-    list.replaceChildren();
+    const matches = (name) => !q || `${name} ${modelLabel(name)}`.toLowerCase().includes(q);
+    rowButtons = [];
+    prevAt = -1;
+    const listFrag = document.createDocumentFragment();
     const available = new Set(view.models || []);
     // Where discovery is unavailable, the configured model and explicitly typed names still work, not global history.
     if (view.models && !view.models.length && now) available.add(now);
     const favorites = starredOn(null);
     const recent = modelList("recent").filter((name) => available.has(name));
+    const recentSet = new Set(recent);
     // With other connections' groups below, this list is one more group: named for its connection and ordered
     // like the others, as Favorites/Recent/All models headings would read as every connection's.
     const grouped = groupOrder.length > 0;
     if (grouped) {
       const heading = el("h3", "model-heading");
       heading.append(mainName, " · ", el("span", "", view.session ? "This chat" : "Default"));
-      list.append(heading);
+      listFrag.append(heading);
     }
-    if (!view.models) list.append(el("p", "empty", view.modelsError || "Loading models…"));
-    shown = ordered(null, available).filter(matches).map((name) => ({ name, connection: null }));
+    if (!view.models) listFrag.append(el("p", "empty", view.modelsError || "Loading models…"));
+    shown = ordered(null, available, favorites).filter(matches).map((name) => ({ name, connection: null }));
     const otherMatch = view.session && groupOrder.some((c) => groupData.get(c.id)?.models?.some(
       (name) => c.name.toLowerCase().includes(q) || matches(name)));
     if (typed && !shown.length && !otherMatch) shown.push({ name: typed, connection: null });
@@ -4736,17 +4917,18 @@ function pickModelAndEffort() {
     let section = "";
     shown.forEach((row, i) => {
       const name = row.name, listed = available.has(name);
-      const group = listed && favorites.has(name) ? "Favorites" : recent.includes(name) ? "Recent" : "All models";
-      if (!grouped && group !== section) { list.append(el("h3", "model-heading", group)); section = group; }
-      list.append(modelRow(name, listed, null, i));
+      const group = listed && favorites.has(name) ? "Favorites" : recentSet.has(name) ? "Recent" : "All models";
+      if (!grouped && group !== section) { listFrag.append(el("h3", "model-heading", group)); section = group; }
+      listFrag.append(modelRow(name, listed, null, i, now, favorites));
     });
     if (view.models && !view.models.length && !typed) {
-      list.append(el("p", "empty", "This service does not list its models. Type a model's name to use it."));
+      listFrag.append(el("p", "empty", "This service does not list its models. Type a model's name to use it."));
     }
+    list.replaceChildren(listFrag);
     // The same filter over the other connections' groups, each fetched on its own below. Groups are drawn in the
     // order their answers arrived, the still-loading ones below: a late answer appends its rows, it never inserts
     // them above rows already shown (a click aimed at one row then cannot land on another).
-    groups.replaceChildren();
+    const groupsFrag = document.createDocumentFragment();
     const settled = groupOrder.filter((connection) => groupData.get(connection.id)?.state !== "loading");
     settled.sort((x, y) => groupData.get(x.id).seq - groupData.get(y.id).seq);
     const loading = groupOrder.filter((connection) => groupData.get(connection.id)?.state === "loading");
@@ -4764,12 +4946,14 @@ function pickModelAndEffort() {
       } else {
         const listed = new Set(data.models);
         if (!listed.size && data.current) listed.add(data.current);
+        const connFavs = starredOn(connection);
         const providerMatches = connection.name.toLowerCase().includes(q);
-        group.append(...ordered(connection, listed).filter((name) => providerMatches || matches(name)).map((name) => {
-          const index = shown.length;
-          shown.push({ name, connection });
-          return modelRow(name, listed.has(name), connection, index);
-        }));
+        group.append(...ordered(connection, listed, connFavs).filter((name) => providerMatches || matches(name)).map(
+          (name) => {
+            const index = shown.length;
+            shown.push({ name, connection });
+            return modelRow(name, listed.has(name), connection, index, now, connFavs);
+          }));
         if (!data.models.length && !q) group.append(el("p", "empty", "This connection lists no models."));
       }
       if (!group.childElementCount) return;              // the search filtered the group out, heading included
@@ -4777,8 +4961,9 @@ function pickModelAndEffort() {
       heading.id = `model-group-${connection.id}`;      // the group is named by its heading, so a screen reader
       group.prepend(heading);                            // tells apart the same model id in different groups
       group.setAttribute("aria-labelledby", heading.id);
-      groups.append(group);
+      groupsFrag.append(group);
     });
+    groups.replaceChildren(groupsFrag);
     // The highlight is the row it was on (name and connection) across same-query redraws. Otherwise — the query
     // changed, the row is gone, or nothing was highlighted yet — the initial rule: a namesake in another
     // connection's group is never what Enter picks right after opening the panel.
@@ -4816,7 +5001,7 @@ function pickModelAndEffort() {
       }
     } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d") {
       event.preventDefault();
-      const button = [...list.querySelectorAll("button"), ...groups.querySelectorAll("button")][at];
+      const button = rowButtons[at];
       if (shown[at] && button?.querySelector(".star")) toggleFavorite(shown[at].name, shown[at].connection);
     }
   });
@@ -5153,17 +5338,21 @@ function drawChanges(preserve = true) {
     const target = [...pane.querySelectorAll(".d-file")].find((n) => n.dataset.path === anchor.path);
     if (target) pane.scrollTop += target.getBoundingClientRect().top - anchor.y;
   }
+  const diffFiles = [...pane.querySelectorAll(".d-file")];
+  const diffButtons = [...pane.querySelectorAll(".d-list button")];
+  let diffScrollFrame = 0;
   const mark = () => {
+    diffScrollFrame = 0;
     if (view.drawer !== "changes") return;
     const edge = pane.getBoundingClientRect().top + 8;
-    const files = [...pane.querySelectorAll(".d-file")];
-    const current = files.find((n) => n.getBoundingClientRect().bottom > edge) || files.at(-1);
-    pane.querySelectorAll(".d-list button").forEach((n) => {
-      if (n.dataset.path === current?.dataset.path) n.setAttribute("aria-current", "true");
-      else n.removeAttribute("aria-current");
-    });
+    const current = diffFiles.find((n) => n.getBoundingClientRect().bottom > edge) || diffFiles.at(-1);
+    const curPath = current?.dataset.path;
+    for (const n of diffButtons) {
+      if (n.dataset.path === curPath) n.setAttribute("aria-current", "true");
+      else if (n.hasAttribute("aria-current")) n.removeAttribute("aria-current");
+    }
   };
-  pane.onscroll = mark;
+  pane.onscroll = () => { if (!diffScrollFrame) diffScrollFrame = requestAnimationFrame(mark); };
   mark();
 }
 
@@ -6026,8 +6215,8 @@ $("new").prepend(icon("plus"));
 $("add-project").append(icon("plus"));
 $("new-conversation").append(icon("plus"));
 for (const id of SECTIONS) setupSection(id);
-$("sessions").addEventListener("scroll", markStuck, { passive: true });
-new ResizeObserver(markStuck).observe($("sessions"));
+$("sessions").addEventListener("scroll", scheduleMarkStuck, { passive: true });
+new ResizeObserver(scheduleMarkStuck).observe($("sessions"));
 $("drawer-close").append(icon("close"));
 $("hide-side").append(icon("side"));
 $("settings").prepend(icon("gear"));
@@ -6058,9 +6247,9 @@ input.addEventListener("keydown", (event) => {
     window.freehandSuggestions?.cancel();
   } else if (menu && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
     event.preventDefault();
-    const n = view.popupItems.length;
+    const n = view.popupItems.length, prev = view.popupAt;
     view.popupAt = (view.popupAt + (event.key === "ArrowDown" ? 1 : n - 1)) % n;
-    showPopup(view.popupItems, view.popupPick);
+    markPopup(prev);
   } else if (menu && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
     event.preventDefault();
     view.popupPick(view.popupItems[view.popupAt]);
@@ -6238,7 +6427,7 @@ for (const node of [log, $("drawer-body")]) {
   node.addEventListener("click", fileClick);
   node.addEventListener("contextmenu", fileClick);
 }
-log.addEventListener("scroll", followScroll);
+log.addEventListener("scroll", scheduleFollowScroll, { passive: true });
 initPanelResize();
 conversationTimeline(log, () => { view.stuck = false; syncLatest(); });
 for (const node of [log, $("drawer-body")]) node.addEventListener("click", (event) => {
@@ -6401,15 +6590,15 @@ document.addEventListener("keydown", (event) => {
 // ---- find in the conversation -------------------------------------------------------------------------------------
 // The desktop app has no find of its own; the browser's does not open folded work. Matches are marked with the CSS
 // highlight API, so the page itself is not changed, and a match in folded work opens its fold.
-const finder = { ranges: [], at: -1 };
+const finder = { ranges: [], at: -1, timer: 0 };
 function findMatches() {
   const q = $("findtext").value.toLowerCase();
   finder.ranges = [];
   if (q) {
     const walk = document.createTreeWalker(log, NodeFilter.SHOW_TEXT);
-    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+    for (let node = walk.nextNode(); node && finder.ranges.length < 5000; node = walk.nextNode()) {
       const text = node.data.toLowerCase();
-      for (let i = text.indexOf(q); i >= 0; i = text.indexOf(q, i + q.length)) {
+      for (let i = text.indexOf(q); i >= 0 && finder.ranges.length < 5000; i = text.indexOf(q, i + q.length)) {
         const range = new Range();
         range.setStart(node, i);
         range.setEnd(node, i + q.length);
@@ -6469,7 +6658,11 @@ function closeFind() {
   if (window.CSS && CSS.highlights) { CSS.highlights.delete("find"); CSS.highlights.delete("find-here"); }
   input.focus();
 }
-$("findtext").addEventListener("input", () => { finder.at = 0; findMatches(); });
+$("findtext").addEventListener("input", () => {
+  finder.at = 0;
+  clearTimeout(finder.timer);
+  finder.timer = setTimeout(findMatches, 100);
+});
 $("findtext").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); }
   if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeFind(); }
@@ -6534,8 +6727,10 @@ window.addEventListener("hashchange", () => {
       // Navigation may still be loading; startup must not cancel the person's selection.
     } else if (wanted) await openSession(wanted).catch(missing); else clearSession(true);
     // The overview makes the controls usable; a slow settings response must not reset them afterwards.
-    const initialNotify = (await api(withCwd("/api/settings")).catch(() => ({ values: {} }))).values.notify;
-    if (view.notify === undefined) view.notify = initialNotify;
+    if (view.notify === undefined) {
+      const initialNotify = (await api(withCwd("/api/settings")).catch(() => ({ values: {} }))).values.notify;
+      if (view.notify === undefined) view.notify = initialNotify;
+    }
   } catch (err) {
     notice(err.message);
   }

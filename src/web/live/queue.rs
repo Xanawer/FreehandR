@@ -64,11 +64,16 @@ impl Conversation {
         self.emit(&mut v, event);
     }
 
-    fn asked(&self) -> usize {
-        crate::export::active_events(&self.dir)
+    fn asked_count(&self, v: &mut Inner) -> usize {
+        if let Some(n) = v.asked {
+            return n;
+        }
+        let n = crate::export::active_events(&self.dir)
             .iter()
             .filter(|e| e["kind"] == "user" && e["queued"] != true && e["context_only"] != true)
-            .count()
+            .count();
+        v.asked = Some(n);
+        n
     }
     pub fn send(self: &Arc<Self>, text: &str, images: Images, mode: &str, native: bool) -> Result<(&'static str, u64)> {
         let text = text.trim();
@@ -123,7 +128,7 @@ impl Conversation {
         self.invalidate_suggestion(&mut v, true);
         v.since = util::now();
         v.stopping = false;
-        let n = self.asked();
+        let n = self.asked_count(&mut v);
         if n == 0 {
             v.first = session::clip_title(text.lines().next().unwrap_or(""), 80)
         }
@@ -178,6 +183,11 @@ impl Conversation {
             let elapsed = util::float(util::round(begin.elapsed().as_secs_f64(), 1));
             let mut v = self.inner.lock().unwrap();
             v.refresh(&session);
+            if session.agent.submitted {
+                if let Some(n) = &mut v.asked {
+                    *n += 1;
+                }
+            }
             let mut event = match result {
                 Ok((status, summary)) => json!({"type":"turn_end","status":status,
                     "summary":if status=="replied"{""}else{&summary},"elapsed_s":elapsed}),
@@ -206,9 +216,10 @@ impl Conversation {
                     text = next.text;
                     images = next.images;
                     let pics = parts(&images).into_iter().map(|p| p["image_url"].clone()).collect::<Vec<_>>();
+                    let n = self.asked_count(&mut v);
                     self.emit(
                         &mut v,
-                        json!({"type":"user","text":text,"images":images.len(),"n":self.asked(),
+                        json!({"type":"user","text":text,"images":images.len(),"n":n,
                         "pics":pics,"queue_id":next.entry["id"]}),
                     );
                     continue;

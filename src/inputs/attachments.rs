@@ -29,13 +29,27 @@ static TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[Pasted text #(\d+) \+\d+ lines\]|\[Image #(\d+)\]").unwrap());
 
 pub fn span(text: &str, mut edit: Range<usize>) -> Range<usize> {
+    if !text.as_bytes().contains(&b'[') {
+        return edit;
+    }
     if text.contains("[Pasted text #") || text.contains("[Image #") {
-        for t in TOKEN.find_iter(text) {
-            if edit.is_empty() && t.start() < edit.start && edit.start < t.end() {
-                return t.end()..t.end();
+        // Tokens are at most ~40 bytes wide; scanning only a local window around `edit` avoids O(N) per keystroke.
+        let mut win_start = edit.start.saturating_sub(64);
+        while win_start > 0 && !text.is_char_boundary(win_start) {
+            win_start -= 1;
+        }
+        let mut win_end = edit.end.saturating_add(64).min(text.len());
+        while win_end < text.len() && !text.is_char_boundary(win_end) {
+            win_end += 1;
+        }
+        for t in TOKEN.find_iter(&text[win_start..win_end]) {
+            let ts = win_start + t.start();
+            let te = win_start + t.end();
+            if edit.is_empty() && ts < edit.start && edit.start < te {
+                return te..te;
             }
-            if edit.start < t.end() && edit.end > t.start() {
-                edit = edit.start.min(t.start())..edit.end.max(t.end());
+            if edit.start < te && edit.end > ts {
+                edit = edit.start.min(ts)..edit.end.max(te);
             }
         }
     }

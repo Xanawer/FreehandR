@@ -143,8 +143,10 @@ fn compact(cmd: &str, text: &str, limit: usize, log: &Path) -> Result<String, Ou
     }
     // Count the recovery pointer in the budget. Don't trade ordinary truncation for a longer summary.
     let shown = format!("{filtered}\n[RTK · full output: {}]", log.display());
-    let budget = text.chars().count().min(limit);
-    (shown.chars().count() <= budget * 9 / 10 && shown.len() < text.len()).then_some(shown).ok_or(Unchanged)
+    let text_chars = if text.is_ascii() { text.len() } else { text.chars().count() };
+    let shown_chars = if shown.is_ascii() { shown.len() } else { shown.chars().count() };
+    let budget = text_chars.min(limit);
+    (shown_chars <= budget * 9 / 10 && shown.len() < text.len()).then_some(shown).ok_or(Unchanged)
 }
 
 pub(super) fn probe() -> Result<(), Outcome> {

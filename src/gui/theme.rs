@@ -127,11 +127,13 @@ pub const SPECTRUM: [Color32; 8] = [
 
 /// Font weights beyond the regular one, as egui font families: the CSS uses 500 and 600.
 pub fn medium() -> FontFamily {
-    FontFamily::Name("medium".into())
+    static NAME: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from("medium"));
+    FontFamily::Name(Arc::clone(&NAME))
 }
 
 pub fn semibold() -> FontFamily {
-    FontFamily::Name("semibold".into())
+    static NAME: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from("semibold"));
+    FontFamily::Name(Arc::clone(&NAME))
 }
 
 pub fn font(size: f32) -> FontId {

@@ -18,7 +18,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io::{self, IoSlice, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -60,16 +60,60 @@ struct Inner {
     prediction: Option<Arc<Shared>>,
     seq: u64,
     events: VecDeque<Arc<String>>,
+    asked: Option<usize>,
+    last_follow: Instant,
 }
 
 const EVENT_RING_CAP: usize = 2048;
 
 fn format_sse_frame(seq: u64, event: &Value) -> Arc<String> {
-    let body = pyjson::to_string(event, pyjson::UNICODE);
-    let mut frame = String::with_capacity(body.len() + 32);
+    let mut frame = String::with_capacity(128);
     use std::fmt::Write as _;
-    let _ = write!(frame, "id: {seq}\ndata: {body}\n\n");
+    let _ = write!(frame, "id: {seq}\ndata: ");
+    pyjson::push_to(&mut frame, event, pyjson::UNICODE);
+    frame.push_str("\n\n");
     Arc::new(frame)
+}
+
+fn write_frames(mut out: &TcpStream, frames: &[Arc<String>]) -> io::Result<()> {
+    if frames.len() == 1 {
+        return out.write_all(frames[0].as_bytes());
+    }
+    const BATCH: usize = 32;
+    let mut i = 0;
+    while i < frames.len() {
+        let end = (i + BATCH).min(frames.len());
+        let chunk = &frames[i..end];
+        let mut slices = [IoSlice::new(&[]); BATCH];
+        for (dst, src) in slices.iter_mut().zip(chunk.iter()) {
+            *dst = IoSlice::new(src.as_bytes());
+        }
+        let mut slice_idx = 0;
+        let mut slice_off = 0;
+        while slice_idx < chunk.len() {
+            slices[slice_idx] = IoSlice::new(&chunk[slice_idx].as_bytes()[slice_off..]);
+            match out.write_vectored(&slices[slice_idx..chunk.len()]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "SSE write zero")),
+                Ok(mut n) => {
+                    while n > 0 && slice_idx < chunk.len() {
+                        let rem = chunk[slice_idx].len() - slice_off;
+                        if n >= rem {
+                            n -= rem;
+                            slice_idx += 1;
+                            slice_off = 0;
+                        } else {
+                            slice_off += n;
+                            n = 0;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        i = end;
+    }
+    Ok(())
 }
 
 impl Inner {
@@ -83,17 +127,21 @@ impl Inner {
     fn remember(&mut self, mut e: Value) {
         match s(&e, "type") {
             "retry" => self.retry = e.clone(),
-            "model_call" | "text" | "reasoning" | "tool_start" | "retry_end" | "turn_end" | "transport_fallback" => {
-                self.retry = Value::Null
+            "model_call" | "text" | "reasoning" | "tool_start" | "retry_end" | "turn_end" | "transport_fallback"
+                if !self.retry.is_null() =>
+            {
+                self.retry = Value::Null;
             }
             _ => {}
         }
         match s(&e, "type") {
             "transport_fallback" => self.transport = e.clone(),
-            "model_call" | "turn_end" => self.transport = Value::Null,
+            "model_call" | "turn_end" if !self.transport.is_null() => {
+                self.transport = Value::Null;
+            }
             _ => {}
         }
-        self.doing = doing(&e, &self.doing);
+        update_doing(&mut self.doing, &e);
         self.seq += 1;
         e["seq"] = json!(self.seq);
         if self.events.len() == EVENT_RING_CAP {
@@ -101,12 +149,51 @@ impl Inner {
         }
         self.events.push_back(format_sse_frame(self.seq, &e));
     }
-    fn replay(&self, after: u64) -> Option<Vec<Arc<String>>> {
+    fn replay_into(&self, after: u64, out: &mut Vec<Arc<String>>) -> bool {
         if after > self.seq || self.seq - after > self.events.len() as u64 {
-            return None;
+            return false;
         }
-        Some(self.events.iter().skip(self.events.len() - (self.seq - after) as usize).cloned().collect())
+        let skip = self.events.len() - (self.seq - after) as usize;
+        out.extend(self.events.iter().skip(skip).cloned());
+        true
     }
+    fn replay(&self, after: u64) -> Option<Vec<Arc<String>>> {
+        let mut out = Vec::new();
+        self.replay_into(after, &mut out).then_some(out)
+    }
+}
+
+fn update_doing(was: &mut Value, e: &Value) {
+    match s(e, "type") {
+        "text" if was.get("kind").and_then(Value::as_str) == Some("writing") => return,
+        "reasoning" | "model_call" | "tool_end" | "retry_end"
+            if was.get("kind").and_then(Value::as_str) == Some("thinking") =>
+        {
+            return;
+        }
+        "turn_end" | "idle" | "interrupt" => {
+            *was = Value::Null;
+            return;
+        }
+        "retry" if was.get("kind").and_then(Value::as_str) == Some("retrying") => return,
+        "compaction_start" if was.get("kind").and_then(Value::as_str) == Some("compacting") => return,
+        t if !matches!(
+            t,
+            "model_call"
+                | "reasoning"
+                | "tool_end"
+                | "retry_end"
+                | "text"
+                | "tool_start"
+                | "retry"
+                | "compaction_start"
+        ) =>
+        {
+            return;
+        }
+        _ => {}
+    }
+    *was = doing(e, was);
 }
 
 pub(super) fn doing(e: &Value, was: &Value) -> Value {
@@ -172,6 +259,8 @@ impl Conversation {
             prediction: None,
             seq: 0,
             events: VecDeque::new(),
+            asked: None,
+            last_follow: Instant::now() - Duration::from_secs(1),
         };
         Ok(Arc::new(Self {
             dir,
@@ -224,10 +313,15 @@ impl Conversation {
         v.session.is_none().then(|| (v.since, v.first.clone()))
     }
     fn state_of(&self, v: &Inner) -> Value {
+        let snap = StateSnap::from_inner(v);
+        self.state_from_snap(&snap)
+    }
+
+    fn state_from_snap(&self, v: &StateSnap) -> Value {
         let (cfg, m) = (&v.cfg, &v.meta);
         let info = session::info(&self.dir);
         let title = info.as_ref().map(|i| i.title.as_str()).filter(|s| !s.is_empty()).unwrap_or(&v.first);
-        let busy = v.session.is_none();
+        let busy = v.busy;
         let elsewhere = !busy && locked(&self.dir);
         let key = |k: &str| cfg.get(k).and_then(Value::as_str).unwrap_or_default();
         let count = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -244,8 +338,6 @@ impl Conversation {
             .replace("/login, or set", "sign in under Settings, or set")
             .replace("no key: freehand login anthropic", "no key: add one under Settings");
         let pending = v.pending.get("model").and_then(Value::as_str);
-        let messages = v.queue.iter().map(|q| &q.entry).collect::<Vec<_>>();
-        let queued = v.queue.iter().map(|q| &q.text).collect::<Vec<_>>();
         let flags = |k| info.as_ref().is_some_and(|i| sidebar::flag(i, k));
         let mut state = json!({"id":self.dir.file_name().unwrap_or_default().to_string_lossy(),"title":title,
             "cwd":self.cwd,"busy":busy,"project":info.as_ref().and_then(session::Info::project),"stopping":v.stopping,
@@ -261,7 +353,7 @@ impl Conversation {
             "context_share":render::footer_of(cfg,m).level,"cost":render::cost_of(m,false),
             "model_calls":count("model_calls"),"since":busy.then_some(v.since),"steer":self.shared.steerable(cfg),
             "commands":count("bash_calls"),"items":v.items,"undo_off":self.snaps.disabled(),
-            "queued":queued,"queued_messages":messages,"pending":v.pending});
+            "queued":v.queued,"queued_messages":v.messages,"pending":v.pending});
         if elsewhere {
             state["since"] = json!(info.map(|i| i.asked))
         }
@@ -269,10 +361,14 @@ impl Conversation {
     }
     /// Watch only while a tab is reading. A shared cursor prevents duplicate broadcasts to multiple
     /// tabs. Avoid probing the session lock on every tick, which can prevent another writer starting.
-    fn follow(&self, v: &mut Inner) {
+    fn follow(&self, v: &mut Inner, force: bool) {
         if v.session.is_none() || self.closed.load(Ordering::Acquire) {
             return;
         }
+        if !force && v.last_follow.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        v.last_follow = Instant::now();
         let size = journal_size(&self.dir);
         if size == v.journal_size && !v.elsewhere {
             return;
@@ -283,6 +379,7 @@ impl Conversation {
             return;
         }
         self.invalidate_suggestion(v, false);
+        v.asked = None;
         if !now {
             let mut session = v.session.take().unwrap();
             session.agent.sync();
@@ -298,9 +395,12 @@ impl Conversation {
     }
 
     pub fn state(&self) -> Value {
-        let mut v = self.inner.lock().unwrap();
-        self.follow(&mut v);
-        self.state_of(&v)
+        let snap = {
+            let mut v = self.inner.lock().unwrap();
+            self.follow(&mut v, true);
+            StateSnap::from_inner(&v)
+        };
+        self.state_from_snap(&snap)
     }
     fn emit(&self, v: &mut Inner, event: Value) {
         v.remember(event);
@@ -355,38 +455,30 @@ impl Conversation {
         }
         self.watchers.fetch_add(1, Ordering::AcqRel);
         let _watch = Watching(&self.watchers);
-        let mut seq;
         let mut heartbeat = Instant::now();
-        let mut pending = {
+        let (snap, missed, mut seq) = {
             let mut v = self.inner.lock().unwrap();
-            self.follow(&mut v);
+            self.follow(&mut v, true);
             let missed = after.and_then(|n| v.replay(n));
-            seq = v.seq;
-            let hello = json!({"type":"hello","state":self.state_of(&v),"resumed":missed.is_some(),"seq":seq});
-            let mut pending = vec![format_sse_frame(seq, &hello)];
-            pending.extend(missed.unwrap_or_default());
-            pending
+            (StateSnap::from_inner(&v), missed, v.seq)
         };
+        let hello = json!({"type":"hello","state":self.state_from_snap(&snap),"resumed":missed.is_some(),"seq":seq});
+        let mut pending = Vec::with_capacity(1 + missed.as_ref().map_or(0, Vec::len));
+        pending.push(format_sse_frame(seq, &hello));
+        if let Some(m) = missed {
+            pending.extend(m);
+        }
         out.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
             Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         )?;
-        let mut batch = String::new();
         while !closing.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire) {
             if pending.is_empty() && heartbeat.elapsed() >= interval {
                 out.write_all(b": ping\n\n")?;
                 heartbeat = Instant::now();
             }
-            if pending.len() == 1 {
-                out.write_all(pending[0].as_bytes())?;
-            } else if !pending.is_empty() {
-                batch.clear();
-                let total: usize = pending.iter().map(|s| s.len()).sum();
-                batch.reserve(total.saturating_sub(batch.capacity()));
-                for frame in &pending {
-                    batch.push_str(frame);
-                }
-                out.write_all(batch.as_bytes())?;
+            if !pending.is_empty() {
+                write_frames(out, &pending)?;
             }
             out.flush()?;
             let v = self.inner.lock().unwrap();
@@ -397,13 +489,51 @@ impl Conversation {
                 })
                 .unwrap();
             if timed.timed_out() {
-                self.follow(&mut v);
+                self.follow(&mut v, false);
             }
+            pending.clear();
             // Reconnect from a fresh snapshot if the reader has fallen behind the entire ring buffer.
-            let Some(events) = v.replay(seq) else { break };
-            pending = events;
+            if !v.replay_into(seq, &mut pending) {
+                break;
+            }
             seq = v.seq;
         }
         Ok(())
+    }
+}
+
+struct StateSnap {
+    busy: bool,
+    cfg: Obj,
+    meta: Obj,
+    items: usize,
+    since: f64,
+    first: String,
+    stopping: bool,
+    retry: Value,
+    transport: Value,
+    pending: Obj,
+    suggestion: Value,
+    messages: Vec<Value>,
+    queued: Vec<String>,
+}
+
+impl StateSnap {
+    fn from_inner(v: &Inner) -> Self {
+        Self {
+            busy: v.session.is_none(),
+            cfg: v.cfg.clone(),
+            meta: v.meta.clone(),
+            items: v.items,
+            since: v.since,
+            first: v.first.clone(),
+            stopping: v.stopping,
+            retry: v.retry.clone(),
+            transport: v.transport.clone(),
+            pending: v.pending.clone(),
+            suggestion: v.suggestion.clone(),
+            messages: v.queue.iter().map(|q| q.entry.clone()).collect(),
+            queued: v.queue.iter().map(|q| q.text.clone()).collect(),
+        }
     }
 }

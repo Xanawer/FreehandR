@@ -15,14 +15,22 @@ impl Hub {
         }
         let missing = || problem(404, "That folder is not a project of the sidebar.");
         let dir = sidebar::expand(folder).canonicalize().map_err(|_| missing())?;
-        let projects = projects::projects(&self.listed(), &Settings::load().projects, Some(&self.cwd));
-        if !dir.is_dir()
-            || !projects
+        if !dir.is_dir() {
+            return Err(missing());
+        }
+        let cfg = Settings::load().projects;
+        let dir_str = dir.to_string_lossy();
+        let fast_match = !cfg.hidden.iter().any(|h| h == dir_str.as_ref())
+            && (dir == self.cwd || cfg.added.iter().any(|p| Path::new(p).canonicalize().is_ok_and(|v| v == dir)));
+        if !fast_match {
+            let projects = projects::projects(&self.listed(), &cfg, Some(&self.cwd));
+            if !projects
                 .iter()
                 .filter_map(|p| p.path.as_ref())
                 .any(|p| p.canonicalize().as_ref().is_ok_and(|v| v == &dir))
-        {
-            return Err(missing());
+            {
+                return Err(missing());
+            }
         }
         let path = dir.to_string_lossy().into_owned();
         Ok((dir, Some(path)))

@@ -43,6 +43,7 @@ pub(super) struct Reader {
     partial: Vec<u8>,
     escape: Option<Instant>,
     size: Option<(u16, u16)>,
+    resized: bool,
 }
 
 impl Reader {
@@ -155,7 +156,12 @@ impl Reader {
                         appearance::refresh();
                         false
                     }
-                    Input::Key(event) => return Ok(key_of(&event)),
+                    Input::Key(event) => {
+                        if let Some(key) = key_of(&event) {
+                            return Ok(Some(key));
+                        }
+                        false
+                    }
                     Input::Mode(value) => {
                         appearance::mode(value);
                         false
@@ -164,12 +170,20 @@ impl Reader {
                     Input::Background(value) => theme::report(&value),
                     Input::Ignore => false,
                 };
-                return Ok(redraw.then_some(Key::Redraw));
-            }
-            if let Ok(size) = terminal::size() {
-                if self.size.replace(size).is_some_and(|old| old != size) {
-                    appearance::refresh();
+                if redraw {
                     return Ok(Some(Key::Redraw));
+                }
+                if end.is_some_and(|t| Instant::now() >= t) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if self.size.is_none() || self.resized || sigwinch_rx().is_none() {
+                self.resized = false;
+                if let Ok(size) = terminal::size() {
+                    if self.size.replace(size).is_some_and(|old| old != size) {
+                        return Ok(Some(Key::Redraw));
+                    }
                 }
             }
             let now = Instant::now();
@@ -194,9 +208,13 @@ impl Reader {
             if !self.read(Some(left), &mut [0], false)? {
                 break;
             }
-            if let Some(Input::Background(value)) = self.next() {
-                theme::report(&value);
-                break;
+            match self.next() {
+                Some(Input::Background(value)) => {
+                    theme::report(&value);
+                    break;
+                }
+                Some(Input::Key(_)) => break,
+                _ => {}
             }
         }
         Ok(())
@@ -220,6 +238,7 @@ impl Reader {
             if fds[1].revents().is_some_and(|r| r.contains(PollFlags::POLLIN)) {
                 let mut drain = [0u8; 64];
                 while (&*rx).read(&mut drain).is_ok_and(|n| n > 0) {}
+                self.resized = true;
                 if !fds[0].revents().is_some_and(|r| r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP)) {
                     return Ok(true);
                 }

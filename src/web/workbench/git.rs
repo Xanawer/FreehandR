@@ -183,18 +183,26 @@ fn worktrees(root: &Path) -> Result<Vec<Value>> {
 }
 
 fn status(root: &Path) -> Result<Value> {
-    let st = status_v2(root)?;
-    let branches = git(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+    let (st, branches, remotes, stashes, trees) = std::thread::scope(|sc| {
+        let st_h = sc.spawn(|| status_v2(root));
+        let br_h = sc.spawn(|| git(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]));
+        let rem_h = sc.spawn(|| git(root, &["remote"]));
+        let stash_h = sc.spawn(|| git(root, &["stash", "list"]));
+        let trees = worktrees(root);
+        (st_h.join().unwrap(), br_h.join().unwrap(), rem_h.join().unwrap(), stash_h.join().unwrap(), trees)
+    });
+    let st = st?;
+    let branches = branches?;
     let log = if branches.is_empty() {
         String::new()
     } else {
         git(root, &["log", "-30", "--format=%h%x09%an%x09%ar%x09%s"])?
     };
-    let remotes = git(root, &["remote"])?;
-    let stashes = git(root, &["stash", "list"])?;
+    let remotes = remotes?;
+    let stashes = stashes?;
     Ok(json!({"root":root,"branch":st.branch,
         "branches":branches.lines().collect::<Vec<_>>(),"log":log,"files":st.files,
-        "upstream":st.upstream,"ahead":st.ahead,"behind":st.behind,"worktrees":worktrees(root)?,
+        "upstream":st.upstream,"ahead":st.ahead,"behind":st.behind,"worktrees":trees?,
         "remotes":remotes.lines().collect::<Vec<_>>(),"stashes":stashes.lines().collect::<Vec<_>>()}))
 }
 

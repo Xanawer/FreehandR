@@ -410,8 +410,7 @@ impl Snapshots {
         }
     }
 
-    pub fn finish(&self, commit: &str) -> Result<String> {
-        let _lock = self.lock()?;
+    fn finish_locked(&self, commit: &str) -> Result<String> {
         let mut list = self.entries();
         let entry = list
             .iter_mut()
@@ -425,6 +424,19 @@ impl Snapshots {
         entry["end_time"] = util::float(util::now());
         self.save(list)?;
         Ok(id)
+    }
+
+    pub fn finish(&self, commit: &str) -> Result<String> {
+        let _lock = self.lock()?;
+        self.finish_locked(commit)
+    }
+
+    /// Finish a checkpoint and compute its diff under a single snapshot lock.
+    pub(crate) fn finish_and_diff(&self, commit: &str, max_chars: usize, paths: &[String]) -> Result<(String, Value)> {
+        let _lock = self.lock()?;
+        let end = self.finish_locked(commit)?;
+        let diff = self.diff_locked(commit, &end, max_chars, paths)?;
+        Ok((end, diff))
     }
 
     fn pairs(&self, from: &str, to: &str, paths: &[String]) -> Result<Changes> {
@@ -477,9 +489,18 @@ impl Snapshots {
                     "added":a.parse::<usize>().unwrap_or(0),"deleted":d.parse::<usize>().unwrap_or(0)}));
             }
         }
-        let text = if max_chars == 0 { String::new() } else { get(&["--no-color", "--unified=3"])? };
-        let patch: String = text.chars().take(max_chars).collect();
-        let cut = patch.len() < text.len();
+        let (patch, cut) = if max_chars == 0 {
+            (String::new(), false)
+        } else {
+            let mut text = get(&["--no-color", "--unified=3"])?;
+            let cut = if let Some((idx, _)) = text.char_indices().nth(max_chars) {
+                text.truncate(idx);
+                true
+            } else {
+                false
+            };
+            (text, cut)
+        };
         Ok(json!({"commit":id,"to":to,"files":files,"patch":patch,"cut":cut}))
     }
 }

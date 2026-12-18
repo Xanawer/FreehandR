@@ -183,9 +183,10 @@ fn prepare(cmd: &mut Command, dir: &std::path::Path, params: &mut Map<String, Va
         let mut file = io::BufWriter::new(std::fs::File::create(&path)?);
         let session = Uuid::new_v4().to_string();
         let mut parent = None;
-        for m in messages {
+        for m in messages.drain(..) {
             let id = Uuid::new_v4().to_string();
-            let row = json!({"type":m["role"],"uuid":id,"parentUuid":parent,"sessionId":session,"message":m,
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("").to_owned();
+            let row = json!({"type":role,"uuid":id,"parentUuid":parent,"sessionId":session,"message":m,
                 "isSidechain":false,"cwd":dir,"timestamp":chrono::Utc::now().to_rfc3339()});
             writeln!(file, "{}", crate::pyjson::dumps(&row))?;
             parent = Some(id);

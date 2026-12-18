@@ -90,14 +90,29 @@ pub fn split_result(result: &str) -> (String, String) {
 }
 
 fn clip_lines(text: &str, limit: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= limit {
+    let total = text.lines().count();
+    if total <= limit {
         return text.to_string();
     }
     let half = limit / 2;
-    let mut out = lines[..half].join("\n");
-    out += &format!("\n… {} lines …\n", lines.len() - limit);
-    out += &lines[lines.len() - half..].join("\n");
+    let mut out = String::with_capacity(text.len().min(8192));
+    for (i, line) in text.lines().enumerate() {
+        if i < half {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        } else if i == half {
+            use std::fmt::Write;
+            let _ = write!(out, "\n… {} lines …\n", total - limit);
+        }
+        if i >= total - half {
+            if i > total - half {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+    }
     out
 }
 
@@ -139,8 +154,9 @@ impl Conversation {
 
     pub(crate) fn history(dir: &Path, running: bool) -> Conversation {
         let mut c = Conversation::default();
-        let journal = crate::export::active_events(dir);
-        let mut pictures = crate::export::pictures(dir);
+        let (journal, pics) = crate::export::active_events_and_pictures(dir);
+        let mut pictures = pics.into_iter();
+        let outputs = crate::export::OutputReader::new(dir);
         let has_user = journal.iter().any(|ev| ev["kind"] == "user") || journal.iter().any(|e| e["kind"] == "rewind");
         if !has_user {
             if let Ok(task) = std::fs::read_to_string(dir.join("task.md")) {
@@ -187,8 +203,7 @@ impl Conversation {
                     c.work(turn_start.take().unwrap_or(ts)).steps.push(step);
                 }
                 "tool_result" => {
-                    let output =
-                        crate::export::output(dir, s(&ev, "output"), command.take().as_deref()).unwrap_or_default();
+                    let output = outputs.read(s(&ev, "output"), command.take().as_deref()).unwrap_or_default();
                     let num = |k: &str| ev.get(k).map(|v| v.to_string()).unwrap_or_else(|| "?".into());
                     let status = if truthy(ev.get("killed")) {
                         "killed (timeout)".to_string()

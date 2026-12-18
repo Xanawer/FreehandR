@@ -16,6 +16,7 @@ pub(super) const TEXT: &str = "text/plain; charset=utf-8";
 
 pub(super) struct Request {
     pub post: bool,
+    pub keep_alive: bool,
     pub path: String,
     pub query: Value,
     pub headers: HashMap<String, String>,
@@ -79,7 +80,19 @@ impl Request {
                 query[name.as_ref()] = Value::String(value.into_owned());
             }
         }
-        Ok(Some(Self { post, path: path.into(), query, headers: seen }))
+        let conn = seen.get("connection").map(String::as_str).unwrap_or("");
+        let has_token = |want: &str| conn.split(',').any(|t| t.trim().eq_ignore_ascii_case(want));
+        let mut keep_alive = match request.version {
+            // Keep HTTP/1.1 GET persistent by default and honor explicit keep-alive on POST, while closing
+            // bare HTTP/1.1 POSTs so one-shot clients reading until EOF finish promptly.
+            Some(1) => !has_token("close") && (!post || has_token("keep-alive")),
+            Some(0) => has_token("keep-alive"),
+            _ => false,
+        };
+        if !post && seen.get("content-length").is_some_and(|v| v != "0") {
+            keep_alive = false;
+        }
+        Ok(Some(Self { post, keep_alive, path: path.into(), query, headers: seen }))
     }
 
     pub fn body(&self, reader: &mut BufReader<&TcpStream>) -> Result<Value> {

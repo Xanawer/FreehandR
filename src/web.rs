@@ -77,7 +77,7 @@ struct Hub {
     tickets: Mutex<access::Tickets>,
     previews: preview::Previews,
     sessions: Mutex<HashMap<String, Arc<live::Conversation>>>,
-    file_indexes: Mutex<HashMap<PathBuf, crate::inputs::FileIndex>>,
+    file_indexes: Mutex<HashMap<PathBuf, Arc<Mutex<crate::inputs::FileIndex>>>>,
     started: f64,
     workbench_lock: Mutex<()>,
     signin: Mutex<settings::SignIn>,
@@ -150,6 +150,10 @@ impl Hub {
             let _ = session.events(sock, after, &self.closing, Duration::from_secs_f64(seconds));
             return Ok(None);
         }
+        if parts.as_slice() == ["api", "state"] {
+            let reply = self.overview_reply(&req.query, req.header("if-none-match"))?;
+            return Ok(Some(reply));
+        }
         self.get(&parts, &req.query).map(Some)
     }
     fn wait_keepalive(&self, sock: &TcpStream) -> bool {
@@ -198,7 +202,7 @@ impl Hub {
             };
             let keep = !self.closing.load(Ordering::Acquire)
                 && self.connections.load(Ordering::Acquire) < 128
-                && req.header("connection").eq_ignore_ascii_case("keep-alive");
+                && req.keep_alive;
             match self.dispatch(&sock, &mut reader, &req) {
                 Ok(Some(reply)) => {
                     let alive = keep && reply.status < 400;

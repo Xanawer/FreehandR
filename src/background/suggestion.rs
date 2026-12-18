@@ -95,11 +95,17 @@ pub(crate) fn launch(
     publish: impl FnOnce(&Arc<Shared>, Option<String>) + Send + 'static,
 ) -> io::Result<()> {
     let size = journal_size(dir);
-    let text = context(&crate::export::active_messages(dir));
-    if size != journal_size(dir) || turn_id(dir) != turn || !enabled(dir) {
+    if turn_id(dir) != turn || !enabled(dir) {
         return Err(io::Error::other("The conversation changed."));
     }
+    let dir = dir.to_path_buf();
+    let turn = turn.to_owned();
     std::thread::Builder::new().name("freehand-suggestion".into()).spawn(move || {
+        let text = context(&crate::export::active_messages(&dir));
+        if size != journal_size(&dir) || turn_id(&dir) != turn || !enabled(&dir) || shared.is_cancelled() {
+            publish(&shared, None);
+            return;
+        }
         let (done, wait) = mpsc::channel();
         let signal = shared.clone();
         let timer = std::thread::Builder::new().name("freehand-suggestion-timeout".into()).spawn(move || {

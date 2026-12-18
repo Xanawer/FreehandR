@@ -1,9 +1,8 @@
 //! Translate syntax scopes to Freehand's terminal roles. Keep the original bytes in every run so
 //! highlighting never affects line wrapping or a copy from the log.
 use crate::rich::{seg, Line};
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, RwLock};
 use two_face::re_exports::syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
@@ -49,27 +48,35 @@ static ROLES: LazyLock<Vec<(Scope, &'static str)>> = LazyLock::new(|| {
 
 static PARAM: LazyLock<Scope> = LazyLock::new(|| Scope::new("variable.parameter").unwrap());
 
-thread_local! {
-    // Map each syntect Scope to (lowest matching index in ROLES or u8::MAX, is variable.parameter).
-    static SCOPE_CACHE: RefCell<HashMap<Scope, (u8, bool)>> = RefCell::new(HashMap::new());
-    static TOKEN_CACHE: RefCell<HashMap<String, Option<usize>>> = RefCell::new(HashMap::new());
+// Map each syntect Scope to (lowest matching index in ROLES or u8::MAX, is variable.parameter).
+// Process-wide so worker threads spawned per turn reuse warm caches instead of starting empty.
+static SCOPE_CACHE: LazyLock<RwLock<HashMap<Scope, (u8, bool)>>> = LazyLock::new(RwLock::default);
+static TOKEN_CACHE: LazyLock<RwLock<HashMap<String, Option<&'static SyntaxReference>>>> =
+    LazyLock::new(RwLock::default);
+
+fn compute_scope_info(scope: Scope) -> (u8, bool) {
+    let idx = ROLES.iter().position(|(prefix, _)| prefix.is_prefix_of(scope)).map_or(u8::MAX, |i| i as u8);
+    (idx, PARAM.is_prefix_of(scope))
 }
 
-fn scope_info(cache: &mut HashMap<Scope, (u8, bool)>, scope: Scope) -> (u8, bool) {
-    if let Some(&info) = cache.get(&scope) {
+fn scope_info(shared: &HashMap<Scope, (u8, bool)>, local: &mut HashMap<Scope, (u8, bool)>, scope: Scope) -> (u8, bool) {
+    if let Some(&info) = shared.get(&scope).or_else(|| local.get(&scope)) {
         return info;
     }
-    let idx = ROLES.iter().position(|(prefix, _)| prefix.is_prefix_of(scope)).map_or(u8::MAX, |i| i as u8);
-    let info = (idx, PARAM.is_prefix_of(scope));
-    cache.insert(scope, info);
+    let info = compute_scope_info(scope);
+    local.insert(scope, info);
     info
 }
 
-fn stack_state(cache: &mut HashMap<Scope, (u8, bool)>, stack: &ScopeStack) -> (&'static str, bool) {
+fn stack_state(
+    shared: &HashMap<Scope, (u8, bool)>,
+    local: &mut HashMap<Scope, (u8, bool)>,
+    stack: &ScopeStack,
+) -> (&'static str, bool) {
     let mut best = u8::MAX;
     let mut has_param = false;
     for &s in &stack.scopes {
-        let (idx, param) = scope_info(cache, s);
+        let (idx, param) = scope_info(shared, local, s);
         if idx < best {
             best = idx;
         }
@@ -80,18 +87,12 @@ fn stack_state(cache: &mut HashMap<Scope, (u8, bool)>, stack: &ScopeStack) -> (&
 }
 
 fn find_syntax(token: &str) -> Option<&'static SyntaxReference> {
-    let idx = TOKEN_CACHE.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(&cached) = map.get(token) {
-            return cached;
-        }
-        let found = SYNTAXES
-            .find_syntax_by_token(token)
-            .and_then(|s| SYNTAXES.syntaxes().iter().position(|x| std::ptr::eq(x, s)));
-        map.insert(token.to_owned(), found);
-        found
-    });
-    idx.map(|i| &SYNTAXES.syntaxes()[i])
+    if let Some(&cached) = TOKEN_CACHE.read().unwrap_or_else(|e| e.into_inner()).get(token) {
+        return cached;
+    }
+    let found = SYNTAXES.find_syntax_by_token(token);
+    TOKEN_CACHE.write().unwrap_or_else(|e| e.into_inner()).insert(token.to_owned(), found);
+    found
 }
 
 fn append(out: &mut Line, base_style: &'static str, has_param: bool, text: &str) {
@@ -121,24 +122,45 @@ pub(super) fn highlight(lang: &str, code: &str) -> Option<Line> {
     let mut stack = ScopeStack::new();
     let mut out = vec![];
     let mut state = ("", false);
-    SCOPE_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
+    let mut new_scopes = HashMap::new();
+    let result = {
+        let shared = SCOPE_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        let mut ok = true;
         for line in code.split_inclusive('\n') {
             let mut start = 0;
-            for (at, op) in parser.parse_line(line, &SYNTAXES).ok()? {
-                append(&mut out, state.0, state.1, line.get(start..at)?);
-                stack.apply(&op).ok()?;
-                // Every span scans the active scopes. Avoid quadratic work on deeply nested generated code.
-                if stack.len() > 96 {
-                    return None;
+            let Ok(ops) = parser.parse_line(line, &SYNTAXES) else {
+                ok = false;
+                break;
+            };
+            for (at, op) in ops {
+                let Some(slice) = line.get(start..at) else {
+                    ok = false;
+                    break;
+                };
+                append(&mut out, state.0, state.1, slice);
+                if stack.apply(&op).is_err() || stack.len() > 96 {
+                    // Every span scans the active scopes. Avoid quadratic work on deeply nested generated code.
+                    ok = false;
+                    break;
                 }
-                state = stack_state(&mut cache, &stack);
+                state = stack_state(&shared, &mut new_scopes, &stack);
                 start = at;
             }
-            append(&mut out, state.0, state.1, line.get(start..)?);
+            if !ok {
+                break;
+            }
+            let Some(tail) = line.get(start..) else {
+                ok = false;
+                break;
+            };
+            append(&mut out, state.0, state.1, tail);
         }
-        Some(out)
-    })
+        ok.then_some(out)
+    };
+    if !new_scopes.is_empty() {
+        SCOPE_CACHE.write().unwrap_or_else(|e| e.into_inner()).extend(new_scopes);
+    }
+    result
 }
 
 #[cfg(test)]

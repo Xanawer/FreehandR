@@ -10,7 +10,6 @@ use super::{
     IMAGE_REMOVED,
 };
 use crate::runtime::auth::oauth::OAuth;
-use crate::runtime::calltrace::mark_cache_points;
 use crate::runtime::images::image_mime;
 use crate::util::truthy;
 use base64::Engine;
@@ -763,8 +762,9 @@ impl Provider for Anthropic {
             Anthropic::cache_points(req.request_ends, wire["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]));
         hooks.sending(&wire, "messages", &points);
         if !points.is_empty() {
-            let messages = wire.get("messages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-            wire.insert("messages".into(), Value::Array(mark_cache_points(messages, &points)));
+            if let Some(Value::Array(messages)) = wire.get_mut("messages") {
+                crate::runtime::calltrace::mark_cache_points_in_place(messages, &points);
+            }
         }
         wire.insert("stream".into(), json!(true));
         let (url, headers) = self.destination(req.cfg, token, kind, &mut wire)?;

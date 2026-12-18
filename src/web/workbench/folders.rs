@@ -24,6 +24,15 @@ pub(super) fn listing(root: &Path, raw: &str) -> Result<Value> {
     if !dir.is_dir() {
         return Err(problem(400, "Select a directory."));
     }
+    struct EntryRow {
+        is_file: bool,
+        lower: String,
+        name: String,
+        path: PathBuf,
+        bytes: u64,
+        modified: f64,
+        symlink: bool,
+    }
     let mut rows = vec![];
     for entry in fs::read_dir(&dir)?.flatten() {
         let name = entry.file_name();
@@ -38,12 +47,33 @@ pub(super) fn listing(root: &Path, raw: &str) -> Result<Value> {
         }
         let Ok(m) = (if symlink { path.metadata() } else { entry.metadata() }) else { continue };
         let modified = m.modified().unwrap_or(UNIX_EPOCH).duration_since(UNIX_EPOCH).unwrap_or_default();
-        rows.push(json!({"name":name.to_string_lossy(),"path":path,"directory":m.is_dir(),
-            "bytes":m.len(),"modified":util::float(modified.as_secs_f64()),"symlink":symlink}));
+        let name_str = name.to_string_lossy().into_owned();
+        let lower = name_str.to_lowercase();
+        rows.push(EntryRow {
+            is_file: !m.is_dir(),
+            lower,
+            name: name_str,
+            path,
+            bytes: m.len(),
+            modified: modified.as_secs_f64(),
+            symlink,
+        });
     }
-    rows.sort_by_cached_key(|v| (v["directory"] != true, s(v, "name").to_lowercase()));
-    rows.truncate(2000);
-    Ok(json!({"root":root,"folder":dir,"items":rows,"cut":rows.len()==2000}))
+    let cmp = |a: &EntryRow, b: &EntryRow| a.is_file.cmp(&b.is_file).then_with(|| a.lower.cmp(&b.lower));
+    if rows.len() > 2000 {
+        rows.select_nth_unstable_by(2000, cmp);
+        rows.truncate(2000);
+    }
+    rows.sort_unstable_by(cmp);
+    let cut = rows.len() == 2000;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({"name":r.name,"path":r.path,"directory":!r.is_file,
+                "bytes":r.bytes,"modified":util::float(r.modified),"symlink":r.symlink})
+        })
+        .collect();
+    Ok(json!({"root":root,"folder":dir,"items":items,"cut":cut}))
 }
 
 pub(super) fn csv(root: &Path, raw: &str) -> Result<Value> {

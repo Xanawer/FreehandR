@@ -288,11 +288,12 @@ pub fn host_of(api_base: &str) -> String {
 pub struct Sse<'a> {
     stream: &'a mut Streamed,
     ended: bool,
+    line_buf: Vec<u8>,
 }
 
 impl<'a> Sse<'a> {
     pub fn new(stream: &'a mut Streamed) -> Self {
-        Sse { stream, ended: false }
+        Sse { stream, ended: false, line_buf: Vec::with_capacity(512) }
     }
 
     pub fn next_event(&mut self) -> Result<Option<(Option<String>, String)>, CallError> {
@@ -303,15 +304,15 @@ impl<'a> Sse<'a> {
         let mut data = String::new();
         let mut has_data = false;
         loop {
-            let raw = match self.stream.next_line() {
-                Ok(Some(l)) => l,
-                Ok(None) => {
+            match self.stream.next_line_into(&mut self.line_buf) {
+                Ok(true) => {}
+                Ok(false) => {
                     self.ended = true;
                     return Ok(if has_data { Some((event, data)) } else { None });
                 }
                 Err(e) => return Err(read_failure(e)),
-            };
-            let line = String::from_utf8_lossy(&raw);
+            }
+            let line = String::from_utf8_lossy(&self.line_buf);
             let line = line.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
                 if has_data {

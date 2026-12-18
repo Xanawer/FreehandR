@@ -31,17 +31,25 @@ fn write_all(messages: mpsc::Receiver<String>, gone: &AtomicBool) -> io::Result<
     let stdout = io::stdout();
     nonblocking(&stdout)?;
     for message in messages {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut deadline: Option<Instant> = None;
         let mut bytes = message.as_bytes();
         while !bytes.is_empty() {
-            if Instant::now() >= deadline || gone.load(Ordering::Acquire) {
+            if gone.load(Ordering::Acquire) || deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match rustix::io::write(&stdout, bytes) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => bytes = &bytes[n..],
+                Ok(n) => {
+                    bytes = &bytes[n..];
+                    if !bytes.is_empty() && deadline.is_none() {
+                        deadline = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                }
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(rustix::io::Errno::AGAIN) => {
+                    if deadline.is_none() {
+                        deadline = Some(Instant::now() + Duration::from_secs(5));
+                    }
                     let _ = ready(&stdout, PollFlags::POLLOUT)?;
                 }
                 Err(e) => return Err(e.into()),

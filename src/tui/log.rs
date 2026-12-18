@@ -1,11 +1,12 @@
 //! Conversation pane. Keep a print's source so that a new width can lay it out again. Ordinary frames only
 //! visit the visible rows. The worker appends prints while the input thread scrolls and searches them.
 
-use super::{paint, shown};
+use super::{paint, shown_cow};
 use crate::render::clean;
 use crate::rich::{cell_len, char_cells};
+use crate::util::clean_cow;
 use regex::Regex;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) type Layout = Box<dyn Fn(usize, bool) -> String + Send>;
@@ -43,7 +44,7 @@ struct Log {
     query: String,
     found: Option<Pos>,
     search_cache: Option<(u64, String, Vec<Pos>)>,
-    view_cache: Option<(u64, usize, usize, Vec<String>)>,
+    view_cache: Option<(u64, usize, usize, Arc<Vec<String>>)>,
     selection: Option<Selection>,
     pressed: Option<(Instant, Pos)>,
 }
@@ -58,13 +59,17 @@ impl Log {
         self.lines.len() - usize::from(self.lines.last().is_some_and(String::is_empty))
     }
 
-    fn append(&mut self, text: &str) {
+    fn append_lines(lines: &mut Vec<String>, text: &str) {
         let text = super::color::log(text);
         let mut parts = text.split('\n');
-        if let (Some(first), Some(last)) = (parts.next(), self.lines.last_mut()) {
+        if let (Some(first), Some(last)) = (parts.next(), lines.last_mut()) {
             last.push_str(first);
         }
-        self.lines.extend(parts.map(str::to_string));
+        lines.extend(parts.map(str::to_string));
+    }
+
+    fn append(&mut self, text: &str) {
+        Self::append_lines(&mut self.lines, text);
         self.bump();
     }
 
@@ -99,11 +104,13 @@ impl Log {
         self.lines.push(String::new());
         for i in from..self.blocks.len() {
             self.blocks[i].start = self.lines.len() - 1;
-            let text = match &self.blocks[i].source {
-                Source::Fixed(text) => text.clone(),
-                Source::Layout(draw) => draw(self.width, self.expanded),
-            };
-            self.append(&text);
+            match &self.blocks[i].source {
+                Source::Fixed(text) => Self::append_lines(&mut self.lines, text),
+                Source::Layout(draw) => {
+                    let text = draw(self.width, self.expanded);
+                    Self::append_lines(&mut self.lines, &text);
+                }
+            }
         }
         self.bump();
         if let Some((i, within)) = anchor.filter(|(i, _)| *i >= from) {
@@ -277,7 +284,7 @@ impl ScreenLog {
         }
     }
 
-    pub fn view(&self, height: usize) -> Vec<String> {
+    pub(super) fn view_shared(&self, height: usize) -> (u64, usize, Arc<Vec<String>>) {
         let mut log = self.lock();
         log.height = height;
         let count = log.count();
@@ -286,17 +293,29 @@ impl ScreenLog {
         log.top = end.saturating_sub(height);
         if let Some((ver, h, off, ref cached)) = log.view_cache {
             if ver == log.version && h == height && off == log.offset {
-                return cached.clone();
+                return (ver, off, Arc::clone(cached));
             }
         }
-        let mut rows: Vec<_> = (log.top..end).map(|n| log.decorate(n)).collect();
+        let search_styles = (!log.query.is_empty()).then(|| {
+            (
+                format!("\x1b[{}m", crate::theme::sgr("search.current").unwrap()),
+                format!("\x1b[{}m", crate::theme::sgr("search").unwrap()),
+            )
+        });
+        let styles = search_styles.as_ref().map(|(c, m)| (c.as_str(), m.as_str()));
+        let mut rows: Vec<_> = (log.top..end).map(|n| log.decorate(n, styles)).collect();
         if log.offset > 0 {
             if let Some(row) = rows.last_mut() {
                 *row = paint("2", &format!("  ↓ {} newer lines · scroll down, PgDn or End", log.offset));
             }
         }
-        log.view_cache = Some((log.version, height, log.offset, rows.clone()));
-        rows
+        let rows = Arc::new(rows);
+        log.view_cache = Some((log.version, height, log.offset, Arc::clone(&rows)));
+        (log.version, log.offset, rows)
+    }
+
+    pub fn view(&self, height: usize) -> Vec<String> {
+        (*self.view_shared(height).2).clone()
     }
 }
 
@@ -365,7 +384,31 @@ fn cells(text: &str, start: usize, end: usize) -> String {
         .collect()
 }
 
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first || b == first_upper) && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn hits(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_ascii() && !contains_ascii_icase(text.as_bytes(), query.as_bytes()) {
+        return vec![];
+    }
     let lower = text.to_lowercase();
     let mut last = 0;
     let mut col: usize = 0;
@@ -423,15 +466,13 @@ fn highlight(line: &str, ranges: &[(usize, usize, &str)]) -> String {
 }
 
 impl Log {
-    fn decorate(&self, n: usize) -> String {
-        let text = shown(&self.lines[n]);
+    fn decorate(&self, n: usize, search_styles: Option<(&str, &str)>) -> String {
+        let text = shown_cow(&self.lines[n]);
         let mut ranges = vec![];
-        let (current, matched);
-        if !self.query.is_empty() {
-            current = format!("\x1b[{}m", crate::theme::sgr("search.current").unwrap());
-            matched = format!("\x1b[{}m", crate::theme::sgr("search").unwrap());
-            for (a, b) in hits(&clean(&text), &self.query) {
-                let style = if self.found == Some((n, a)) { current.as_str() } else { matched.as_str() };
+        if let Some((current, matched)) = search_styles {
+            let plain = clean_cow(&text);
+            for (a, b) in hits(&plain, &self.query) {
+                let style = if self.found == Some((n, a)) { current } else { matched };
                 ranges.push((a, b, style));
             }
         }
@@ -443,7 +484,7 @@ impl Log {
             }
         }
         if ranges.is_empty() {
-            text
+            text.into_owned()
         } else {
             highlight(&text, &ranges)
         }
@@ -505,7 +546,9 @@ impl ScreenLog {
         if !cache_hit {
             let mut all = Vec::new();
             for (n, line) in log.lines.iter().enumerate() {
-                all.extend(hits(&clean(&shown(line)), &lower).into_iter().map(|(a, _)| (n, a)));
+                let vis = shown_cow(line);
+                let plain = clean_cow(&vis);
+                all.extend(hits(&plain, &lower).into_iter().map(|(a, _)| (n, a)));
             }
             log.search_cache = Some((log.version, lower, all));
         }

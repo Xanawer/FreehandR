@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const EVENTS: &[&str] = &["on_session_start", "pre_bash", "post_bash", "post_turn"];
@@ -50,49 +50,54 @@ fn execute(spec: Spec, body: &[u8], cwd: &Path, blocking: bool) -> io::Result<Op
     let mut stdin = tempfile::tempfile()?;
     stdin.write_all(body)?;
     stdin.rewind()?;
-    let stdout = tempfile::tempfile()?;
-    let stderr = tempfile::tempfile()?;
+    let (stdout_file, stderr_file) =
+        if blocking { (Some(tempfile::tempfile()?), Some(tempfile::tempfile()?)) } else { (None, None) };
     let mut command = Command::new("/bin/sh");
     if cwd.is_dir() {
         command.current_dir(cwd);
     }
-    let mut child = command
-        .arg("-c")
-        .arg(&spec.command)
-        .process_group(0)
-        .stdin(stdin)
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
+    command.arg("-c").arg(&spec.command).process_group(0).stdin(stdin);
+    if let (Some(out), Some(err)) = (&stdout_file, &stderr_file) {
+        command.stdout(out.try_clone()?).stderr(err.try_clone()?);
+    } else {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let mut child = command.spawn()?;
     let limit = Instant::now() + Duration::from_secs_f64(spec.timeout);
+    let mut poll = Duration::from_micros(250);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if Instant::now() >= limit {
+        let now = Instant::now();
+        if now >= limit {
             // Only the group created for this invocation is signalled. The leader has not been reaped.
             crate::platform::signal_group(&child, rustix::process::Signal::KILL);
             let _ = child.wait();
             return Ok(Some(format!("hook timed out after {}s", spec.timeout)));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(poll.min(limit - now));
+        poll = (poll * 2).min(Duration::from_millis(10));
     };
     if !blocking || status.success() {
         return Ok(None);
     }
     let code = status.code().unwrap_or_else(|| -status.signal().unwrap_or(1));
-    let msg = reason(stderr).or_else(|| reason(stdout)).unwrap_or_else(|| format!("hook exited with status {code}"));
+    let msg = stderr_file
+        .and_then(reason)
+        .or_else(|| stdout_file.and_then(reason))
+        .unwrap_or_else(|| format!("hook exited with status {code}"));
     Ok(Some(msg))
 }
 
-fn run(event: &str, dir: &Path, cwd: &Path, extra: Value) -> Option<String> {
-    let settings = session::load_settings();
+fn run_with(event: &str, dir: &Path, cwd: &Path, build_extra: impl FnOnce() -> Value) -> Option<String> {
+    let settings = session::load_settings_arc();
     let hooks = specs(settings.get("hooks")?.get(event)?);
     if hooks.is_empty() {
         return None;
     }
     let mut data = json!({"event":event,"session":dir.file_name()?.to_string_lossy(),"cwd":cwd.to_string_lossy()});
-    if let Value::Object(fields) = extra {
+    if let Value::Object(fields) = build_extra() {
         data.as_object_mut().unwrap().extend(fields)
     }
     let body = pyjson::to_string(&data, pyjson::UNICODE) + "\n";
@@ -117,22 +122,21 @@ pub fn workdir(dir: &Path) -> PathBuf {
 
 pub fn attach(agent: &mut Agent, cwd: &Path) {
     let (dir, work) = (agent.h.clone(), cwd.to_owned());
-    agent.pre_bash_hook = Some(Box::new(move |cmd| run("pre_bash", &dir, &work, json!({"command":cmd}))));
+    agent.pre_bash_hook = Some(Box::new(move |cmd| run_with("pre_bash", &dir, &work, || json!({"command":cmd}))));
     let (dir, work) = (agent.h.clone(), cwd.to_owned());
     agent.post_bash_hook = Some(Box::new(move |cmd, rc, secs| {
-        run(
+        run_with(
             "post_bash",
             &dir,
             &work,
-            json!({"command":cmd,"exit_code":rc,
-            "duration_s":util::float(util::round(secs,3))}),
+            || json!({"command":cmd,"exit_code":rc,"duration_s":util::float(util::round(secs,3))}),
         );
     }));
-    run("on_session_start", &agent.h, cwd, Value::Null);
+    run_with("on_session_start", &agent.h, cwd, || Value::Null);
 }
 
 pub fn post_turn(dir: &Path, cwd: &Path, status: &str, secs: f64) {
-    run("post_turn", dir, cwd, json!({"status":status,"elapsed_s":util::float(util::round(secs,1))}));
+    run_with("post_turn", dir, cwd, || json!({"status":status,"elapsed_s":util::float(util::round(secs,1))}));
 }
 
 #[cfg(test)]
