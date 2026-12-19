@@ -1848,7 +1848,11 @@ fn write_title(d: &Path, title: &str, automatic: bool) -> std::io::Result<bool> 
         return Ok(false);
     }
     data["title"] = json!(title);
-    util::write_json(&path, &data).map(|_| true)
+    let wrote = util::write_json(&path, &data).map(|_| true);
+    if wrote.as_ref().is_ok_and(|wrote| *wrote) {
+        crate::herdr::refresh_title(d);
+    }
+    wrote
 }
 
 pub fn clean_title(reply: &str) -> String {

@@ -162,8 +162,14 @@ pub fn run_interactive(cwd: &Path, args: &Cli, overrides: Map<String, Value>) ->
                 eprintln!("{problem}");
                 return 2;
             }
-            if session::trust(cwd).is_none() && ask_trust(cwd).is_none() {
-                return 0;
+            if session::trust(cwd).is_none() {
+                // Nothing runs until this is answered, so a Herdr pane shows a question rather than a blank screen.
+                crate::herdr::blocked("question", "Trust the files in this folder?");
+                let trusted = ask_trust(cwd);
+                crate::herdr::idle();
+                if trusted.is_none() {
+                    return 0;
+                }
             }
             match session::create(Some(cwd), true, &overrides, true) {
                 Ok(d) => d,
@@ -1193,8 +1199,11 @@ impl Live {
         tui::appearance::refresh();
         log.reflow(screen.size().0);
         repl.banner();
+        crate::herdr::begin(&repl.dir);
         if session::credentials_problem(&repl.agent.cfg).is_some() {
+            crate::herdr::blocked("auth", "Sign in to a model provider");
             repl.login();
+            crate::herdr::idle();
         }
         let input = repl.input();
         let mut live = Live {
@@ -1600,6 +1609,7 @@ impl Live {
             })
             .expect("a thread for the turn");
         self.turn = Some(Running { done, shared, was, t0: crate::util::now(), stopping: false });
+        crate::herdr::working();
     }
 
     /// A message typed while the model works: it gets it at its next step. A turn that has just given back what it
@@ -1649,6 +1659,7 @@ impl Live {
 
     fn finished(&mut self, ended: Turned) {
         self.turn = None;
+        crate::herdr::done();
         self.input.busy = false;
         self.input.queued.clear();
         self.input.activity.clear();
