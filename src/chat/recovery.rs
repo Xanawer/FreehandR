@@ -256,6 +256,7 @@ impl Chat {
             self.fresh = agent.items.is_empty();
             self.conv = Conversation::load(&agent.h);
             self.status = if self.fresh { String::new() } else { render::status_text(agent) };
+            self.context = ContextUse::of_agent(agent);
             self.give_back(review.draft);
         }
         Ok(if code { changes.len() } else { 0 })

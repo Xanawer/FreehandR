@@ -104,6 +104,7 @@ pub fn known_context_window(model: &str) -> Option<i64> {
         ("claude-fable-5-2", 1000000),
         ("claude-fable-5-1", 1000000),
         ("claude-fable-5", 1000000),
+        ("claude-opus-5-6", 1000000),
         ("claude-opus-5-5", 1000000),
         ("claude-opus-5", 1000000),
         ("claude-opus-4-8", 1000000),

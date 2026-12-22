@@ -93,6 +93,9 @@ impl Chat {
             changed = true;
             let kind = s(&event, "type");
             let state = &event["state"];
+            if let Some(now) = ContextUse::from_json(state).or_else(|| ContextUse::from_json(&event["usage"])) {
+                self.context = now;
+            }
             let now = util::now();
             match kind {
                 "hello" | "queue_changed" | "unqueued" => {
@@ -176,6 +179,7 @@ impl Chat {
                 self.cfg = chat.cfg;
                 self.title = chat.title;
                 self.status = chat.status;
+                self.context = chat.context;
                 self.conv = chat.conv;
                 self.question = chat.question;
             }

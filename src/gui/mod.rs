@@ -5,6 +5,7 @@
 
 mod activity;
 mod communication;
+mod context;
 mod copilot;
 mod details;
 mod find;
@@ -549,6 +550,7 @@ impl App {
                         }
                     }
                 }
+                Action::Context => self.drawer.select(details::Tab::Context),
                 Action::Model(m) => {
                     if m == self.chat().model() && self.chat().pending_model().is_none() {
                         continue;

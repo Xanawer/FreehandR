@@ -339,6 +339,8 @@ it local. Ctrl-D leaves an empty prompt.
 
 The terminal opens the model picker with the connection’s saved list when available. Otherwise it starts
 fetching the list in the background at launch. At 85% context usage the terminal displays a warning.
+In the native window and the browser, the ring beside the model's name shows how full the context is. It turns
+amber at 85% and red at 95%, and follows a running turn. Click it to see what fills the context.
 A turn lasting at least 30 seconds rings the bell. Set `"notify": "off"` in `config.json` to silence it or
 `"notify": "system"` for a macOS notification.
 

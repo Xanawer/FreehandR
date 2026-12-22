@@ -58,7 +58,15 @@ impl Conversation {
                 event["queue_id"] = q.entry["id"].clone();
             }
         }
-        if matches!(s(&event, "type"), "context_edit" | "compaction") {
+        let kind = s(&event, "type").to_owned();
+        let Inner { context, cfg, .. } = &mut *v;
+        if kind == "usage" {
+            context.observe(cfg, &kind, &event["meta"]);
+            event = json!({"type":kind,"usage":context.json()});
+        } else {
+            context.observe(cfg, &kind, &event);
+        }
+        if matches!(kind.as_str(), "context_edit" | "compaction") {
             event["state"] = self.state_of(&v);
         }
         self.emit(&mut v, event);

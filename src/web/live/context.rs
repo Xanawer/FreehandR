@@ -65,7 +65,7 @@ impl Conversation {
         let path = self.dir.join("transcript.json");
         let (tokens, window, rows) = {
             let v = self.inner.lock().unwrap();
-            let tokens = v.meta.get("last_context_tokens").and_then(Value::as_u64).unwrap_or_default();
+            let tokens = v.context.tokens;
             let window = v.cfg.get("context_window").cloned();
             let rows = v.session.as_ref().map(|session| session.agent.items.iter().map(item_summary).collect());
             (tokens, window, rows)
@@ -81,10 +81,8 @@ fn read_items(path: &Path) -> Vec<Value> {
 }
 
 #[cfg(feature = "gui")]
-pub(crate) fn saved_context(dir: &Path) -> Value {
-    let meta = util::read_json(&dir.join(".state/meta.json")).unwrap_or_default();
+pub(crate) fn saved_context(dir: &Path, tokens: u64) -> Value {
     let cfg = util::read_json(&dir.join("config.json")).unwrap_or_default();
-    let tokens = meta["last_context_tokens"].as_u64().unwrap_or_default();
     let path = dir.join("transcript.json");
     summarize(&path, read_items(&path), tokens, cfg.get("context_window").cloned())
 }

@@ -1885,6 +1885,11 @@ function showEvent(ev) {
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       endTool(addTool(ev.name, ev.args), ev);
       break;
+    case "usage":                                     // a request was answered: the context is this full now
+      if (view.replaying || !view.state) break;
+      view.state = { ...view.state, ...ev.usage };
+      drawContext();
+      break;
     case "compaction_start":
       closeBlocks();
       add(el("div", "note", "Compacting context…"));
@@ -2790,6 +2795,7 @@ function setState(state) {
   $("crumb").textContent = state ? (state.project === null ? "No project" : baseName(state.project || state.cwd)) : "";
   $("crumb").title = state?.cwd || "";
   drawModel();
+  drawContext();
   $("more").disabled = !state;
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
   if (!state) { setChanges(null); hint(); return; }
@@ -2962,6 +2968,112 @@ function drawModel() {
   // whose plan or key the open conversation uses (or a new one would), beside Settings where it is changed
   drawService(from.service || "");
   chip.hidden = !from.model;
+}
+
+// How full the model's context is, beside its name. It opens the context window: what fills it, and what the session
+// has used. Both follow a running turn. It warns where the terminal does, and again where hardly any room is left.
+const CONTEXT_HIGH = .85, CONTEXT_FULL = .95;
+const contextTone = (share) => share >= CONTEXT_FULL ? "full" : share >= CONTEXT_HIGH ? "high" : "";
+const contextAmount = (st) => st.context_window ? `${tokens(st.context_tokens)} of ${tokens(st.context_window)} tokens`
+  : `${tokens(st.context_tokens)} tokens`;
+let contextShown = "";                                // what the panel and the drawer were last asked to follow
+
+function drawContext() {
+  const st = view.state, chip = $("context");
+  chip.hidden = !st?.context_tokens;                  // before the first request there is nothing to measure
+  if (chip.hidden) { if (view.menuFrom === chip) closeMenus(); contextShown = ""; return; }
+  const share = st.context_share ?? null;
+  const label = share === null ? tokens(st.context_tokens) : `${Math.round(share * 100)}%`;
+  const ring = el("i", "context-ring");
+  ring.style.setProperty("--used", (share || 0) * 100);
+  chip.replaceChildren(...(share === null ? [] : [ring]), el("span", "", label));
+  chip.classList.remove("high", "full");
+  if (contextTone(share)) chip.classList.add(contextTone(share));
+  chip.title = `Context window: ${contextAmount(st)}`;
+  chip.setAttribute("aria-label", `Context window, ${label} used`);
+  const now = JSON.stringify([st.id, st.context_tokens, st.input_tokens, st.busy]);
+  if (now === contextShown) return;
+  contextShown = now;
+  document.querySelector(".pop.context")?._follow();
+  if (view.drawer === "context") followContext();
+}
+
+function openContext() {
+  const anchor = $("context");
+  if (toggleMenuClosed(anchor)) return;
+  closeMenus();
+  view.menuFrom = anchor;
+  anchor.setAttribute("aria-expanded", "true");
+  const pop = el("div", "pop context");
+  pop.tabIndex = -1;
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", "Context window");
+  const facts = el("div", "context-facts");
+  const look = el("button", "", "Look inside the model's context");
+  look.type = "button";
+  look.addEventListener("click", () => { closeMenus(); showContext(); });
+  pop.append(facts, look);
+  let sums = null, asking = false, again = false;
+  const draw = () => {
+    const st = view.state, share = st.context_share ?? null;
+    const line = (colour, name, value) => {
+      const row = el("div", "context-row"), dot = el("i");
+      dot.style.background = colour;
+      row.append(dot, el("span", "", name), el("span", "size", value));
+      return row;
+    };
+    const head = el("div", "context-head");
+    head.append(el("strong", "", "Context window"),
+      el("strong", contextTone(share), share === null ? "" : `${Math.round(share * 100)}%`));
+    const bar = el("div", "context-bar"), filled = el("div");
+    filled.style.width = `${(share ?? 1) * 100}%`;    // without a known window, what there is fills it
+    bar.append(filled);
+    const rows = [];
+    // The parts are estimates from the transcript, scaled to the count the service reported.
+    const total = sums ? Object.values(sums).reduce((n, i) => n + i, 0) : 0;
+    for (const [kind, [name, colour]] of Object.entries(KINDS)) {
+      if (!total || !sums[kind]) continue;
+      const part = el("i");
+      part.style.background = colour;
+      part.style.width = `${sums[kind] / total * 100}%`;
+      filled.append(part);
+      rows.push(line(colour, name, tokens(Math.round(sums[kind] / total * st.context_tokens))));
+    }
+    if (st.context_window) {
+      rows.push(line("var(--fill-strong)", "Free", tokens(Math.max(st.context_window - st.context_tokens, 0))));
+    } else rows.push(el("div", "context-session", "No window size is set for this conversation."));
+    const cached = st.input_tokens && st.cached_tokens
+      ? ` (${Math.round(st.cached_tokens / st.input_tokens * 100)}% cached)` : "";
+    facts.replaceChildren(head, el("div", "context-amount", contextAmount(st)), bar, ...rows, el("hr"),
+      el("div", "context-session", `Session in ${tokens(st.input_tokens)}${cached} · out ${tokens(st.output_tokens)}`
+        + (st.cost ? ` · ${st.cost}` : "")));
+  };
+  pop._follow = async () => {
+    draw();
+    if (asking) { again = true; return; }
+    asking = true;
+    const id = view.session;
+    try {
+      do {
+        again = false;
+        const data = await api(at("context"));
+        if (!pop.isConnected || view.session !== id) return;
+        sums = {};
+        for (const item of data.items) sums[item.kind] = (sums[item.kind] || 0) + item.tokens;
+        draw();
+      } while (again);
+    } catch { /* the counts stand without their parts */ } finally { asking = false; }
+  };
+  void pop._follow();
+  document.body.append(pop);
+  const box = anchor.getBoundingClientRect();
+  const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), innerWidth - pop.offsetWidth - 8);
+  pop.style.left = `${left}px`;
+  pop.style.bottom = `${innerHeight - box.top + 6}px`;   // held at its foot: it grows upwards as the parts arrive
+  pop.style.maxHeight = `${box.top - 14}px`;
+  growFrom(pop, box, left, false);
+  watchMenu(pop, anchor);
+  pop.focus({ preventScroll: true });
 }
 
 function hint() {
@@ -5630,12 +5742,7 @@ function pickRewind() {
 const KINDS = { user: ["You", "#3a78ff"], assistant: ["The model", "#7a4dff"], reasoning: ["Thinking", "#d43dd0"],
                 call: ["Commands", "#ff4d8d"], result: ["Output", "#ff8a2a"], note: ["Notes", "#9aa0a8"] };
 
-const showContext = guard(async () => {
-  if (!view.session) { toast("no session yet"); return; }
-  const load = sessionLoad;
-  const request = ++drawerRequest;
-  const data = await api(at("context"));
-  if (load !== sessionLoad || request !== drawerRequest) return;
+function contextBody(data) {
   const used = data.tokens || data.items.reduce((n, i) => n + i.tokens, 0);
   const lede = el("p", "lede", `${plural(data.items.length, "item")}, about ${tokens(used)} tokens`
     + (data.window ? ` of ${tokens(data.window)}. ` : ". ")
@@ -5675,10 +5782,34 @@ const showContext = guard(async () => {
                el("td", "prev", item.preview + (item.images ? `  [${plural(item.images, "image")}]` : "")));
     table.append(row);
   });
+  return [lede, strip, legend, table];
+}
+
+const showContext = guard(async () => {
+  if (!view.session) { toast("no session yet"); return; }
+  const load = sessionLoad;
+  const request = ++drawerRequest;
+  const data = await api(at("context"));
+  if (load !== sessionLoad || request !== drawerRequest) return;
   const path = el("button", "btn", "Copy the file's path");
   path.addEventListener("click", () => copy(data.path, "path copied"));
-  openDrawer("context", "The model's context", [path], [lede, strip, legend, table]);
+  openDrawer("context", "The model's context", [path], contextBody(data));
 });
+
+// The drawer follows a running turn, and stays where the person was reading. It takes no turn of its own among the
+// panels' requests: one the person just asked for still opens.
+let contextFollowing = 0;
+async function followContext() {
+  const load = sessionLoad, request = drawerRequest, mine = ++contextFollowing;
+  try {
+    const data = await api(at("context"));
+    if (load !== sessionLoad || request !== drawerRequest || mine !== contextFollowing) return;
+    if (view.drawer !== "context") return;
+    const box = $("drawer-body"), top = box.scrollTop;
+    box.replaceChildren(...contextBody(data));
+    box.scrollTop = top;
+  } catch { /* what is shown stays until the next request */ }
+}
 
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
@@ -6445,6 +6576,7 @@ for (const node of [log, $("drawer-body")]) node.addEventListener("click", (even
     restoreReading(reading);
   }
 });
+$("context").addEventListener("click", openContext);
 $("more").addEventListener("click", () => {
   if (!view.session || !view.state) return;
   const st = view.state;

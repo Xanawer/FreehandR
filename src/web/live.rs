@@ -12,7 +12,9 @@ use crate::background::suggestion::{journal_size, turn_id};
 use crate::control::Session;
 use crate::runtime::agent::Shared;
 use crate::{
-    models, pyjson, render, session,
+    models, pyjson,
+    render::{self, ContextUse},
+    session,
     snapshots::Snapshots,
     util::{self, s, FileLock, Obj},
 };
@@ -46,6 +48,8 @@ struct Inner {
     elsewhere: bool,
     cfg: Obj,
     meta: Obj,
+    /// How full the context is; unlike *meta*, it follows a running turn.
+    context: ContextUse,
     items: usize,
     since: f64,
     first: String,
@@ -120,6 +124,7 @@ impl Inner {
     fn refresh(&mut self, session: &Session) {
         self.cfg.clone_from(&session.agent.cfg);
         self.meta.clone_from(&session.agent.meta);
+        self.context = ContextUse::of_agent(&session.agent);
         self.items = session.agent.items.len();
         self.journal_size = journal_size(&session.agent.h);
         self.elsewhere = false;
@@ -242,6 +247,7 @@ impl Conversation {
         let inner = Inner {
             cfg: session.agent.cfg.clone(),
             meta: session.agent.meta.clone(),
+            context: ContextUse::of_agent(&session.agent),
             items: session.agent.items.len(),
             journal_size: journal_size(&dir),
             elsewhere: locked(&dir),
@@ -349,11 +355,13 @@ impl Conversation {
             "provider":key("provider"),"models_scope":models::scope(cfg),
             "connection":cfg.get("connection_id").and_then(Value::as_str).unwrap_or("current"),
             "service":sidebar::service(cfg,m.get("auth").and_then(Value::as_str).unwrap_or("")),
-            "account":account,"context_tokens":count("last_context_tokens"),"context_window":cfg.get("context_window"),
-            "context_share":render::footer_of(cfg,m).level,"cost":render::cost_of(m,false),
-            "model_calls":count("model_calls"),"since":busy.then_some(v.since),"steer":self.shared.steerable(cfg),
+            "account":account,"model_calls":count("model_calls"),"since":busy.then_some(v.since),
+            "steer":self.shared.steerable(cfg),
             "commands":count("bash_calls"),"items":v.items,"undo_off":self.snaps.disabled(),
             "queued":v.queued,"queued_messages":v.messages,"pending":v.pending});
+        if let (Some(state), Value::Object(used)) = (state.as_object_mut(), v.context.json()) {
+            state.extend(used);
+        }
         if elsewhere {
             state["since"] = json!(info.map(|i| i.asked))
         }
@@ -386,6 +394,8 @@ impl Conversation {
             v.suggestion = turn_id(&self.dir);
             v.refresh(&session);
             v.session = Some(session);
+        } else if let Ok(Value::Object(meta)) = util::read_json(&self.dir.join(".state/meta.json")) {
+            v.context = ContextUse::of(&v.cfg, &meta);
         }
         v.journal_size = size;
         v.elsewhere = now;
@@ -506,6 +516,7 @@ struct StateSnap {
     busy: bool,
     cfg: Obj,
     meta: Obj,
+    context: ContextUse,
     items: usize,
     since: f64,
     first: String,
@@ -524,6 +535,7 @@ impl StateSnap {
             busy: v.session.is_none(),
             cfg: v.cfg.clone(),
             meta: v.meta.clone(),
+            context: v.context.clone(),
             items: v.items,
             since: v.since,
             first: v.first.clone(),

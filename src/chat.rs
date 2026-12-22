@@ -14,7 +14,7 @@ pub use draft::{quote_path, Attachment, Draft, IMAGE_LIMIT};
 pub use recovery::{Rewind, RewindRequest, RewindReview, UndoReview};
 
 use crate::conversation::Conversation;
-use crate::render;
+use crate::render::{self, ContextUse};
 use crate::runtime::agent::{Agent, Shared, TurnError};
 use crate::runtime::providers::RESPONSES;
 use crate::session;
@@ -156,6 +156,8 @@ pub struct Chat {
     pub cfg: Map<String, Value>,
     /// "gpt-6.1-sol · high · context 1.0K/500.0K (0%) · …" after a turn.
     pub status: String,
+    /// How full the model's context is, kept current while a turn runs.
+    pub context: ContextUse,
     pub title: String,
     titling: crate::background::Titling,
     question: Option<suggestion::Question>,
@@ -199,6 +201,7 @@ impl Chat {
             conv: Conversation::default(),
             cfg: session::new_config(cwd, true, &overrides),
             status: String::new(),
+            context: ContextUse::default(),
             title: String::new(),
             question: None,
             options: Map::new(),
@@ -257,6 +260,7 @@ impl Chat {
             conv: Conversation::history(dir, working),
             cfg: agent.cfg.clone(),
             status,
+            context: ContextUse::of_agent(&agent),
             title,
             question: suggestion::Question::load(dir),
             options: Map::new(),
@@ -312,6 +316,7 @@ impl Chat {
         self.fresh = agent.items.is_empty();
         self.conv = Conversation::load(&agent.h);
         self.status = if self.fresh { String::new() } else { render::status_text(agent) };
+        self.context = ContextUse::of_agent(agent);
         if let Some(info) = session::info(&agent.h) {
             self.title = info.title;
         }
@@ -573,6 +578,7 @@ impl Chat {
                             self.conv.pictures.insert(self.conv.entries.len(), paths);
                         }
                     }
+                    self.context.observe(&self.cfg, &kind, &data);
                     self.conv.apply(&kind, &data, util::now());
                 }
                 Msg::Done(agent, result, asked, notify) => {
@@ -620,6 +626,7 @@ impl Chat {
                     self.queued.clear();
                     self.cfg = agent.cfg.clone();
                     self.status = render::status_text(&agent);
+                    self.context = ContextUse::of_agent(&agent);
                     self.agent = Some(*agent);
                     for (key, value) in std::mem::take(&mut self.options) {
                         if let Err(e) = self.set_communication(&key, value == true, true) {
@@ -723,6 +730,7 @@ impl Chat {
         }
         self.question = None;
         self.status = render::status_text(agent);
+        self.context = ContextUse::of_agent(agent);
         self.cfg = agent.cfg.clone();
         Ok(())
     }
