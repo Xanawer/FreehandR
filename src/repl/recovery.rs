@@ -127,7 +127,7 @@ impl Repl {
             Ok(lock) => lock,
             Err(e) => return self.report(&e.to_string(), "err"),
         };
-        self.agent.sync();
+        self.catch_up();
         if let Some(note) = self.snapshots.disabled() {
             return self.report(&note, "warn");
         }
@@ -186,8 +186,9 @@ impl Repl {
                 return None;
             }
         };
-        self.agent.sync();
+        self.catch_up();
         self.agent.load_transcript_if_edited("between turns");
+        self.all_shown(); // an edit made here has just been reported
         let shown: Vec<_> =
             export::timeline(&self.dir).into_iter().filter(|e| e["kind"] == "user" && e["queued"] != true).collect();
         if shown.is_empty() {
@@ -281,6 +282,7 @@ impl Repl {
                 ));
             }
             self.draw_conversation(false, false, true);
+            self.all_shown(); // the whole of it: the lock held now is this terminal's own
             if let Err(e) = saved {
                 self.report(&format!("Could not update the message index: {e}"), "err")
             }
