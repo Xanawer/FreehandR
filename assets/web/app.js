@@ -2202,7 +2202,8 @@ function renderMarkdown(node, text) {
   const tailText = src.slice(split > activeFrozenLen ? split : activeFrozenLen);
   const tailFrag = tailText ? parseFrag(tailText) : null;
 
-  for (const n of tailNodes) n.remove();
+  // A reused code block already sits in one of the new fragments: removing it here would drop it from the reply.
+  for (const n of tailNodes) if (n.parentNode === node) n.remove();
   if (newFrozenFrag) node.insertBefore(newFrozenFrag, tailEnd);
   if (tailFrag) node.insertBefore(tailFrag, tailEnd);
   for (const [block, sLeft] of restoredScrolls) {
