@@ -30,6 +30,7 @@ pub struct Choices {
     filter: String,
     filterable: bool,
     typed: Option<(String, String)>,
+    values: Vec<String>,
     actions: Vec<Key>,
     extra_keys: String,
 }
@@ -135,6 +136,7 @@ impl Choices {
             filter: String::new(),
             filterable: true,
             typed: None,
+            values: vec![],
             actions: vec![],
             extra_keys: String::new(),
         }
@@ -161,6 +163,14 @@ impl Choices {
         self
     }
 
+    /// What each row stands for when its label is only a readable name. Typing a value exactly selects its row
+    /// instead of offering the same text again as a free-text choice.
+    pub fn values(mut self, values: Vec<String>) -> Self {
+        self.values = values;
+        self.rebuild_visible();
+        self
+    }
+
     pub fn actions(mut self, keys: &[Key], hint: &str) -> Self {
         self.actions = keys.to_vec();
         self.extra_keys = hint.to_owned();
@@ -180,7 +190,9 @@ impl Choices {
             }
         }
         let q = self.filter.trim();
-        if self.typed.is_some() && !q.is_empty() && !self.rows.iter().any(|(label, _)| label == q) {
+        let listed = self.rows.iter().any(|(label, _)| label == q)
+            || self.visible_cache.iter().any(|&i| self.values.get(i).is_some_and(|v| v == q));
+        if self.typed.is_some() && !q.is_empty() && !listed {
             self.visible_cache.push(self.rows.len());
         }
         self.max_widths =
@@ -234,7 +246,11 @@ impl Choices {
         }
         if step == 0 {
             self.rebuild_visible();
-            if !self.visible_cache.contains(&self.at) {
+            let q = self.filter.trim();
+            let exact = self.visible_cache.iter().find(|&&i| self.values.get(i).is_some_and(|v| v == q));
+            if let Some(&i) = exact.filter(|_| !q.is_empty()) {
+                self.at = i;
+            } else if !self.visible_cache.contains(&self.at) {
                 self.at = self.visible_cache.first().copied().unwrap_or(0);
             }
         } else if !self.visible_cache.is_empty() {
@@ -525,6 +541,22 @@ mod tests {
         p.input(Key::Backspace);
         p.input(Key::PageUp);
         assert_eq!(p.input(Key::Enter), Some(Choice::Row(0)));
+    }
+
+    #[test]
+    fn typing_a_rows_exact_value_selects_it_instead_of_offering_free_text() {
+        let rows =
+            vec![("Opus 5.5 (high effort)".into(), "opus-5-5-high".into()), ("Opus 5.5".into(), "opus-5-5".into())];
+        let mut p =
+            Choices::new("Model", rows).values(vec!["opus-5-5-high".into(), "opus-5-5".into()]).typed("Use “{}”", "");
+        for c in "opus-5-5".chars() {
+            p.input(Key::Char(c));
+        }
+        assert_eq!(p.visible_cache, [0, 1]);
+        assert_eq!(p.input(Key::Enter), Some(Choice::Row(1)));
+        p.input(Key::Char('x'));
+        assert_eq!(p.visible_cache, [2]);
+        assert_eq!(p.input(Key::Enter), Some(Choice::Typed("opus-5-5x".into())));
     }
 
     #[test]
