@@ -1,5 +1,6 @@
 //! Exercise the desktop widgets across frames, including pointer travel between layers.
 use super::*;
+use crate::render;
 use egui::{pos2, vec2, Context, Event, FullOutput, Pos2, RawInput};
 
 fn context() -> Context {
@@ -860,4 +861,45 @@ fn ongoing_chat_search_asks_before_switching_and_keeps_the_draft() {
     assert_eq!(reopened.cfg["auth"], "opencode");
     assert!(reopened.cfg["api_key_env"].is_null());
     assert_eq!(settings, session::load_settings());
+}
+
+#[test]
+fn context_meter_opens_its_window_and_leads_to_the_transcript() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    let dir = session::create(None, true, &Default::default(), false).unwrap();
+    app.show_session(&dir);
+    let shown = |out: &FullOutput, label: &str| {
+        out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+    };
+    assert!(!shown(&catalog_frame(&ctx, &mut app, vec![]), "0%"), "nothing to measure before the first request");
+    let items = json!([{"role":"user","content":"the question"}, {"role":"assistant","content":"the answer"}]);
+    util::write_json(&dir.join("transcript.json"), &items).unwrap();
+    let cfg = json!({"context_window":100000}).as_object().unwrap().clone();
+    let meta = json!({"last_context_tokens":18000,"input_tokens":40000,"cached_tokens":10000,"output_tokens":2000,
+        "cost_usd":0.25});
+    app.open[app.current].chat.context = render::ContextUse::of(&cfg, meta.as_object().unwrap());
+    let chip = text(&catalog_frame(&ctx, &mut app, vec![]), "18%").center();
+    for pressed in [true, false] {
+        catalog_frame(&ctx, &mut app, pointer(chip, pressed));
+    }
+    let start = std::time::Instant::now();
+    let out = loop {
+        let out = catalog_frame(&ctx, &mut app, vec![]);
+        if shown(&out, "You") {
+            break out;
+        }
+        assert!(start.elapsed().as_secs() < 5, "the transcript was not read");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    for label in ["Context window", "18.0K of 100.0K tokens", "The model", "Free", "82.0K"] {
+        text(&out, label);
+    }
+    text(&out, "Session in 40.0K (25% cached) · out 2.0K · $0.25");
+    let look = text(&out, "Look inside the model's context").center();
+    for pressed in [true, false] {
+        catalog_frame(&ctx, &mut app, pointer(look, pressed));
+    }
+    assert!(app.drawer.open);
+    catalog_frame(&ctx, &mut app, vec![]);
+    assert!(!egui::Popup::is_any_open(&ctx));
 }

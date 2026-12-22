@@ -25,6 +25,8 @@ struct Query {
     tab: Tab,
     commit: Option<String>,
     file: Option<String>,
+    /// For the context: the tokens it holds, which move with every request of a running turn.
+    used: u64,
 }
 
 #[derive(Default)]
@@ -71,7 +73,7 @@ impl Query {
             Tab::Changes => {
                 changes(&Snapshots::new(&self.dir, &self.work), self.commit.as_deref(), self.file.as_deref())
             }
-            Tab::Context => Ok(Data { details: web::saved_context(&self.dir), ..Default::default() }),
+            Tab::Context => Ok(Data { details: web::saved_context(&self.dir, self.used), ..Default::default() }),
         }
     }
 }
@@ -125,9 +127,15 @@ impl Drawer {
                 self.reload = true;
             }
         }
+        let used = if self.tab == Tab::Context { chat.context.tokens } else { 0 };
         let unchanged = !self.reload
             && self.last.as_ref().is_some_and(|q| {
-                q.dir == *dir && q.work == work && q.tab == self.tab && q.commit == self.commit && q.file == self.file
+                q.dir == *dir
+                    && q.work == work
+                    && q.tab == self.tab
+                    && q.commit == self.commit
+                    && q.file == self.file
+                    && q.used == used
             });
         if !unchanged {
             let query = Query {
@@ -136,9 +144,13 @@ impl Drawer {
                 tab: self.tab,
                 commit: self.commit.clone(),
                 file: self.file.clone(),
+                used,
             };
             self.reload = false;
-            self.data = None;
+            // The context is followed as a turn runs: what is shown stays, and stays scrolled, until the new one.
+            if used == 0 || self.last.as_ref().is_none_or(|q| q.dir != query.dir || q.tab != query.tab) {
+                self.data = None;
+            }
             self.review = None;
             self.last = Some(query.clone());
             let (tx, rx) = mpsc::channel();
@@ -361,7 +373,7 @@ fn patch(ui: &mut Ui, data: &Data, choices: Choices<'_>, p: &Palette) {
         .show_viewport(ui, |ui, viewport| data.patch.show(ui, viewport, *choices.wrap, p));
 }
 
-const KINDS: [(&str, &str, [u8; 3]); 6] = [
+pub(super) const KINDS: [(&str, &str, [u8; 3]); 6] = [
     ("user", "You", [58, 120, 255]),
     ("assistant", "The model", [122, 77, 255]),
     ("reasoning", "Thinking", [212, 61, 208]),
@@ -370,7 +382,7 @@ const KINDS: [(&str, &str, [u8; 3]); 6] = [
     ("note", "Notes", [154, 160, 168]),
 ];
 
-fn kind(item: &Value) -> usize {
+pub(super) fn kind(item: &Value) -> usize {
     KINDS.iter().position(|(key, _, _)| item["kind"] == *key).unwrap_or(KINDS.len() - 1)
 }
 
@@ -572,7 +584,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(".state")).unwrap();
         let save = |name: &str, v: Value| util::write_json(&dir.path().join(name), &v).unwrap();
-        save(".state/meta.json", json!({"last_context_tokens":2048}));
         save("config.json", json!({"context_window":64000}));
         let items = json!([
             {"role":"user","content":[{"type":"input_text","text":"the question"},
@@ -583,7 +594,8 @@ mod tests {
             {"role":"assistant","content":"answer"},
             {"role":"user","content":"[harness] turn 1"}
         ]);
-        let q = Query { dir: dir.path().into(), work: dir.path().into(), tab: Tab::Context, commit: None, file: None };
+        let work: PathBuf = dir.path().into();
+        let q = Query { dir: work.clone(), work, tab: Tab::Context, commit: None, file: None, used: 2048 };
         save("transcript.json", items.clone());
         let first = q.read().unwrap().details;
         save("transcript.json", json!({"items":items}));

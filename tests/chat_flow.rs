@@ -104,6 +104,22 @@ fn a_message_runs_a_turn_and_the_session_is_created() {
 }
 
 #[test]
+fn the_context_meter_follows_a_running_turn_and_a_reopened_session() {
+    chat_home(test_home!());
+    let fake = serve(vec![responses_call("call_1", "sleep 1"), responses_text("done")]);
+    let (_work, mut chat) = new_chat(&fake);
+    assert_eq!((chat.context.tokens, chat.context.share()), (0, None));
+    chat.send("go", nothing()).unwrap();
+    wait_for_command(&mut chat);
+    assert!(chat.busy());
+    assert_eq!((chat.context.tokens, chat.context.input), (1000, 1000));
+    assert_eq!(chat.context.share(), Some(1000. / chat.context.window.unwrap() as f64));
+    wait(&mut chat);
+    assert_eq!((chat.context.tokens, chat.context.input, chat.context.output), (1000, 2000, 100));
+    assert_eq!(Chat::open(chat.dir.as_ref().unwrap()).unwrap().context, chat.context);
+}
+
+#[test]
 fn a_message_sent_while_the_model_works_is_delivered_to_it() {
     chat_home(test_home!());
     let fake = serve(vec![responses_call("c1", "sleep 1"), responses_text("Saw both.")]);

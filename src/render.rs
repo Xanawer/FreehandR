@@ -9,6 +9,8 @@ mod replay;
 pub(crate) use replay::replayed;
 mod status;
 mod thinking;
+mod usage;
+pub use usage::ContextUse;
 
 use crate::markdown;
 use crate::pyjson;

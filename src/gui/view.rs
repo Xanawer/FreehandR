@@ -1,9 +1,9 @@
 //! The conversation and the composer under it, as the Python page draws them (web/app.css: `.you`, `.turn`,
 //! `.step`, `.say`, `#composer`).
 
-use super::icons;
 use super::model_preferences::PickerPreferences;
 use super::theme::{self, Palette};
+use super::{context, icons};
 use super::{md, media};
 use crate::chat::Chat;
 use crate::conversation::{Entry, Step, Work};
@@ -34,6 +34,8 @@ pub enum Action {
     Effort(String),
     RefreshModels,
     OpenSettings,
+    /// Look inside the model's context, in the side panel.
+    Context,
     Fork(PathBuf, usize),
     Rewind(PathBuf, usize),
     /// A new conversation in this folder; None: in no folder.
@@ -943,6 +945,7 @@ pub fn composer(
                         }
                     }
                     model_chip(ui, chat, models, prefs, busy, actions, &p);
+                    context::meter(ui, chat, actions, &p);
                     if icon_button(ui, "attach", 17., 30., p.muted, "Attach files or images").clicked() {
                         actions.push(Action::Attach);
                     }

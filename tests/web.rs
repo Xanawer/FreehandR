@@ -1374,6 +1374,42 @@ fn a_cli_turn_cannot_reopen_a_previous_workbench_suggestion() {
 }
 
 #[test]
+fn a_running_turn_reports_how_full_the_context_is_after_every_request() {
+    let (ready, resume) = std::sync::mpsc::channel();
+    let hold = Reply::Raw(Box::new(move |sock| {
+        let _ = resume.recv_timeout(Duration::from_secs(6));
+        let Reply::Sse(data) = responses_text("done") else { unreachable!() };
+        let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{data}");
+    }));
+    let server = serve(vec![responses_call("id", "echo hi"), hold]);
+    let a = App::start(Some(&server));
+    let settings = a.home.join("config.json");
+    let mut config = util::read_json(&settings).unwrap();
+    config["context_window"] = json!(4000);
+    util::write_json(&settings, &config).unwrap();
+    let path = format!("/api/sessions/{}", a.create());
+    assert_eq!(a.get(&path)["state"]["context_tokens"], 0);
+    let response = a.req(&format!("{path}/events")).timeout(Duration::from_secs(10)).call().unwrap();
+    let mut events = BufReader::new(response.into_reader()).lines().filter_map(|line| {
+        let line = line.unwrap();
+        line.strip_prefix("data: ").map(|s| serde_json::from_str::<Value>(s).unwrap())
+    });
+    a.ok(&format!("{path}/message"), json!({"text":"go"}));
+    let first = events.find(|e| e["type"] == "usage").unwrap();
+    let want = json!({"context_tokens":1000,"context_window":4000,"context_share":0.25,"input_tokens":1000,
+        "cached_tokens":200,"output_tokens":50,"cost":first["usage"]["cost"]});
+    assert_eq!(first["usage"], want);
+    assert!(first["meta"].is_null(), "the session's own records stay in the service");
+    // the second request is held: the turn still runs, and a page opened now sees the same
+    let state = a.get(&path)["state"].clone();
+    assert_eq!((&state["busy"], &state["context_tokens"]), (&json!(true), &json!(1000)));
+    assert_eq!(a.get(&format!("{path}/context"))["tokens"], 1000);
+    ready.send(()).unwrap();
+    assert_eq!(events.find(|e| e["type"] == "usage").unwrap()["usage"]["input_tokens"], 2000);
+    assert_eq!(a.wait_idle(&path)["state"]["output_tokens"], 100);
+}
+
+#[test]
 fn phone_viewport_in_the_bundled_page() {
     let app = App::start(None);
     let page = app.client.get(&app.base).call().unwrap().into_string().unwrap();

@@ -226,7 +226,11 @@ pub(super) fn observer(dir: PathBuf, emit: Listener) -> Observer {
                 finished(data)
             }
             "compaction_start" => json!({"type":kind}),
-            "compaction" | "compaction_failed" => json!({"type":"compaction","note":render::compaction_note(data)}),
+            "compaction" | "compaction_failed" => {
+                json!({"type":"compaction","note":render::compaction_note(data),
+                    "tokens_after":data["estimated_tokens_after"]})
+            }
+            "usage" => json!({"type":kind,"used":data["last_context_tokens"],"meta":data}),
             "transcript_edit" => edit(data, data["when"] == "between turns"),
             "delivered" => {
                 let pictures = store_queued(&dir, data)

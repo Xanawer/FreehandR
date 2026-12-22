@@ -273,6 +273,8 @@
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高", "Persistent": "持续" });
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
   Object.assign(zh, {
+    "You": "你", "The model": "模型", "Thinking": "思考", "Commands": "命令", "Output": "输出", "Notes": "备注",
+    "Free": "剩余", "No window size is set for this conversation.": "此会话未设置上下文窗口大小。",
     "Context": "上下文", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",
     "Show the sidebar": "显示侧栏", "New conversation without a project": "新建不属于项目的会话",
     "Add a project": "添加项目", "Add a project: a folder to work in": "添加项目：选择一个工作文件夹",
@@ -510,6 +512,11 @@
     "View options and actions": "显示选项与操作", "Folder actions": "文件夹操作", "Filter this folder": "筛选当前文件夹",
   });
   patterns.push(
+    [/^Context window: (\S+) of (\S+) tokens$/, "上下文窗口：$1 / $2 Token"],
+    [/^Context window: (\S+) tokens$/, "上下文窗口：$1 Token"], [/^Context window, (\S+) used$/, "上下文窗口，已用 $1"],
+    [/^([\d.]+[KM]?) of ([\d.]+[KM]?) tokens$/, "$1 / $2 Token"], [/^([\d.]+[KM]?) tokens$/, "$1 Token"],
+    [/^Session in (\S+) \((\d+)% cached\) · out (.+)$/, "会话输入 $1（$2% 缓存）· 输出 $3"],
+    [/^Session in (\S+) · out (.+)$/, "会话输入 $1 · 输出 $2"],
     [/^(\d+)% left$/, "剩余 $1%"], [/^Resets in (.+)$/, "$1 后重置"], [/^(\d+)h limit$/, "$1 小时限额"],
     [/^(\d+)-day limit$/, "$1 天限额"], [/^Weekly limit$/, "每周限额"],
     [/^(.+) · Through your gateway$/, "$1 · 通过你的网关"],
