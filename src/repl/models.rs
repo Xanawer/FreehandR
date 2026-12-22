@@ -23,6 +23,32 @@ fn names(offered: &[&str]) -> String {
     format!("{before} or {last}")
 }
 
+/// A service's alias for a model at a fixed effort ends in the level, as in "claude-opus-5-5-high".
+const EFFORT_SUFFIXES: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// A model as people say it. The exact ID stays beside it in the picker, because the name leaves out the
+/// gateway prefix and the date that tell two entries apart.
+fn readable(id: &str) -> String {
+    let name = crate::modelicons::label(id);
+    if name.trim().is_empty() {
+        return id.to_owned();
+    }
+    let level = EFFORT_SUFFIXES.iter().find(|level| {
+        id.to_lowercase().ends_with(&format!("-{level}")) && name.to_lowercase().ends_with(&format!(" {level}"))
+    });
+    let base = level.and_then(|level| name.get(..name.len() - level.len() - 1));
+    match (base, level) {
+        (Some(base), Some(level)) => format!("{base} ({level} effort)"),
+        _ => name,
+    }
+}
+
+/// Rows for the full-screen model picker: a readable name, then the ID that `/model` takes and the session saves.
+fn picker_rows(models: &[String], current: &str) -> Vec<(String, String)> {
+    let detail = |m: &String| if m == current { format!("{m} · current") } else { m.clone() };
+    models.iter().map(|m| (readable(m), detail(m))).collect()
+}
+
 /// As in difflib, compare the longest matching block, then the unmatched pieces on either side.
 fn matched(a: &[char], b: &[char]) -> usize {
     if a.is_empty() || b.is_empty() {
@@ -207,19 +233,21 @@ impl Repl {
                 self.report("/model NAME switches to another model.", "dim");
                 return None;
             }
-            let rows = models
-                .iter()
-                .map(|m| (m.clone(), if m == &current { "current".into() } else { String::new() }))
-                .collect();
             let Some(log) = &self.log else {
+                // This picker returns the first column, so it must stay the exact ID.
+                let rows = models
+                    .iter()
+                    .map(|m| (m.clone(), if m == &current { "current".into() } else { String::new() }))
+                    .collect();
                 return tui::pick(&mut tui::Picker::new("Switch model", rows, &current)).ok().flatten();
             };
-            let heading = "Used for this session and new ones · type a name the list does not have to use it";
+            let heading = "Used for this session and new ones · type any ID, listed or not";
             let at = models.iter().position(|m| m == &current).unwrap_or(0);
-            let choice = Choices::new("Model", rows)
+            let choice = Choices::new("Model", picker_rows(&models, &current))
                 .initial(at)
                 .subtitle(heading)
-                .typed("Use “{}”", "a name the service did not list")
+                .values(models.clone())
+                .typed("Use “{}”", "an ID the service did not list")
                 .choose(log);
             return match choice {
                 Choice::Typed(name) => {
@@ -333,6 +361,33 @@ mod tests {
             assert_eq!(read_json(&path).unwrap(), config, "{change}");
             assert!(std::fs::read_to_string(&path).unwrap().is_ascii());
         }
+    }
+
+    #[test]
+    fn the_model_picker_shows_a_readable_name_beside_the_exact_id() {
+        let models: Vec<String> = [
+            "claude-opus-4-5-20251101",
+            "claude-opus-5-5",
+            "claude-opus-5-5-high",
+            "jz/claude-opus-5-5",
+            "o3-mini-high",
+        ]
+        .map(String::from)
+        .into();
+        let rows = picker_rows(&models, "claude-opus-5-5");
+        let pairs: Vec<_> = rows.iter().map(|(name, id)| (name.as_str(), id.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("Claude Opus 4.5", "claude-opus-4-5-20251101"),
+                ("Claude Opus 5.5", "claude-opus-5-5 · current"),
+                ("Claude Opus 5.5 (high effort)", "claude-opus-5-5-high"),
+                ("Claude Opus 5.5", "jz/claude-opus-5-5"),
+                ("o3-mini-high", "o3-mini-high"),
+            ]
+        );
+        assert_eq!(readable("gemini-4-hydrogen-tiered-xhigh"), "Gemini 4 Hydrogen Tiered (xhigh effort)");
+        assert_eq!(readable("gateway/"), "gateway/");
     }
 
     #[test]
