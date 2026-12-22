@@ -118,6 +118,36 @@ async function checkPage(short) {
   return failures;
 }
 
+// A reply is rendered again as each piece arrives, reusing earlier nodes. At every step it must match a fresh render.
+function checkStreaming() {
+  const code = "```python\ndef rows(text):\n    return text.splitlines()\n```\n\n";
+  const intro = "The parser drops the last row when a file has no trailing newline, so the final record is lost.\n\n";
+  const replies = {
+    "code then list": intro + code
+      + "1. Use `splitlines()`.\n2. Add a regression test.\n\n> Other files are unchanged.\n",
+    "two code blocks": intro + code + "Then run it:\n\n" + code.replace("python", "sh") + "Both pass.\n",
+    "code in a list": intro + "- First:\n\n  ```sh\n  cargo test\n  ```\n\n- Second.\n\nDone.\n",
+    "math in a list": intro + "1. First:\n\n   $$\n   x = 1\n   $$\n\n2. Second.\n\nDone.\n",
+  };
+  const shown = (node) => [...node.children].map((child) => child.outerHTML).join("\n");
+  const failures = [];
+  for (const [name, reply] of Object.entries(replies)) {
+    const live = document.body.appendChild(document.createElement("div"));
+    for (let end = 0; end < reply.length;) {
+      end = Math.min(end + 7, reply.length);
+      const fresh = document.createElement("div");
+      renderMarkdown(live, reply.slice(0, end));
+      renderMarkdown(fresh, reply.slice(0, end));
+      if (shown(live) !== shown(fresh)) {
+        failures.push(`streamed reply differs from a fresh render (${name}, ${end} of ${reply.length} characters)`);
+        break;
+      }
+    }
+    live.remove();
+  }
+  return failures;
+}
+
 async function run() {
   const binary = process.env.FREEHAND_BIN || path.resolve(__dirname, "../../target/debug/freehand");
   const home = path.join(temp, "home"), cwd = path.join(temp, "work");
@@ -159,8 +189,9 @@ async function run() {
       const problems = await page.executeJavaScript(`(${checkPage})(${height < 400})`);
       failures.push(...problems.map(problem => `${width}×${height}: ${problem}`));
     }
+    failures.push(...await page.executeJavaScript(`(${checkStreaming})()`));
     assert(!failures.length, failures.join("\n"));
-    console.log("Mobile layout checks passed");
+    console.log("Mobile layout and streamed reply checks passed");
   } finally {
     server.kill();
     await stopped;

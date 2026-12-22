@@ -1062,7 +1062,8 @@ function splitStableMarkdown(source) {
     const openFence = line.match(/^\s*(```+|~~~+)/);
     if (openFence) {
       fence = openFence[1];
-      inList = inQuote = inTable = false;
+      inList = inList && /^\s/.test(line);              // indented, it belongs to the list item
+      inQuote = inTable = false;
       pos = nextPos;
       continue;
     }
@@ -1071,7 +1072,8 @@ function splitStableMarkdown(source) {
       const close = bareMath ? `\\end{${bareMath[1]}}` : openMath[1] === "$$" ? "$$" : "\\]";
       const rest = bareMath ? line : line.slice(openMath.index + openMath[0].length);
       if (!rest.includes(close)) mathClose = close;
-      inList = inQuote = inTable = false;
+      inList = inList && /^\s/.test(line);
+      inQuote = inTable = false;
       pos = nextPos;
       continue;
     }
