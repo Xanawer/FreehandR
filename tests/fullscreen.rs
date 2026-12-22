@@ -1594,3 +1594,178 @@ fn login_asks_how_a_cloud_service_is_signed_in_to_and_saves_no_key_for_an_aws_pr
     assert!(!shown.contains("made-up-secret") && !config().to_string().contains("AKIDMADEUP"), "{shown}");
     assert!(!pty.freehand_home.join("auth.json").exists());
 }
+
+/// Another Freehand on the session *pty* has open: a real process, as a browser or a second terminal would be.
+fn other_window(pty: &Pty, message: &str) -> Child {
+    let id = pty.session_dir().file_name().unwrap().to_string_lossy().into_owned();
+    Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["--resume", &id, "-p", message])
+        .env_clear()
+        .current_dir(&pty.work)
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", pty.freehand_home.with_file_name("home"))
+        .env("FREEHAND_HOME", &pty.freehand_home)
+        .env("OPENAI_API_KEY", KEY)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// Quit, and return the conversation as it was left on the screen: each line once, unlike the frames drawn before.
+fn quit_and_read(pty: &mut Pty) -> String {
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+    plain(pty.raw().rsplit("\x1b[?1049l").next().unwrap())
+}
+
+/// Each of *texts* is in *shown* once, in this order.
+fn assert_once_in_order(shown: &str, texts: &[&str]) {
+    let at: Vec<_> = texts
+        .iter()
+        .map(|text| {
+            assert_eq!(shown.matches(text).count(), 1, "{text:?} once in:\n{shown}");
+            shown.find(text)
+        })
+        .collect();
+    assert!(at.is_sorted(), "{texts:?} in order in:\n{shown}");
+}
+
+#[test]
+fn a_turn_from_another_window_appears_once_while_idle_and_keeps_the_draft() {
+    let (theirs, release) = held("browser reply");
+    let fake = serve(vec![responses_text("terminal reply"), theirs, responses_text("last reply")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("from terminal\r");
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("!!echo local-only\r");
+    pty.wait_input("      local-only", "Ask anything"); // keys pressed while a command runs are not kept
+    pty.send("my draft");
+    pty.wait_for("› my draft", 1);
+    let mut other = other_window(&pty, "from browser");
+    wait_until(|| fake.requests.lock().unwrap().len() == 2, "the other window's request", &pty);
+    // a turn still running there is not drawn half done
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!plain(&pty.raw()).contains("from browser"), "{}", plain(&pty.raw()));
+    release.send(()).unwrap();
+    assert!(other.wait().unwrap().success());
+    pty.wait_for("browser reply", 1);
+    pty.send("\r"); // the draft is still in the input
+    pty.wait_for("last reply", 1);
+    pty.wait_input("last reply", "Ask anything");
+    // the terminal's own turn is not taken for another window's
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(last_user_text(&fake.requests.lock().unwrap()[2]), "my draft");
+    let shown = quit_and_read(&mut pty);
+    let turns = ["› from terminal", "terminal reply", "› from browser", "browser reply", "› my draft", "last reply"];
+    assert_once_in_order(&shown, &turns);
+    assert_once_in_order(&shown, &["Continued in another window"]);
+    assert!(shown.contains("local-only"), "what only this terminal showed stays: {shown}");
+}
+
+#[test]
+fn a_turn_from_another_window_comes_before_what_is_sent_or_shared_right_after_it() {
+    // on a pipe nothing is followed while idle, so only sending or sharing can catch up
+    for (line, kept, mark) in [
+        ("next question\r", "last reply", "last reply"),
+        ("!echo shared-text\r", "shared-text", "The model will see this output"),
+    ] {
+        let replies = ["terminal reply", "browser reply", "last reply"];
+        let fake = serve(replies.map(responses_text).into());
+        let mut pty = Pty::start_with(&fake.base, true);
+        wait_until(|| pty.termios().c_lflag & libc::ICANON == 0, "the input box", &pty);
+        let journal = pty.session_dir().join("log/journal.jsonl");
+        let saved = |text: &str| std::fs::read_to_string(&journal).is_ok_and(|rows| rows.contains(text));
+        let raw_again = |pty: &Pty| wait_until(|| pty.termios().c_lflag & libc::ICANON == 0, "the input box", pty);
+        pty.send("from terminal\r");
+        wait_until(|| saved("terminal reply"), "the terminal's turn", &pty);
+        std::thread::sleep(Duration::from_millis(500));
+        raw_again(&pty);
+        assert!(other_window(&pty, "from browser").wait().unwrap().success());
+        pty.send(line);
+        wait_until(|| saved(kept), kept, &pty);
+        std::thread::sleep(Duration::from_millis(500));
+        raw_again(&pty);
+        pty.send("/quit\r");
+        assert_eq!(pty.wait_exit(), 0);
+        let shown = plain(&pty.stdout());
+        let at = |text: &str| shown.rfind(text).unwrap_or_else(|| panic!("no {text:?} in:\n{shown}"));
+        assert_eq!(shown.matches("browser reply").count(), 1, "{shown}");
+        assert!(at("terminal reply") < at("from browser") && at("from browser") < at("browser reply"), "{shown}");
+        assert!(at("browser reply") < at(mark), "{shown}");
+    }
+}
+
+#[test]
+fn a_chat_started_in_another_window_is_not_started_again_here() {
+    let fake = serve(vec![responses_text("browser reply"), responses_text("terminal reply")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    assert!(other_window(&pty, "from browser").wait().unwrap().success());
+    pty.wait_for("browser reply", 1);
+    pty.send("from terminal\r");
+    pty.wait_for("terminal reply", 1);
+    pty.wait_input("terminal reply", "Ask anything");
+    // the context block goes with a session's first message only
+    assert_eq!(last_user_text(&fake.requests.lock().unwrap()[1]), "from terminal");
+    assert_once_in_order(&quit_and_read(&mut pty), &["› from browser", "browser reply", "› from terminal"]);
+}
+
+#[test]
+fn a_rewind_in_another_window_takes_its_messages_off_the_screen() {
+    let fake = serve(vec![responses_text("first reply"), responses_text("second reply")]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    for (message, reply) in [("one", "first reply"), ("two", "second reply")] {
+        pty.send(&format!("{message}\r"));
+        pty.wait_for(reply, 1);
+        pty.wait_input(reply, "Ask anything");
+    }
+    let row = freehand::pyjson::dumps(&json!({"kind": "rewind", "users": 1}));
+    freehand::util::append_line(&pty.session_dir().join("log/journal.jsonl"), &row).unwrap();
+    pty.wait_for("Changed in another window", 1);
+    let shown = quit_and_read(&mut pty);
+    assert_once_in_order(&shown, &["› one", "first reply"]);
+    assert!(!shown.contains("second reply"), "{shown}");
+}
+
+#[test]
+fn an_edit_shared_from_this_terminal_is_not_taken_for_another_window() {
+    let fake = serve(vec![responses_text("terminal reply")]);
+    let mut pty = Pty::start_env(&fake.base, false, &[], json!({}), &[("EDITOR", "sed -i.bak s/terminal/edited/")]);
+    pty.wait_for("Ask anything", 1);
+    pty.send("hello\r");
+    pty.wait_input("Worked for", "Ask anything");
+    pty.send("/context\r");
+    pty.wait_for("Your edits are sent", 1);
+    pty.send("!echo shared-text\r");
+    pty.wait_for("The model will see this output", 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    let shown = quit_and_read(&mut pty);
+    assert_once_in_order(&shown, &["terminal reply", "You edited the context", "The model will see this output"]);
+    assert!(!shown.contains("another window"), "{shown}");
+}
+
+#[test]
+fn a_terminal_opened_while_another_window_works_shows_the_finished_turn_once() {
+    let (theirs, release) = held("browser reply");
+    let fake = serve(vec![responses_text("terminal reply"), theirs]);
+    let mut pty = Pty::start(&fake.base);
+    pty.wait_for("Ask anything", 1);
+    pty.send("from terminal\r");
+    pty.wait_input("Worked for", "Ask anything");
+    let dir = pty.session_dir();
+    let id = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let mut other = other_window(&pty, "from browser");
+    wait_until(|| fake.requests.lock().unwrap().len() == 2, "the other window's request", &pty);
+    pty.send(&format!("/resume {id}\r"));
+    pty.wait_for("Resumed · ", 1);
+    release.send(()).unwrap();
+    assert!(other.wait().unwrap().success());
+    pty.wait_for("browser reply", 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    let shown = quit_and_read(&mut pty);
+    assert_once_in_order(&shown, &["› from terminal", "terminal reply", "› from browser", "browser reply"]);
+}

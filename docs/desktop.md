@@ -77,5 +77,5 @@ npm run smoke -- "../build/workbench/mac-arm64/Freehand Workbench.app/Contents/M
 To check the phone layout, run `cargo build --locked` from the checkout after editing the web assets.
 Then run `npm run test:mobile` in `desktop/` with its dependencies installed. This test loads the browser
 interface in Chromium with touch emulation. It checks phone layouts in portrait and landscape, including
-the reduced height above a keyboard. The test uses a temporary project and profile, needs a graphical
-session and makes no model calls.
+the reduced height above a keyboard. It also checks that a streamed reply matches a fresh render. The test
+uses a temporary project and profile, needs a graphical session and makes no model calls.

@@ -278,12 +278,14 @@ impl Repl {
 
     pub(super) fn set_model(&mut self, arg: &str) {
         if let Some(name) = self.model_choice(arg) {
+            self.catch_up_unless_running();
             let effort = self.effort().to_string();
             let previous = self.agent.provider.name();
             let had_items = !self.agent.items.is_empty();
             if let Err(e) = chat::switch_model(&mut self.agent, &self.dir, &name) {
                 return self.report(&e, "err");
             }
+            self.all_shown(); // changing the API takes up and reports an edit made with /context
             if had_items && previous != self.agent.provider.name() {
                 let api = providers::format_name(self.agent.provider.name());
                 self.report(

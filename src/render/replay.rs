@@ -1,18 +1,20 @@
 //! Feed a recorded turn through the same Markdown layout and command groups as a live one.
 use super::{compaction_note, duration, footer, seg, Agent, Renderer, PIPE};
-use crate::export::{self, OutputReader};
+use crate::export::OutputReader;
 use crate::util::{s, truthy};
 use serde_json::{json, Value};
+use std::path::Path;
 
 const REPLAY_STEPS: usize = 40;
 
+/// The entries of a session's timeline that the terminal shows.
+pub(crate) fn replayed(timeline: Vec<Value>) -> Vec<Value> {
+    timeline.into_iter().filter(|e| !matches!(s(e, "kind"), "step" | "shared" | "refusal")).collect()
+}
+
 impl Renderer {
     /// Return the number of entries hidden until the first Ctrl+O.
-    pub fn replay(&mut self, agent: &Agent, resumed: bool, every: bool) -> usize {
-        let entries: Vec<_> = export::timeline(&agent.h)
-            .into_iter()
-            .filter(|e| !matches!(s(e, "kind"), "step" | "shared" | "refusal"))
-            .collect();
+    pub fn replay(&mut self, agent: &Agent, entries: &[Value], resumed: bool, every: bool) -> usize {
         let mut hidden = if every { 0 } else { entries.len().saturating_sub(REPLAY_STEPS) };
         if hidden > 0 {
             self.notice(&format!("… {hidden} earlier steps · ctrl+o shows them (/export the whole session)"), "dim");
@@ -20,19 +22,7 @@ impl Renderer {
                 hidden += 1
             }
         }
-        let outputs = OutputReader::new(&agent.h);
-        let (mut started, mut last) = (None, None);
-        for e in &entries[hidden..] {
-            if e["kind"] == "user" && !truthy(e.get("queued")) {
-                self.receipt(started, last);
-                started = e["ts"].as_f64();
-            }
-            self.replay_one(&outputs, e);
-            last = e["ts"].as_f64().or_else(|| e["result"]["ts"].as_f64()).or(last);
-        }
-        self.receipt(started, last);
-        self.end_group();
-        self.attempt.clear();
+        self.replay_entries(&agent.h, &entries[hidden..]);
         if resumed {
             let foot = footer(agent);
             let mut text = format!("Resumed · {} model calls so far · {}", agent.meta["turn"], foot.model);
@@ -45,6 +35,23 @@ impl Renderer {
             self.notice(&text, "dim");
         }
         hidden
+    }
+
+    /// The turns of *entries*, below what is already there.
+    pub(crate) fn replay_entries(&mut self, dir: &Path, entries: &[Value]) {
+        let outputs = OutputReader::new(dir);
+        let (mut started, mut last) = (None, None);
+        for e in entries {
+            if e["kind"] == "user" && !truthy(e.get("queued")) {
+                self.receipt(started, last);
+                started = e["ts"].as_f64();
+            }
+            self.replay_one(&outputs, e);
+            last = e["ts"].as_f64().or_else(|| e["result"]["ts"].as_f64()).or(last);
+        }
+        self.receipt(started, last);
+        self.end_group();
+        self.attempt.clear();
     }
 
     fn receipt(&mut self, started: Option<f64>, last: Option<f64>) {

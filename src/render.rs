@@ -6,6 +6,7 @@
 mod commands;
 mod diff;
 mod replay;
+pub(crate) use replay::replayed;
 mod status;
 mod thinking;
 

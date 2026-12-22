@@ -139,7 +139,7 @@ impl Repl {
             Ok(lock) => lock,
             Err(e) => return self.report(&e.to_string(), "err"),
         };
-        self.agent.sync();
+        self.catch_up();
         if self.agent.items.is_empty() {
             return self.report("Nothing to fork yet: send a message first.", "dim");
         }
