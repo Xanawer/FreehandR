@@ -4,6 +4,7 @@
 //! files across the command line, terminal and window.
 
 mod clipboard;
+mod follow;
 mod mcp;
 mod models;
 mod recovery;
@@ -208,6 +209,7 @@ pub struct Repl {
     snap_warned: bool,
     titling: crate::background::Titling,
     hidden_steps: usize,
+    seen: follow::Seen,
     overrides: Map<String, Value>,
     renderer: Arc<Mutex<Renderer>>,
     /// The next message is the session's first: it carries the context block.
@@ -522,6 +524,7 @@ impl Repl {
             snap_warned: false,
             titling: Default::default(),
             hidden_steps: 0,
+            seen: Default::default(),
             overrides: Map::new(),
         })
     }
@@ -555,6 +558,8 @@ impl Repl {
     }
 
     fn draw_conversation(&mut self, resumed: bool, every: bool, redraw: bool) {
+        let size = crate::background::suggestion::journal_size(&self.dir);
+        let entries = render::replayed(crate::export::timeline(&self.dir));
         let width = crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
         let effort = self.agent.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("").to_string();
         let parts: Vec<String> = [self.agent.model(), effort].into_iter().filter(|p| !p.is_empty()).collect();
@@ -594,12 +599,15 @@ impl Repl {
         }
         // what comes next is set apart from the welcome, as in Python
         r.mark_printed();
-        self.hidden_steps = if self.agent.items.is_empty() { 0 } else { r.replay(&self.agent, resumed, every) };
+        self.hidden_steps =
+            if self.agent.items.is_empty() { 0 } else { r.replay(&self.agent, &entries, resumed, every) };
         if self.log.is_none() {
             if let Some(problem) = session::credentials_problem(&self.agent.cfg) {
                 r.notice(&problem, "warn");
             }
         }
+        drop(r);
+        self.drawn(size, &entries);
     }
 
     /// The session until the person leaves: on the full screen in a terminal, else with the input drawn in place
@@ -711,6 +719,7 @@ impl Repl {
     fn recover(&mut self) -> Vec<String> {
         self.queued.clear_poison();
         stopped_unexpectedly(&self.renderer, &self.stage, tui::take_panics());
+        self.all_shown();
         self.close_queue()
     }
 
@@ -729,6 +738,7 @@ impl Repl {
 
     fn send_message(&mut self, m: &Message, clear_cancel: bool) -> bool {
         let text = &m.text;
+        self.catch_up_unless_running();
         if self.agent.sync() {
             self.fresh = self.agent.items.is_empty();
         }
@@ -746,19 +756,29 @@ impl Repl {
         let parts = m.images.iter().filter_map(|b| crate::runtime::images::image_part(b)).collect();
         watch_interrupts(&self.agent.shared);
         let t0 = std::time::Instant::now();
+        let (mut seen, mut missed) = (None, false);
         let result = self.agent.submit_guarded(
             &body,
             parts,
             clear_cancel,
             Agent::interrupted_with_reply,
             |agent| {
+                // another window's turn ended between the look above and the lock
+                missed = !self.seen.is_current(&agent.h);
                 for bytes in &m.images {
                     store_image(&agent.h, bytes)?;
                 }
                 Checkpoint::begin(agent, self.snapshots.clone(), text)
             },
-            Checkpoint::finish,
+            |checkpoint, agent| {
+                Checkpoint::finish(checkpoint, agent);
+                // still under the session lock, so nothing another window does next is taken for shown
+                seen = Some(follow::Seen::all(&agent.h));
+            },
         );
+        if let Some(seen) = seen {
+            self.seen = if missed { follow::Seen::stale() } else { seen };
+        }
         if !self.snap_warned {
             if let Some(note) = self.snapshots.disabled() {
                 self.renderer.lock().unwrap().notice(&note, "warn");
@@ -830,12 +850,12 @@ impl Repl {
     }
 
     fn share_output(&mut self, shared: &str) {
+        self.catch_up_unless_running();
         match self.agent.add_user_context(shared) {
-            Ok(()) => self
-                .renderer
-                .lock()
-                .unwrap()
-                .info("The model will see this output with your next message (!! runs without sharing).", "dim"),
+            Ok(()) => {
+                self.all_shown(); // an edit made with /context is taken up and reported here
+                self.report("The model will see this output with your next message (!! runs without sharing).", "dim");
+            }
             Err(TurnError::SessionBusy(_)) => self.renderer.lock().unwrap().warn(
                 "The model is working on this session in another Freehand window or terminal; this output was not \
                 shared.",
@@ -935,7 +955,7 @@ impl Repl {
             Ok(lock) => lock,
             Err(e) => return self.report(&e.to_string(), "err"),
         };
-        self.agent.sync();
+        self.catch_up();
         let before = std::fs::read(&path).unwrap_or_default();
         let mut command = Command::new(&args[0]);
         command.args(&args[1..]).arg(&path);
@@ -1235,6 +1255,9 @@ impl Live {
             }
             self.sync_window();
             let playing = tick_stage(&self.stage, &self.renderer, tui::take_panics);
+            if let Some(repl) = self.repl.as_mut().filter(|_| !playing) {
+                repl.follow();
+            }
             let footer = {
                 let stage = self.stage.lock();
                 self.input.slam = stage.slam.clone();
@@ -1257,7 +1280,8 @@ impl Live {
             } else if self.repl.as_ref().is_some_and(|r| r.window_refresh.is_some()) {
                 Some(self.input.next_wake(now).map_or(IDLE, |w| w.min(IDLE)))
             } else {
-                self.input.next_wake(now)
+                // wake for what another window does with this session
+                Some(self.input.next_wake(now).map_or(follow::FOLLOW, |w| w.min(follow::FOLLOW)))
             };
             let Some(key) = screen.key(wait)? else { continue };
             // The worker can finish between drawing the frame and receiving a key. Handle it with
