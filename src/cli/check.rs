@@ -11,9 +11,9 @@ const TASK: &str = "This is a connectivity check of the Freehand harness. Call t
 #[derive(clap::Args, Debug)]
 pub struct Options {
     /// service preset, e.g. gemini or deepseek
-    #[arg(value_parser = clap::builder::PossibleValuesParser::new(KEY_SERVICES.iter().map(|s|s.0)))]
+    #[arg(value_parser = clap::builder::PossibleValuesParser::new(keyed_services().map(|(s, _)| s.name)))]
     service: Option<String>,
-    #[arg(long, value_parser = super::PROVIDER_CHOICES)]
+    #[arg(long, value_parser = super::provider_choices())]
     provider: Option<String>,
     #[arg(long)]
     api_base: Option<String>,
@@ -119,6 +119,10 @@ fn exercise(mut cfg: Obj) -> std::io::Result<(bool, Obj, Vec<Value>, Counts)> {
     Ok((ran, agent.meta, agent.items, counts))
 }
 
+fn signed(cfg: &Obj) -> bool {
+    cfg.get("auth").and_then(Value::as_str).and_then(Method::external).is_some()
+}
+
 pub(super) fn run(opts: Options, mut overrides: Obj) -> i32 {
     for (k, v) in [
         ("model", opts.model),
@@ -131,9 +135,28 @@ pub(super) fn run(opts: Options, mut overrides: Obj) -> i32 {
         }
     }
     let requested = overrides.get("model").and_then(Value::as_str).map(str::to_owned);
+    let mut settings = session::load_settings();
     if let Some(svc) = opts.service.as_deref().and_then(session::service) {
+        let mut own = session::reaches_another(&settings, svc);
+        // a service set up with a cloud account or a key command has no key to look for
+        if !["provider", "api_base", "api_key_env"].iter().any(|k| overrides.contains_key(*k)) {
+            let saved = session::one_off_settings(svc, &settings).unwrap_or_default();
+            if signed(&saved) {
+                own = true;
+                for (k, v) in saved {
+                    overrides.entry(k).or_insert(v);
+                }
+            }
+        }
+        if own {
+            for key in session::connection_settings() {
+                settings.remove(key);
+            }
+            settings.remove("active_connection");
+        }
         overrides.entry("provider").or_insert(json!(svc.provider));
-        for (k, v) in [("api_key_env", svc.api_key_env), ("model", svc.model)] {
+        let key = svc.api_key_env.filter(|_| !signed(&overrides));
+        for (k, v) in [("api_key_env", key), ("model", svc.model)] {
             if let Some(val) = v {
                 overrides.entry(k).or_insert(json!(val));
             }
@@ -151,9 +174,10 @@ pub(super) fn run(opts: Options, mut overrides: Obj) -> i32 {
             _ => {}
         }
     }
-    let mut cfg = session::new_config(&std::env::current_dir().unwrap_or_default(), false, &overrides);
+    let mut cfg =
+        session::config_from_settings(&std::env::current_dir().unwrap_or_default(), false, &overrides, &settings);
     let get = |key: &str| cfg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-    let (name, base, env) = (get("provider"), get("api_base"), get("api_key_env"));
+    let (name, base) = (get("provider"), get("api_base"));
     let store = auth::Store::default();
     let plan = matches!(get("auth").as_str(), "auto" | "chatgpt")
         && name == RESPONSES
@@ -199,13 +223,7 @@ pub(super) fn run(opts: Options, mut overrides: Obj) -> i32 {
         }
         println!("Freehand {RUST_VERSION} check: {name} at {}", util::clean(&base));
         let mut model = get("model");
-        let list = if OAuth::selected(&cfg).ok().flatten().is_some() || cliproxy::active(&cfg) {
-            crate::models::list(&cfg).map(|names| names.into_iter().map(|m| (m, String::new(), None)).collect())
-        } else {
-            let token = if name == COPILOT || get("auth") == "none" { None } else { providers::api_key(&env) };
-            fetch_models(&name, token.as_deref().unwrap_or_default(), &base)
-        };
-        match list {
+        match crate::models::rows(&cfg, true).map_err(|e| e.message) {
             Ok(models) => {
                 if model.is_empty() {
                     model = models.first().map(|(m, _, _)| m.clone()).unwrap_or_default();

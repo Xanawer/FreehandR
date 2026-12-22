@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     mcp, pyjson,
-    runtime::{agent, compaction, providers},
+    runtime::{agent, auth::method::Method, compaction, providers},
 };
 use std::io::Write;
 const FIELDS: &[&str] = &[
@@ -11,6 +11,7 @@ const FIELDS: &[&str] = &[
     "api_base",
     "api_key_env",
     "auth",
+    "auth_source",
     "reasoning_effort",
     "gateway",
     "request_extra",
@@ -80,9 +81,16 @@ pub(super) fn validate(values: &Obj) -> Result<()> {
             "gateway" => gateway(v)?,
             "provider" => require(PROVIDERS.contains(&text), "Unknown provider.")?,
             "auth" => require(
-                matches!(text, "auto" | "chatgpt" | "api_key" | "google" | "none")
+                matches!(text, "auto" | "chatgpt" | "api_key" | "bearer" | "google" | "none")
+                    || Method::external(text).is_some()
                     || auth::oauth::OAuth::from_id(text).is_some(),
                 "Unknown authentication method.",
+            )?,
+            "auth_source" => require(
+                (1..=1000).contains(&text.chars().count())
+                    && !text.starts_with('-')
+                    && !text.chars().any(char::is_control),
+                "auth_source is the AWS profile, the Microsoft Entra tenant or the key command: one line.",
             )?,
             "api_key_env" => require(variable(text), "Choose the environment variable containing the API key.")?,
             "service_tier" => require(
@@ -138,6 +146,28 @@ pub(super) fn validate(values: &Obj) -> Result<()> {
     Ok(())
 }
 
+/// A sign-in of another tool goes only where it belongs. The page may keep a connection that runs a command, but
+/// neither set the command nor point its key at another address: a web request must not choose what runs here.
+pub(super) fn signing(cfg: &mut Obj, before: Option<&Obj>) -> Result<()> {
+    let Some(method) = cfg.get("auth").and_then(Value::as_str).and_then(Method::external) else {
+        cfg.remove("auth_source");
+        return Ok(());
+    };
+    require(!util::truthy(cfg.get("gateway")), "A cloud sign-in or a key command cannot be used with a gateway.")?;
+    if let Some(e) = method.address_problem(cfg) {
+        return Err(problem(400, &e));
+    }
+    cfg.remove("api_key_env"); // it would only be a second, unused way to pay
+    let route = |cfg: &Obj| {
+        let (provider, base, _, mode, _) = session::identity(cfg);
+        (provider, base, mode)
+    };
+    require(
+        method != Method::Command || before.is_some_and(|old| route(old) == route(cfg)),
+        "Set a key command in a terminal: `freehand login SERVICE --key-command CMD`.",
+    )
+}
+
 pub(super) fn get() -> Result<Value> {
     let mut values = session::read_settings().map_err(Error::refused)?;
     values.retain(|k, _| FIELDS.contains(&k.as_str()));
@@ -155,6 +185,10 @@ pub(super) fn save(data: &Value) -> Result<Value> {
     validate(values)?;
     let _lock = session::settings_lock()?;
     let mut cfg = session::read_settings().map_err(Error::refused)?;
+    let before = cfg.clone();
+    if values.get("auth").is_some_and(|v| Some(v) != before.get("auth")) {
+        cfg.remove("auth_source"); // one sign-in's profile is not the next one's
+    }
     for (k, v) in values {
         if v.is_null() {
             cfg.remove(k);
@@ -163,6 +197,7 @@ pub(super) fn save(data: &Value) -> Result<Value> {
         }
     }
     auth::oauth::OAuth::selected(&cfg).map_err(|e| Error::bad(&e.to_string()))?;
+    signing(&mut cfg, Some(&before))?;
     session::sync_connection(&mut cfg);
     session::write_settings(&cfg)?;
     Ok(json!({"ok":true}))

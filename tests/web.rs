@@ -1457,6 +1457,63 @@ echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","emai
 }
 
 #[test]
+fn the_page_can_choose_a_cloud_sign_in_but_never_the_command_that_prints_a_key() {
+    let a = App::start(None);
+    let (overview, path) = ("/api/workbench/connections", "/api/workbench/connection");
+    let v = a.get(overview);
+    let preset = v["presets"].as_array().unwrap().iter().find(|v| v["id"] == "bedrock").unwrap();
+    assert_eq!(preset["sign_in"]["auth"], "aws");
+    let mut profile = json!({"name":"Cloud","config":preset["config"]});
+    profile["config"]["auth"] = json!("aws");
+    profile["config"]["auth_source"] = json!("prod");
+    let id = a.ok(path, profile.clone())["id"].clone();
+    let saved =
+        |id: &Value| a.get(overview)["items"].as_array().unwrap().iter().find(|p| p["id"] == *id).unwrap().clone();
+    let config = saved(&id)["config"].clone();
+    assert_eq!((&config["auth"], &config["auth_source"]), (&json!("aws"), &json!("prod")));
+    assert!(config["api_key_env"].is_null());
+    assert_eq!(saved(&id)["credential"]["label"], "AWS profile prod");
+    for (key, value) in [
+        ("api_base", json!("https://proxy.example/anthropic")),
+        ("auth_source", json!("--endpoint-url=https://proxy.example")),
+        ("auth_source", json!("two\nlines")),
+        ("gateway", json!({"api_base":"https://proxy.example/v1"})),
+        ("auth", json!("command")),
+    ] {
+        let mut bad = profile.clone();
+        bad["config"][key] = value;
+        assert_eq!(a.post(path, bad).0, 400, "{key}");
+    }
+    profile["key"] = json!("not-a-key");
+    assert_eq!(a.post(path, profile).0, 400);
+
+    // A connection made in a terminal can be edited, but what it runs and who gets the key stay as they are.
+    let command = json!({"provider":"anthropic","api_base":"https://gateway.example","auth":"command",
+        "auth_source":"vault read","model":"claude-opus-5-5"});
+    let file = a.home.join("config.json");
+    let mut settings = util::read_json(&file).unwrap();
+    settings["connections"]["vault"] = json!({"name":"Vault","config":command});
+    util::write_json(&file, &settings).unwrap();
+    let mut edit = json!({"id":"vault","name":"Vault","config":command});
+    edit["config"]["model"] = json!("claude-sonnet-5-5");
+    a.ok(path, edit.clone());
+    for (key, value) in
+        [("api_base", "https://proxy.example"), ("auth_source", "touch pwned"), ("provider", "openai-chat")]
+    {
+        let mut bad = edit.clone();
+        bad["config"][key] = json!(value);
+        assert_eq!(a.post(path, bad).0, 400, "{key}");
+    }
+    let advanced = |values: Value| a.post("/api/workbench/advanced", json!({ "values": values })).0;
+    assert_eq!(advanced(json!({"auth":"command","auth_source":"touch pwned"})), 400);
+    // nor can another sign-in's profile become the command
+    a.ok(path, json!({"id":id,"operation":"activate"}));
+    assert_eq!(advanced(json!({"auth":"command"})), 400);
+    assert_eq!(advanced(json!({"auth":"api_key"})), 200);
+    assert!(util::read_json(&file).unwrap()["auth_source"].is_null());
+}
+
+#[test]
 fn oauth_presets_are_separate_from_keys_and_never_expose_tokens() {
     let a = App::start(None);
     let overview = "/api/workbench/connections";

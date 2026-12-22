@@ -346,7 +346,7 @@ mod tests {
             config["title"] = json!("edited café");
             write_json_ascii(&path, &config).unwrap();
             let reply = if change == "offline" {
-                Err(models::DiscoveryError { code: "network", message: "offline".into() })
+                Err(models::DiscoveryError { code: "network", message: "offline".into(), status: None })
             } else {
                 Ok(vec!["gpt-6.1-sol".into()])
             };

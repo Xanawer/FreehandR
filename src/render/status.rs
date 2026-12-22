@@ -1,7 +1,7 @@
 //! The status command needs just a snapshot of the counters, including while the worker owns the session.
 use super::{clean, cost_of, plan_of, rich, seg, Renderer};
-use crate::cli::KEY_SERVICES;
-use crate::runtime::{agent, auth, providers};
+use crate::runtime::{agent, auth, auth::method::Method, providers};
+use crate::services::keyed_services;
 use crate::util::{self, commas, truthy};
 use crate::{session, tui};
 use serde_json::{Map, Value};
@@ -36,11 +36,14 @@ fn credentials(cfg: &Object, meta: &Object) -> Vec<String> {
             found.push(format!("CLIProxy {source} (in use)"));
         }
     }
+    if let Some(signed) = Method::of(cfg).ok().and_then(|m| m.external_label(cfg)) {
+        found.push(format!("{signed} (in use)"));
+    }
     let saved = store.api_keys();
-    let names: BTreeSet<_> =
-        KEY_SERVICES.iter().map(|service| service.3).chain(saved.keys().map(String::as_str)).collect();
+    let key = matches!(Method::of(cfg), Ok(Method::Key { .. })) && !plan;
+    let names: BTreeSet<_> = keyed_services().map(|(_, env)| env).chain(saved.keys().map(String::as_str)).collect();
     for name in names {
-        let used = if get(cfg, "api_key_env") == name && !plan { " (in use)" } else { "" };
+        let used = if get(cfg, "api_key_env") == name && key { " (in use)" } else { "" };
         if std::env::var_os(name).is_some_and(|s| !s.is_empty()) {
             found.push(format!("{name} in the environment{used}"));
         } else if saved.contains_key(name) {

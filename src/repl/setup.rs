@@ -1,7 +1,8 @@
 //! Interactive sign-in uses the same credential store and service presets as the command line.
 use super::Repl;
-use crate::cli::{self, KEY_SERVICES};
+use crate::cli;
 use crate::runtime::{auth, auth::oauth::OAuth, copilot};
+use crate::services::keyed_services;
 use crate::session;
 use crate::tui::{self, Choices, ScreenLog};
 use crate::util;
@@ -11,6 +12,13 @@ use std::time::Duration;
 
 fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
     rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+/// What signs a service's requests: a pasted key, or the "auth" setting and what it reads from.
+enum Signed {
+    Key,
+    By(&'static str, Option<String>),
+    Cancelled,
 }
 
 impl Repl {
@@ -69,7 +77,10 @@ impl Repl {
             ("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
             ("Paste an OpenAI API key", "kept in auth.json, never shown"),
             ("Paste an Anthropic API key", "for Claude models; kept the same way"),
-            ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
+            (
+                "Another service: OpenRouter, Bedrock, Azure…",
+                "its API key or cloud account; or a gateway or local server",
+            ),
             ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
             ("Use CLIProxy for new sessions", "check the local model pool using its client key"),
             ("Continue with Codex", "OpenAI OAuth; use for new sessions"),
@@ -84,7 +95,8 @@ impl Repl {
             .pick(&log);
         let result = match pick {
             Some(0) => self.login_chatgpt(&log),
-            Some(i @ (1 | 2)) => self.login_service(&log, KEY_SERVICES[i - 1].0, false),
+            Some(1) => self.login_service(&log, "openai", false),
+            Some(2) => self.login_service(&log, "anthropic", false),
             Some(3) => self.other_service(&log),
             Some(4) => self.login_copilot(&log),
             Some(5) => cli::login_proxy(true).map(|msg| self.report(&msg, "ok")),
@@ -110,7 +122,7 @@ impl Repl {
         rows.push(("A gateway or a local server".into(), "LiteLLM, Ollama, vLLM: how to set one up".into()));
         let Some(i) = Choices::new("Which service?", rows)
             .subtitle(
-                "Its API key (for Vertex AI, the project) is asked \
+                "Its API key or cloud account is asked \
             for next; a key is kept in auth.json.",
             )
             .pick(log)
@@ -304,6 +316,80 @@ impl Repl {
             }
             return Ok(());
         }
+        let mut saved = match self.other_sign_in(log, svc)? {
+            Signed::Cancelled => return Ok(()),
+            Signed::By(mode, source) => {
+                let (places, model) = (places.clone(), model.clone());
+                let done = tui::wait(log, "Checking the sign-in", move |_, _| {
+                    cli::save_signed(svc, (mode, source.as_deref()), default, &places, model.as_deref())
+                });
+                let Some(done) = done else { return Ok(()) };
+                done?
+            }
+            Signed::Key => {
+                let Some(saved) = self.ask_key(log, svc, default, &places, model.as_deref())? else { return Ok(()) };
+                saved
+            }
+        };
+        self.report(&saved.said.remove(0), "ok");
+        for line in saved.said {
+            self.report(&line, "dim");
+        }
+        if saved.other {
+            let question = format!("Use {label} for new sessions?");
+            let rows = vec![
+                ("Yes".into(), format!("new sessions use {label} and its models")),
+                ("No".into(), "keep the provider you have".into()),
+            ];
+            if Choices::new(&question, rows).fixed().pick(log) == Some(0) {
+                session::set_default_provider(svc.provider, &saved.settings)?;
+                self.report(&format!("New sessions use {label}."), "dim");
+            }
+        }
+        Ok(())
+    }
+
+    /// For a service that also takes a cloud account: which one signs its requests.
+    fn other_sign_in(&self, log: &ScreenLog, svc: &'static session::Service) -> Result<Signed, String> {
+        let Some(mode) = svc.sign_in else { return Ok(Signed::Key) };
+        let account = match mode {
+            "aws" => ("AWS sign-in", "a profile of the AWS CLI: SSO, a role or access keys"),
+            _ => ("Microsoft Entra sign-in", "the account of the Azure CLI, or an app in the environment"),
+        };
+        let rows = pairs(&[
+            account,
+            ("API key", "paste it; kept in auth.json"),
+            ("Key from a command", "a password manager or a company sign-in prints it when it is needed"),
+        ]);
+        let title = format!("How are requests to {} signed?", svc.label);
+        match Choices::new(&title, rows).fixed().pick(log) {
+            // Credentials in the environment are no profile, and naming one would pass them over.
+            Some(0) if mode == "aws" && std::env::var_os("AWS_ACCESS_KEY_ID").is_none() => {
+                let offered = std::env::var("AWS_PROFILE").unwrap_or_else(|_| "default".into());
+                let detail = "As `aws configure list-profiles` shows it.";
+                let profile = tui::ask(log, "AWS profile", detail, &offered, false);
+                Ok(profile.map_or(Signed::Cancelled, |p| Signed::By(mode, Some(p))))
+            }
+            Some(0) => Ok(Signed::By(mode, None)),
+            Some(1) => Ok(Signed::Key),
+            Some(2) => {
+                let detail = "It runs in a shell and prints only the key, like: op read op://work/bedrock/key";
+                let command = tui::ask(log, "Command that prints the key", detail, "", false);
+                Ok(command.map_or(Signed::Cancelled, |c| Signed::By("command", Some(c))))
+            }
+            _ => Ok(Signed::Cancelled),
+        }
+    }
+
+    fn ask_key(
+        &self,
+        log: &ScreenLog,
+        svc: &session::Service,
+        default: bool,
+        places: &[(String, String)],
+        model: Option<&str>,
+    ) -> Result<Option<cli::Saved>, String> {
+        let label = svc.label;
         let env = svc.api_key_env.ok_or("This service has no key variable.")?;
         let path = auth::Store::default().path;
         let title = format!("{label} API key");
@@ -313,31 +399,15 @@ impl Repl {
         );
         let Some(key) = tui::ask(log, &title, &detail, "", true) else {
             self.report("No key given; nothing was saved.", "dim");
-            return Ok(());
+            return Ok(None);
         };
-        let (said, other) =
-            cli::save_key(label, Some(svc.provider), env, &key, default, name, &places, model.as_deref())?;
+        let mut saved = cli::save_key(svc, &key, default, places, model)?;
         drop(key);
-        self.report(&format!("{label} API key saved in {}.", path.display()), "ok");
-        for line in &said[1..] {
-            self.report(line, "dim");
-        }
+        saved.said[0] = format!("{label} API key saved in {}.", path.display());
         if std::env::var_os(env).is_some() {
-            self.report(&format!("{env} is set in the environment and comes first."), "dim");
+            saved.said.push(format!("{env} is set in the environment and comes first."));
         }
-        if other {
-            let question = format!("Use {label} for new sessions?");
-            let rows = vec![
-                ("Yes".into(), format!("new sessions use {label} and its models")),
-                ("No".into(), "keep the provider you have".into()),
-            ];
-            if Choices::new(&question, rows).fixed().pick(log) == Some(0) {
-                let extra = session::service_settings(name, &places, model.as_deref())?;
-                session::set_default_provider(svc.provider, &extra)?;
-                self.report(&format!("New sessions use {label}."), "dim");
-            }
-        }
-        Ok(())
+        Ok(Some(saved))
     }
 
     fn adopt_credentials(&mut self) -> bool {
@@ -392,10 +462,9 @@ impl Repl {
         let mut names = store.api_keys().into_iter().map(|p| p.0).collect::<Vec<_>>();
         names.sort();
         for name in names {
-            let label = KEY_SERVICES
-                .iter()
-                .find(|s| s.3 == name)
-                .map_or_else(|| format!("API key {name}"), |s| format!("{} API key", s.1));
+            let label = keyed_services()
+                .find(|(_, env)| *env == name)
+                .map_or_else(|| format!("API key {name}"), |(s, _)| format!("{} API key", s.label));
             found.push((Saved::Key(name.clone()), label, format!("saved as {name}")));
         }
         if found.is_empty() {

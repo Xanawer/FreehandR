@@ -101,7 +101,7 @@ impl ModelPreferences {
                 // corresponding service, and always keep the exact ID for selection and the tooltip.
                 let base = cfg.get("api_base").and_then(Value::as_str).unwrap_or("").trim_end_matches('/');
                 let mut labels = HashMap::new();
-                if base == crate::runtime::auth::oauth::OPENCODE_BASE || base == session::ABLITERATION_BASE {
+                if base == crate::runtime::auth::oauth::OPENCODE_BASE || base == crate::services::ABLITERATION_BASE {
                     for model in &models {
                         let label = metadata.get("models").and_then(|m| m[model]["display_name"].as_str());
                         if let Some(label) = label.filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) {

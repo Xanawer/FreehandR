@@ -224,6 +224,8 @@
   // where Models is: a connection open, adding one, or one's advanced settings; forgotten when Settings opens
   const oauthServices = ["codex", "claude", "claude-code", "opencode"];
   const subscriptions = ["chatgpt", ...oauthServices];
+  // another tool on this computer holds the credential; there is no key to paste here
+  const externalSignIns = ["aws", "azure", "command"];
   const modelsView = {};
   let settingsHost = null, settingsKey = "";
   // A page of the settings window, drawn into *host*; open() of the same page later draws it there again.
@@ -1505,7 +1507,8 @@
       const signs = (p) => p.config.provider === "copilot" || subscriptions.includes(p.config.auth)
         || (serviceOf(p)?.id === "chatgpt");
       const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
-        : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
+        : signs(p) || p.config.auth === "google" || externalSignIns.includes(p.config.auth)
+          ? ["warn", tr("Needs you to sign in", "需要登录")]
           : ["warn", tr("Needs an API key", "需要 API 密钥")];
       const save = async (p, change, key = null) => {
         await post("connection", { id: p.id, name: p.name, config: { ...p.config, ...change }, key });
@@ -1647,6 +1650,11 @@
               "用你的 ChatGPT 订阅登录后即可使用。"), button(tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => signIn(() => request("connections").then((d) => { data = d; if (active(body)) draw(); })), "ink"));
           }
+          if (externalSignIns.includes(p.config.auth)) return sub(p.credential?.label || p.config.auth,
+            p.credential?.problem || (p.config.auth === "command"
+              ? tr("Your command prints the key when a request needs one. Change it in config.json.",
+                "请求需要密钥时由你的命令输出。可在 config.json 中修改。")
+              : tr("Requests are signed with the account on this computer.", "请求使用本机上的账户签名。")));
           // Vertex AI: Google's own tools keep the sign-in; there is no key to paste here
           if (p.config.auth === "google") return sub(tr("Google Cloud sign-in", "Google Cloud 登录"),
             p.credential?.ready ? tr("Found on this computer.", "已在本机找到。")
@@ -1956,6 +1964,7 @@
         const rows = [];
         const config = { ...preset.config };
         const fieldsOf = {};
+        let keyHeader = "api_key";
         const named = textBox(name, "text", tr("e.g. Work gateway", "例如：工作网关"));
         named.setAttribute("aria-label", tr("Name", "名称"));
         if (preset.id === "custom") {
@@ -1967,10 +1976,18 @@
           const speaks = seg([["openai-chat", tr("OpenAI compatible", "OpenAI 兼容")], ["anthropic", "Anthropic"]],
             config.provider, (v) => {
               config.provider = v;
+              sent.hidden = v !== "anthropic";
               speaks.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.value === v));
             });
           speaks.querySelectorAll("button").forEach((b, i) => { b.dataset.value = ["openai-chat", "anthropic"][i]; });
-          rows.push(card(tr("Speaks", "接口类型"), "", speaks));
+          // the Anthropic API has a key header of its own, which some gateways do not read
+          const header = select([["api_key", "x-api-key"], ["bearer", "Authorization: Bearer"]], "api_key",
+            (v) => { keyHeader = v; });
+          header.setAttribute("aria-label", tr("Key header", "密钥请求头"));
+          const sent = card(tr("Key header", "密钥请求头"), tr("How the service expects the key.",
+            "服务接收密钥的方式。"), header);
+          sent.hidden = config.provider !== "anthropic";
+          rows.push(card(tr("Speaks", "接口类型"), "", speaks), sent);
         } else if (config.auth === "none") {
           fieldsOf.api_base = textBox(config.api_base || "", "url", "http://localhost…");
           fieldsOf.api_base.setAttribute("aria-label", tr("Address", "地址"));
@@ -2009,9 +2026,32 @@
         } else if (config.auth === "api_key") {
           const known = data.items.find((p) => p.config.api_key_env && p.config.api_key_env === config.api_key_env
             && p.credential?.ready);
-          rows.push(card(tr("API key", "API 密钥"), known ? tr("Already on this computer; leave empty to use it.",
+          const keyCard = card(tr("API key", "API 密钥"), known ? tr("Already on this computer; leave empty to use it.",
             "本机已有这个服务的密钥，留空即可使用。") : tr(`From your ${name || "service"} account.`,
-            `在你的 ${name || "服务"} 账户中获取。`), key));
+            `在你的 ${name || "服务"} 账户中获取。`), key);
+          if (preset.sign_in) {
+            // the cloud's own account instead of a key: nothing is pasted or saved here
+            const aws = preset.sign_in.auth === "aws";
+            const title = aws ? tr("AWS sign-in", "AWS 登录") : tr("Microsoft Entra sign-in", "Microsoft Entra 登录");
+            const source = textBox("", "text", aws ? "default" : tr("The Azure CLI's", "Azure CLI 的默认租户"));
+            const asks = aws ? tr("AWS profile", "AWS 配置文件") : tr("Tenant ID", "租户 ID");
+            source.setAttribute("aria-label", asks);
+            const sourceCard = card(asks, preset.sign_in.problem || (aws
+              ? tr("Optional. SSO, roles and access keys all work.", "可选。支持 SSO、角色和访问密钥。")
+              : tr("Optional. Uses the account of `az login`.", "可选。使用 `az login` 的账户。")), source);
+            const choose = (mode) => {
+              config.auth = mode;
+              keyCard.hidden = mode !== "api_key";
+              sourceCard.hidden = mode === "api_key";
+              if (mode !== "api_key") key.value = "";
+            };
+            const method = select([["api_key", tr("API key", "API 密钥")], [preset.sign_in.auth, title]], "api_key", choose);
+            method.setAttribute("aria-label", tr("Sign requests with", "请求签名方式"));
+            fieldsOf.auth_source = source;
+            rows.push(card(tr("Sign requests with", "请求签名方式"), "", method), sourceCard);
+            choose("api_key");
+          }
+          rows.push(keyCard);
         }
         // Vertex AI: no key; requests are signed with the Google Cloud sign-in Google's own tools keep
         if (config.auth === "google") rows.push(card(tr("Google Cloud sign-in", "Google Cloud 登录"),
@@ -2027,6 +2067,7 @@
         };
         const create = async () => {
           for (const [k, node] of Object.entries(fieldsOf)) config[k] = node.value.trim() || config[k] || null;
+          if (config.auth === "api_key") delete config.auth_source;
           if (places.length) {
             let address = preset.address;
             for (const { place, spec, title, box } of places) {
@@ -2043,7 +2084,8 @@
           }
           if (preset.id === "custom" && !config.api_base) throw new Error(tr("Enter the service's address.",
             "请填写服务地址。"));
-          if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
+          if (preset.id === "custom") config.auth = !key.value.trim() ? "none"
+            : config.provider === "anthropic" ? keyHeader : "api_key";
           // a connection to this service that never worked (a new install's own) is finished, not doubled
           const unfinished = preset.id !== "custom" && data.items.find((p) => serviceOf(p)?.id === preset.id
             && !p.credential?.ready);
@@ -2331,6 +2373,10 @@
         ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["codex", "Codex OAuth"], ["claude", "Claude OAuth"],
         ["claude-code", "Claude Code OAuth"], ["opencode", "OpenCode Go"],
         ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
+        ["bearer", tr("API key as a bearer token", "API 密钥（Bearer 令牌）")],
+        ["aws", tr("AWS sign-in", "AWS 登录")], ["azure", tr("Microsoft Entra sign-in", "Microsoft Entra 登录")],
+        // only a terminal can set the command, so it is listed where there is one
+        ...(values.auth === "command" ? [["command", tr("Key from a command", "由命令输出密钥")]] : []),
         ["none", tr("No authentication", "无需认证")]],
       values.auth || "auto");
       authentication.setAttribute("aria-label", "Authentication");
@@ -2412,6 +2458,20 @@
         "优先读取环境变量，其次读取已保存的凭据。自定义服务请使用独立变量名，避免误用其他服务的密钥。"),
         "CUSTOM_API_KEY"),
       ];
+      const sourceCard = entry("auth_source", tr("Profile or tenant", "配置文件或租户"), tr(
+        "Optional: the AWS profile or the Microsoft Entra tenant to sign in with.",
+        "可选：登录所用的 AWS 配置文件或 Microsoft Entra 租户。"), "default");
+      connection.splice(3, 0, sourceCard);
+      let signedBy = authentication.value;
+      const showSource = () => {
+        // one sign-in's profile is not the next one's
+        if (authentication.value !== signedBy) fields.auth_source.value = "";
+        signedBy = authentication.value;
+        sourceCard.hidden = !externalSignIns.includes(signedBy);
+        fields.auth_source.readOnly = signedBy === "command";
+      };
+      authentication.addEventListener("change", showSource);
+      showSource();
       const keyState = { environment: tr("From the environment variable", "来自环境变量"),
         "client-key": "~/.config/cliproxyapi/client-key",
         saved: tr("Saved on this computer. Paste a new one to replace it.", "已保存在本机。粘贴新密钥即可替换。") };
@@ -2565,7 +2625,7 @@
       modelOptions.append(addOverride);
       for (const [id, config] of Object.entries(values.model_options || {})) addModel(id, config);
       const connectionState = () => JSON.stringify([provider.value, authentication.value, fields.api_base.value,
-        fields.api_key_env.value, fields.gateway.value, key.value, removeKey]);
+        fields.auth_source.value, fields.api_key_env.value, fields.gateway.value, key.value, removeKey]);
       let savedConnection = connectionState(), saving = false;
       const choices = select([["", tr("Choose a model…", "选择模型…")]], "", (picked) => {
         if (picked) {
@@ -2581,7 +2641,8 @@
       const checkCard = profile?.id ? connectionCheckCard(profile.id, view.session,
         () => !saving && connectionState() === savedConnection) : null;
       const forgetChoices = () => { available.remove(); checkCard?.updateCheck(); };
-      for (const node of [provider, authentication, fields.api_base, fields.api_key_env, fields.gateway, key]) {
+      for (const node of [provider, authentication, fields.api_base, fields.auth_source, fields.api_key_env,
+        fields.gateway, key]) {
         node.addEventListener("input", forgetChoices);
         node.addEventListener("change", forgetChoices);
       }
@@ -2663,8 +2724,8 @@
           throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
             "请使用大写密钥变量名，例如 CUSTOM_API_KEY。"));
         }
-        if (oauthServices.includes(next.auth) && (key.value || removeKey)) {
-          throw new Error(tr("Clear the API key change before switching to OAuth.", "请先清除密钥更改，再切换到 OAuth。"));
+        if ([...oauthServices, ...externalSignIns].includes(next.auth) && (key.value || removeKey)) {
+          throw new Error(tr("Clear the API key change before switching to a sign-in.", "请先清除密钥更改，再切换到登录方式。"));
         }
         if (authentication.value === "chatgpt" && (next.provider !== "openai-responses" || next.gateway
             || next.api_base && next.api_base.replace(/\/+$/, "") !== "https://api.openai.com/v1")) {
@@ -2717,7 +2778,8 @@
       const forNew = profile && !profile.id ? [card(tr("Use for new conversations", "用于新会话"), "",
         toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations", "用于新会话")))] : [];
       const showKey = () => {
-        keyCard.hidden = provider.value === "copilot" || oauthServices.includes(authentication.value)
+        keyCard.hidden = provider.value === "copilot"
+          || [...oauthServices, ...externalSignIns].includes(authentication.value)
           || (Boolean(profile) && ["chatgpt", "none"].includes(authentication.value));
       };
       authentication.addEventListener("change", showKey);

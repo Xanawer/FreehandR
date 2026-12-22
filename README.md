@@ -173,6 +173,69 @@ from other apps. These connections use the provider's own endpoint, never a gate
 Access depends on your account and the provider's OAuth permissions. `freehand logout codex` and
 `freehand logout claude` remove the local sign-in. To revoke access, use the provider's account settings.
 
+### AWS, Azure and Google accounts
+
+Amazon Bedrock, Azure OpenAI, Claude in Microsoft Foundry and Vertex AI can use the account you already have
+instead of an API key:
+
+```sh
+freehand login bedrock --auth aws                 # the environment's AWS credentials, or the default profile
+freehand login bedrock --profile work --region eu-west-1
+freehand login azure --auth azure --resource NAME --deployment NAME
+freehand login azure-claude --tenant TENANT --resource NAME --deployment NAME
+freehand login vertex --project PROJECT           # Google Application Default Credentials
+freehand --provider bedrock                       # use a saved service for one session
+```
+
+- **AWS**: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` if set, otherwise the AWS CLI, which also covers SSO,
+  assumed roles and `credential_process`. Freehand signs a short-term Bedrock token with them on your computer.
+  `bedrock-openai` is Bedrock's OpenAI-compatible API.
+- **Azure**: an app registration if `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` (or
+  `AZURE_FEDERATED_TOKEN_FILE`) are set, otherwise the Azure CLI after `az login`.
+
+`login` checks that it can get a credential before it saves anything, not that the account may use the model:
+`freehand check --provider bedrock` sends a small live request for that. Freehand saves only the profile or tenant
+name, never a cloud credential, and sends the token only to that cloud's own addresses. It never picks a cloud account by itself: you
+choose it here, in `/login`, or in Workbench under **Settings → Models**. An API key still works for Bedrock and
+Azure: leave out `--auth`.
+
+### Password managers and gateways
+
+`--key-command` runs a shell command for the key when one is needed, so that the key is never saved:
+
+```sh
+freehand login openai --key-command 'op read op://work/openai/key'
+freehand login anthropic --key-command 'vault kv get -field=key secret/anthropic' --default
+```
+
+The command prints the key and nothing else. Its answer is kept in memory for five minutes, and the command runs
+again if the service refuses the key. Only the terminal and `config.json` can set or change a command, not Workbench.
+
+For a gateway, name its address and how it takes its key in `~/.freehand/config.json`:
+
+```json
+{
+ "provider": "anthropic",
+ "api_base": "https://gateway.example.com",
+ "auth": "bearer",
+ "api_key_env": "GATEWAY_KEY"
+}
+```
+
+Save the key with `freehand login --key-env GATEWAY_KEY`, or set the variable. These are the values of `auth`:
+
+| `auth` | What signs a request |
+| --- | --- |
+| `auto` (default) | ChatGPT sign-in where it applies, otherwise the API key |
+| `chatgpt` | the ChatGPT sign-in only |
+| `api_key` | an API key only, in the header the API expects |
+| `bearer` | an API key as `Authorization: Bearer`, for Anthropic-style gateways that take only that |
+| `command` | the key that the shell command in `auth_source` prints |
+| `aws` | an AWS account; `auth_source` names the profile |
+| `azure` | a Microsoft Entra account; `auth_source` names the tenant |
+| `google` | Google Application Default Credentials |
+| `none` | nothing, for a local server |
+
 ### Abliteration AI
 
 Add an **Abliteration AI** API key in Settings or use the terminal. The preset uses
@@ -336,6 +399,7 @@ Keep the loopback service link private. Anyone with access to it can run command
 ```sh
 freehand models
 freehand --provider anthropic --model MODEL
+freehand --provider openrouter --model MODEL     # or gemini, deepseek, bedrock, azure, ...
 freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --api-key-env OPENROUTER_API_KEY --model MODEL
 freehand mcp add NAME -- COMMAND ARG
 freehand mcp list

@@ -112,7 +112,7 @@ fn current(cfg: &Obj) -> Option<&'static str> {
     if provider == providers::RESPONSES && base == providers::defaults(&provider).0.trim_end_matches('/') {
         return Some(if agent::plan_signs(cfg) { "chatgpt" } else { "openai" });
     }
-    session::service_of(&provider, &base).map(|s| s.name)
+    crate::services::service_of(&provider, &base).map(|s| s.name)
 }
 
 fn builtin(service: &str) -> Result<(&'static str, Obj)> {
