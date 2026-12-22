@@ -145,7 +145,7 @@ Live account sign-in, subscription limits and billing remain untested.
 | `src/freehand/runtime/wsclient.py`, `providers.py` | [WebSocket transport](src/runtime/wsclient.rs), [connection and proxy](src/runtime/wsclient/connect.rs), [loopback tests](tests/steering.rs) |
 | `src/freehand/runtime/copilot.py`, `copilot_bridge.py` | [SDK transport](src/runtime/copilot.rs), [embedded adapter](assets/copilot_bridge.py), [desktop sign-in](src/gui/copilot.rs) |
 | `src/freehand/runtime/compaction.py` | [src/runtime/compaction.rs](src/runtime/compaction.rs) |
-| `src/freehand/runtime/auth.py` | [sign-in and credentials](src/runtime/auth.rs), [Google ADC](src/runtime/auth/google.rs) |
+| `src/freehand/runtime/auth.py` | [sign-in and credentials](src/runtime/auth.rs), [Google ADC](src/runtime/auth/google.rs), [which credential signs a request](src/runtime/auth/method.rs) |
 | `src/freehand/runtime/calltrace.py` | [src/runtime/calltrace.rs](src/runtime/calltrace.rs) |
 | `src/freehand/runtime/progress.py` | [src/runtime/progress.rs](src/runtime/progress.rs) |
 | `src/freehand/runtime/shellenv.py` | [src/runtime/shellenv.rs](src/runtime/shellenv.rs) |
@@ -197,6 +197,8 @@ Live account sign-in, subscription limits and billing remain untested.
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | GitHub Copilot | [Setup and sign-in](docs/copilot.md). The optional official Python SDK runs out of process. The Rust loop owns Bash, cancellation, the editable history and call trace. |
 | Vertex AI and Vertex AI Claude | [Application Default Credentials](src/runtime/auth/google.rs) uses Google’s Rust SDK for refresh. `login vertex` and `login vertex-claude` save the project and route only. The existing Google sign-in stays outside Freehand. |
+| AWS and Microsoft Entra accounts, key commands, bearer keys | Not in Python. The `auth` values `aws`, `azure`, `command` and `bearer` and the optional key `auth_source` (a profile, a tenant or a command) exist only here; Python sends no credential with a session or connection that uses them. `config.json` files without them are unchanged. [Sign-ins of other tools](src/runtime/auth/external.rs) run the AWS or Azure CLI or the command and keep the result in memory only. |
+| Service names | [One table](src/services.rs) lists the services for every interface. `--provider` takes any of them with an address of its own by name; OpenAI and Anthropic keep the names of their APIs (`openai-responses`, `anthropic`). Saving a service's key also keeps a connection for it. |
 | Headless mode `-p` and `--json` (schema 1) | The activity line and final status use the terminal palette on stderr. Auto checks OSC 11 once with terminal input and output. JSON and pipes skip the query. |
 | Full-screen terminal | The conversation reflows on resize. The input stays active during a turn. Enter queues a message, ↑ withdraws it and Esc or Ctrl-C stops the turn. On exit the terminal keeps the conversation. |
 | Live activity | Command preview, elapsed time, token counts, queue, context usage and the animated meter follow the current step. Ctrl+O expands command output. |

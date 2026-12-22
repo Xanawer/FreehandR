@@ -1371,7 +1371,7 @@ pub fn plan_text(agent: &Agent) -> String {
 }
 
 pub(crate) fn plan_of(config: &Map<String, Value>, meta: &Map<String, Value>) -> String {
-    use crate::runtime::providers;
+    use crate::runtime::{auth::method::Method, providers};
     let cfg = |k: &str| config.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let provider = Some(cfg("provider")).filter(|p| !p.is_empty()).unwrap_or_else(|| providers::RESPONSES.into());
     let env = cfg("api_key_env");
@@ -1389,6 +1389,14 @@ pub(crate) fn plan_of(config: &Map<String, Value>, meta: &Map<String, Value>) ->
     }
     if let Ok(Some(p)) = crate::runtime::auth::oauth::OAuth::selected(config) {
         return format!("Using {}", p.label());
+    }
+    let method = Method::of(config).unwrap_or(Method::None);
+    let signed =
+        if method == Method::Google { Some("Google Cloud sign-in".to_string()) } else { method.external_label(config) };
+    if let Some(signed) = signed {
+        let at = if base.is_empty() { &own } else { &base };
+        let name = crate::services::service_of(&provider, at).map_or_else(|| netloc(at), |s| s.label.to_string());
+        return format!("{name} · {signed}");
     }
     let key = key_text(&env);
     // At another service the provider's default key is never used. Name the option that actually works there.

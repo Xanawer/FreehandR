@@ -73,6 +73,7 @@ pub(crate) fn change_model(agent: &mut Agent, dir: &Path, model: &str, save_defa
             "reasoning_effort",
             "api_key_env",
             "auth",
+            "auth_source",
             "max_output_tokens",
             "request_extra",
             "service_tier",

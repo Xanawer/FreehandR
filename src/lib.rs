@@ -28,6 +28,7 @@ pub mod render;
 pub mod repl;
 pub mod rich;
 pub mod runtime;
+pub mod services;
 pub mod session;
 pub mod snapshots;
 mod theme;

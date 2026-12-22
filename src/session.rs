@@ -9,7 +9,15 @@ use crate::render::{edit_note, viewed_note};
 use crate::runtime::agent::{plan_signs, Agent};
 use crate::runtime::pricing::base_model;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, RESPONSES};
-use crate::runtime::{auth, auth::oauth::OAuth, cliproxy};
+use crate::runtime::{
+    auth,
+    auth::{method::Method, oauth::OAuth},
+    cliproxy,
+};
+use crate::services::{one_off, service_of};
+pub use crate::services::{
+    place_problem, place_rule, service, service_places, service_settings, services, signed_settings, Service,
+};
 use crate::util::{self, truthy, FileLock};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -28,7 +36,6 @@ or system temporary directory. Adding an image to your transcript lets you inspe
 reply.
 "#;
 pub const PROMPT: &str = include_str!("prompt.md");
-pub(crate) const ABLITERATION_BASE: &str = "https://api.abliteration.ai/v1";
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
 pub const TRASHED_AT: &str = ".trashed-at";
 /// Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
@@ -39,6 +46,7 @@ pub const USER_SETTINGS: &[&str] = &[
     "reasoning_effort",
     "api_base",
     "auth",
+    "auth_source",
     "api_key_env",
     "bash_timeout_s",
     "request_extra",
@@ -61,6 +69,7 @@ pub const PROVIDER_SETTINGS: &[&str] = &[
     "model",
     "api_base",
     "auth",
+    "auth_source",
     "api_key_env",
     "request_extra",
     "context_window",
@@ -77,304 +86,6 @@ pub fn default_model(provider: &str) -> Value {
         providers::COPILOT => json!("auto"),
         _ => Value::Null,
     }
-}
-
-/// A built-in service preset for `freehand login <service>`.
-pub struct Service {
-    pub name: &'static str,
-    pub label: &'static str,
-    pub provider: &'static str,
-    pub api_key_env: Option<&'static str>,
-    pub api_base: Option<&'static str>,
-    pub model: Option<&'static str>,
-    pub region: Option<&'static str>,
-    pub deployment: bool,
-    pub auth: Option<&'static str>,
-}
-
-macro_rules! svc {
-    ($name:expr, $label:expr, $prov:expr, $env:expr, $base:expr, $model:expr) => {
-        Service {
-            name: $name,
-            label: $label,
-            provider: $prov,
-            api_key_env: $env,
-            api_base: $base,
-            model: $model,
-            region: None,
-            deployment: false,
-            auth: None,
-        }
-    };
-}
-
-pub fn services() -> &'static [Service] {
-    static S: OnceLock<Vec<Service>> = OnceLock::new();
-    S.get_or_init(|| {
-        let mut v = vec![
-            svc!("openai", "OpenAI", RESPONSES, Some("OPENAI_API_KEY"), None, None),
-            svc!("anthropic", "Anthropic", ANTHROPIC, Some("ANTHROPIC_API_KEY"), None, None),
-            svc!(
-                "openrouter",
-                "OpenRouter",
-                CHAT,
-                Some("OPENROUTER_API_KEY"),
-                Some("https://openrouter.ai/api/v1"),
-                Some("anthropic/claude-opus-5.5")
-            ),
-            svc!(
-                "gemini",
-                "Google Gemini",
-                CHAT,
-                Some("GEMINI_API_KEY"),
-                Some("https://generativelanguage.googleapis.com/v1beta/openai"),
-                Some("gemini-4-neon")
-            ),
-            svc!(
-                "deepseek",
-                "DeepSeek",
-                CHAT,
-                Some("DEEPSEEK_API_KEY"),
-                Some("https://api.deepseek.com/v1"),
-                Some("deepseek-v4-pro")
-            ),
-            Service {
-                auth: Some("api_key"),
-                ..svc!(
-                    "abliteration",
-                    "Abliteration AI",
-                    CHAT,
-                    Some("ABLITERATION_API_KEY"),
-                    Some(ABLITERATION_BASE),
-                    Some("abliterated-model-large-flash-v2")
-                )
-            },
-            svc!(
-                "kimi",
-                "Moonshot Kimi",
-                CHAT,
-                Some("MOONSHOT_API_KEY"),
-                Some("https://api.moonshot.ai/v1"),
-                Some("kimi-k3.1-pro")
-            ),
-            svc!(
-                "kimi-cn",
-                "Moonshot Kimi (CN)",
-                CHAT,
-                Some("MOONSHOT_API_KEY"),
-                Some("https://api.moonshot.cn/v1"),
-                Some("kimi-k3.1-pro")
-            ),
-            svc!(
-                "qwen",
-                "Alibaba Qwen",
-                CHAT,
-                Some("DASHSCOPE_API_KEY"),
-                Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
-                Some("qwen3.8-max")
-            ),
-            svc!(
-                "qwen-cn",
-                "Alibaba Qwen (CN)",
-                CHAT,
-                Some("DASHSCOPE_API_KEY"),
-                Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
-                Some("qwen3.8-max")
-            ),
-            svc!("zai", "Z.ai GLM", CHAT, Some("ZAI_API_KEY"), Some("https://api.z.ai/api/paas/v4"), Some("glm-5.3")),
-            svc!(
-                "zhipu",
-                "Zhipu GLM (CN)",
-                CHAT,
-                Some("ZHIPU_API_KEY"),
-                Some("https://open.bigmodel.cn/api/paas/v4"),
-                Some("glm-5.3")
-            ),
-            svc!(
-                "minimax",
-                "MiniMax",
-                CHAT,
-                Some("MINIMAX_API_KEY"),
-                Some("https://api.minimax.io/v1"),
-                Some("MiniMax-M3")
-            ),
-            svc!(
-                "minimax-cn",
-                "MiniMax (CN)",
-                CHAT,
-                Some("MINIMAX_API_KEY"),
-                Some("https://api.minimax.cn/v1"),
-                Some("MiniMax-M3")
-            ),
-            svc!("xai", "xAI", CHAT, Some("XAI_API_KEY"), Some("https://api.x.ai/v1"), Some("grok-4.7")),
-            svc!(
-                "groq",
-                "Groq",
-                CHAT,
-                Some("GROQ_API_KEY"),
-                Some("https://api.groq.com/openai/v1"),
-                Some("openai/gpt-oss-120b")
-            ),
-            svc!(
-                "mistral",
-                "Mistral",
-                CHAT,
-                Some("MISTRAL_API_KEY"),
-                Some("https://api.mistral.ai/v1"),
-                Some("mistral-large-4")
-            ),
-        ];
-        let mut bedrock = svc!(
-            "bedrock",
-            "Amazon Bedrock",
-            ANTHROPIC,
-            Some("AWS_BEARER_TOKEN_BEDROCK"),
-            Some("https://bedrock-runtime.{region}.amazonaws.com/anthropic"),
-            Some("global.anthropic.claude-opus-5-5")
-        );
-        bedrock.region = Some("us-east-1");
-        let mut bedrock_openai = svc!(
-            "bedrock-openai",
-            "Bedrock (OpenAI API)",
-            CHAT,
-            Some("AWS_BEARER_TOKEN_BEDROCK"),
-            Some("https://bedrock-runtime.{region}.amazonaws.com/openai/v1"),
-            Some("openai.gpt-oss-120b-1:0")
-        );
-        bedrock_openai.region = Some("us-east-1");
-        let mut azure = svc!(
-            "azure",
-            "Azure OpenAI",
-            RESPONSES,
-            Some("AZURE_OPENAI_API_KEY"),
-            Some("https://{resource}.openai.azure.com/openai/v1"),
-            Some(DEFAULT_MODEL)
-        );
-        azure.deployment = true;
-        let mut azure_claude = svc!(
-            "azure-claude",
-            "Azure Foundry Claude",
-            ANTHROPIC,
-            Some("ANTHROPIC_FOUNDRY_API_KEY"),
-            Some("https://{resource}.services.ai.azure.com/anthropic"),
-            Some("claude-opus-5-5")
-        );
-        azure_claude.deployment = true;
-        let mut vertex = svc!(
-            "vertex",
-            "Google Vertex AI",
-            CHAT,
-            None,
-            Some("https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi"),
-            Some("google/gemini-4-neon")
-        );
-        vertex.auth = Some("google");
-        let mut vertex_claude = svc!(
-            "vertex-claude",
-            "Vertex AI Claude",
-            ANTHROPIC,
-            None,
-            Some("https://aiplatform.googleapis.com/v1/projects/{project}/locations/global"),
-            Some("claude-opus-5-5")
-        );
-        vertex_claude.auth = Some("google");
-        v.extend([bedrock, bedrock_openai, azure, azure_claude, vertex, vertex_claude]);
-        v
-    })
-}
-
-pub fn service(name: &str) -> Option<&'static Service> {
-    services().iter().find(|s| s.name == name)
-}
-
-/// What a preset's address leaves open ("{region}"): the pattern a value must match, so that no value can move the
-/// address to another host, and how one is described.
-pub fn place_rule(place: &str) -> Option<(&'static Regex, &'static str)> {
-    static REGION: OnceLock<Regex> = OnceLock::new();
-    static RESOURCE: OnceLock<Regex> = OnceLock::new();
-    static PROJECT: OnceLock<Regex> = OnceLock::new();
-    let (cell, pat, what) = match place {
-        "region" => (&REGION, r"^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$", "a region name like us-east-1"),
-        "resource" => (&RESOURCE, r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$", "a resource name like my-resource"),
-        "project" => (&PROJECT, r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$", "a Google Cloud project ID like my-project"),
-        _ => return None,
-    };
-    Some((cell.get_or_init(|| Regex::new(pat).unwrap()), what))
-}
-
-/// What *service*'s address leaves open, each with the value offered first.
-pub fn service_places(name: &str) -> Vec<(String, String)> {
-    let Some(preset) = service(name) else { return vec![] };
-    static PLACE: OnceLock<Regex> = OnceLock::new();
-    let re = PLACE.get_or_init(|| Regex::new(r"\{(\w+)\}").unwrap());
-    re.captures_iter(preset.api_base.unwrap_or(""))
-        .map(|c| {
-            let place = c[1].to_string();
-            let names: &[&str] = match place.as_str() {
-                "region" => &["AWS_REGION", "AWS_DEFAULT_REGION"],
-                "project" => &["GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT"],
-                _ => &[],
-            };
-            let found = names
-                .iter()
-                .filter_map(|n| std::env::var(n).ok())
-                .map(|v| v.trim().to_string())
-                .find(|v| place_rule(&place).map(|(r, _)| r.is_match(v)).unwrap_or(false));
-            let offered = found.unwrap_or_else(|| {
-                if place == "region" {
-                    preset.region.unwrap_or("").to_string()
-                } else {
-                    String::new()
-                }
-            });
-            (place, offered)
-        })
-        .collect()
-}
-
-pub fn place_problem(place: &str, value: &str) -> Option<String> {
-    let (pattern, what) = place_rule(place)?;
-    if value.is_empty() {
-        return Some(format!("Enter {what}."));
-    }
-    if pattern.is_match(value) {
-        None
-    } else {
-        Some(format!("'{value}' is not {what}."))
-    }
-}
-
-/// What a key service sets besides its provider: its address (with *places* filled in), the variable its key is saved
-/// under and its model. Nothing for the two whose provider is the service.
-pub fn service_settings(
-    name: &str,
-    places: &[(String, String)],
-    model: Option<&str>,
-) -> Result<Map<String, Value>, String> {
-    let Some(preset) = service(name) else { return Ok(Map::new()) };
-    let Some(base) = preset.api_base else { return Ok(Map::new()) };
-    let mut base = base.to_string();
-    for (place, offered) in service_places(name) {
-        let given =
-            places.iter().find(|(p, _)| *p == place).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
-        let value = given.unwrap_or(offered);
-        if let Some(problem) = place_problem(&place, &value) {
-            return Err(problem);
-        }
-        base = base.replace(&format!("{{{place}}}"), &value);
-    }
-    let mut out = Map::new();
-    out.insert("api_base".into(), json!(base));
-    if let Some(e) = preset.api_key_env {
-        out.insert("api_key_env".into(), json!(e));
-    }
-    if let Some(m) = model.or(preset.model) {
-        out.insert("model".into(), json!(m));
-    }
-    if let Some(a) = preset.auth {
-        out.insert("auth".into(), json!(a));
-    }
-    Ok(out)
 }
 
 /// Context windows reported by the services (the cache in models.json is preferred).
@@ -681,6 +392,9 @@ pub(crate) fn identity(config: &Map<String, Value>) -> (String, String, String, 
     if mode == "auto" && (name != RESPONSES || base != default_base.trim_end_matches('/')) {
         mode = "api_key".into();
     }
+    if let Some(source) = config.get("auth_source").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        mode = format!("{mode}:{source}"); // two AWS profiles are two accounts
+    }
     let env = providers::key_env(config, &name).unwrap_or_default();
     (name, base, env, mode, config.get("gateway").cloned().unwrap_or(Value::Null))
 }
@@ -701,52 +415,14 @@ fn connection_label(config: &Map<String, Value>) -> String {
     }
     let (name, base, env, _, _) = identity(config);
     if let Some(s) = service_of(&name, &base) {
+        if let Some(signed) = Method::of(config).ok().and_then(|m| m.external_label(config)) {
+            return format!("{} ({signed})", s.label).chars().take(80).collect();
+        }
         if env == s.api_key_env.unwrap_or("") {
             return s.label.into();
         }
     }
     "Current connection".into()
-}
-
-enum BaseMatch {
-    Exact(String),
-    Pattern(Regex),
-}
-
-pub(crate) fn service_of(name: &str, base: &str) -> Option<&'static Service> {
-    static MATCHERS: OnceLock<Vec<(&'static Service, BaseMatch)>> = OnceLock::new();
-    let matchers = MATCHERS.get_or_init(|| {
-        services()
-            .iter()
-            .map(|s| {
-                let own = s.api_base.unwrap_or(providers::defaults(s.provider).0).trim_end_matches('/');
-                let has_place = ["{region}", "{resource}", "{project}"].iter().any(|p| own.contains(p));
-                let matcher = if has_place {
-                    let mut pattern = regex::escape(own);
-                    for place in ["region", "resource", "project"] {
-                        let (rule, _) = place_rule(place).unwrap();
-                        let inner = rule.as_str().trim_start_matches('^').trim_end_matches('$');
-                        pattern = pattern.replace(&regex::escape(&format!("{{{place}}}")), inner);
-                    }
-                    BaseMatch::Pattern(Regex::new(&format!("^{pattern}$")).expect("valid service regex"))
-                } else {
-                    BaseMatch::Exact(own.to_string())
-                };
-                (s, matcher)
-            })
-            .collect()
-    });
-    let base = base.trim_end_matches('/');
-    matchers.iter().find_map(|(s, m)| {
-        if s.provider != name {
-            return None;
-        }
-        let ok = match m {
-            BaseMatch::Exact(exact) => base == exact,
-            BaseMatch::Pattern(re) => re.is_match(base),
-        };
-        ok.then_some(*s)
-    })
 }
 
 pub(crate) fn materialize(data: &mut Map<String, Value>) -> Result<(), String> {
@@ -863,35 +539,30 @@ pub(crate) fn oauth_settings(p: OAuth) -> Map<String, Value> {
 /// Why a session with this config has nothing to sign its requests with, in words for the person. None when it has,
 /// and for any service but the two public ones: a gateway or a local server may need no key at all.
 pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
-    let name = cfg.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(RESPONSES);
-    match OAuth::selected(cfg) {
-        Ok(Some(p)) => return (!auth::Store::default().has_oauth(p)).then(|| p.need_login().to_string()),
+    let text = |k: &str| cfg.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let name = text("provider").unwrap_or(RESPONSES);
+    let method = match Method::of(cfg) {
+        Ok(method) => method,
         Err(e) => return Some(e.to_string()),
-        Ok(None) => {}
+    };
+    match method {
+        Method::OAuth(p) => return (!auth::Store::default().has_oauth(p)).then(|| p.need_login().to_string()),
+        Method::Copilot => return crate::runtime::copilot::problem(),
+        Method::Google | Method::Aws | Method::Azure | Method::Command => return method.external_problem(cfg),
+        Method::CliProxy => return cliproxy::request_key(cfg).err(),
+        Method::ChatGpt | Method::Key { .. } | Method::None => {}
     }
-    if name == providers::COPILOT {
-        return crate::runtime::copilot::problem();
+    let default_base = providers::defaults(name).0.trim_end_matches('/');
+    let own_address = text("api_base").unwrap_or(default_base).trim_end_matches('/') == default_base;
+    if text("auth") == Some("none") || name == CHAT || !own_address {
+        return None;
     }
-    let default_base = providers::defaults(name).0;
-    let mode = cfg.get("auth").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("auto");
     let env = providers::key_env(cfg, name).unwrap_or_default();
-    if mode == "google" {
-        return auth::google_problem();
-    }
-    if cliproxy::active(cfg) {
-        return cliproxy::request_key(cfg).err();
-    }
-    if mode == "none" || name == CHAT {
-        return None;
-    }
-    let base = cfg.get("api_base").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(default_base);
-    if base.trim_end_matches('/') != default_base.trim_end_matches('/') {
-        return None;
-    }
-    if name == RESPONSES && (mode == "auto" || mode == "chatgpt") && auth::Store::default().has_login() {
-        return None; // (only OpenAI's own address gets the sign-in: agent::plan_signs)
-    }
-    if (mode == "auto" || mode == "api_key") && providers::api_key(&env).is_some() {
+    if match method {
+        Method::ChatGpt => auth::Store::default().has_login(),
+        Method::Key { .. } => providers::api_key(&env).is_some(),
+        _ => false,
+    } {
         return None;
     }
     if name == ANTHROPIC {
@@ -900,7 +571,7 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
             To use Claude OAuth for new sessions, run `freehand login claude --default`."
         ));
     }
-    if mode == "chatgpt" {
+    if method == Method::ChatGpt {
         return Some("Not signed in with ChatGPT. Run `freehand login`.".into());
     }
     Some(format!(
@@ -1129,6 +800,33 @@ fn model_changes_with_cache(
     changed
 }
 
+/// What `--provider <service>` uses: the connection saved for the service, the active one or else the latest, with the
+/// region, resource and sign-in it was set up with; without one, the service's preset.
+pub(crate) fn one_off_settings(svc: &Service, settings: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let of_service = |cfg: &Map<String, Value>| {
+        let (name, base, _, _, gateway) = identity(cfg);
+        !truthy(Some(&gateway)) && service_of(&name, &base).is_some_and(|s| s.name == svc.name)
+    };
+    let saved = |id: &str| settings.get("connections")?.get(id)?.get("config")?.as_object();
+    let active = settings.get("active_connection").and_then(Value::as_str).and_then(saved);
+    let all = settings.get("connections").and_then(Value::as_object);
+    let latest = || all?.values().rev().filter_map(|p| p.get("config")?.as_object()).find(|c| of_service(c));
+    if let Some(found) = active.filter(|c| of_service(c)).or_else(latest) {
+        let mut found = found.clone();
+        found.remove("provider");
+        return Ok(found);
+    }
+    service_settings(svc.name, &[], None)
+        .map_err(|e| format!("{e} Set {} up first: `freehand login {}`.", svc.label, svc.name))
+}
+
+/// Whether *settings* reach another service of the catalog than *svc*. The two can speak the same API, and then only
+/// the address tells them apart: neither may use the other's address, key or model.
+pub(crate) fn reaches_another(settings: &Map<String, Value>, svc: &Service) -> bool {
+    let (name, base, _, _, gateway) = identity(settings);
+    !truthy(Some(&gateway)) && service_of(&name, &base).is_some_and(|s| s.name != svc.name)
+}
+
 /// The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides.
 pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>) -> Map<String, Value> {
     config_from_settings(cwd, interactive, overrides, &load_settings())
@@ -1142,10 +840,11 @@ pub(crate) fn config_from_settings(
 ) -> Map<String, Value> {
     // Resolve a one-shot service against its own saved profile, never the active connection's key or gateway.
     let preset = overrides.get("provider").and_then(Value::as_str).and_then(|id| {
-        if id == "abliteration" {
-            return Some((CHAT, service_settings(id, &[], None).ok()?));
+        if let Some(p) = OAuth::from_id(id) {
+            return Some((p.provider(), oauth_settings(p)));
         }
-        OAuth::from_id(id).map(|p| (p.provider(), oauth_settings(p)))
+        let svc = one_off(id)?;
+        Some((svc.provider, one_off_settings(svc, settings).ok()?))
     });
     if let Some((provider, mut profile)) = preset {
         profile.insert("provider".into(), json!(provider));
@@ -1162,7 +861,7 @@ pub(crate) fn config_from_settings(
         let mut overrides = overrides.clone();
         overrides.remove("provider");
         // A preset's credential is valid only on its own service, even with extra command-line flags.
-        for key in ["api_base", "api_key_env", "auth", "gateway"] {
+        for key in ["api_base", "api_key_env", "auth", "auth_source", "gateway"] {
             if let Some(value) = profile.get(key) {
                 overrides.insert(key.into(), value.clone());
             }
@@ -1257,6 +956,16 @@ pub(crate) fn config_from_settings(
     let eff_model = config.get("model").and_then(Value::as_str).unwrap_or("");
     let fitted = crate::modelmetadata::fit_effort(effort, &efforts_with_cache(&config, eff_model, &cache));
     config.insert("reasoning_effort".into(), fitted);
+    // A key named on the command line is the one meant, not the sign-in the settings use.
+    if truthy(overrides.get("api_key_env"))
+        && !truthy(overrides.get("auth"))
+        && pick(Some(&config), "auth").is_some_and(|m| Method::external(&m).is_some())
+    {
+        config.insert("auth".into(), json!("api_key"));
+    }
+    if pick(Some(&config), "auth").and_then(|m| Method::external(&m)).is_none() {
+        config.remove("auth_source"); // it belongs to the sign-in that an option or a gateway replaced
+    }
     // Last, once the address is settled: the provider's own key only goes to the provider's own address.
     let name = pick(Some(&config), "provider").unwrap_or_else(|| RESPONSES.to_string());
     let env = providers::key_env(&config, &name);
@@ -2612,7 +2321,7 @@ mod tests {
             let svc = service("abliteration").expect("Abliteration must be a built-in service");
             assert_eq!(svc.provider, CHAT);
             assert_eq!(svc.api_key_env, Some("ABLITERATION_API_KEY"));
-            assert!(crate::cli::KEY_SERVICES.iter().any(|s| s.0 == svc.name && Some(s.3) == svc.api_key_env));
+            assert!(crate::services::keyed_services().any(|(s, _)| s.name == svc.name));
             let gateway = json!({"gateway":{"api_base":"https://proxy.example/v1"},"request_extra":{"other":1}});
             set_default_provider(RESPONSES, gateway.as_object().unwrap()).unwrap();
             let settings = load_settings();
@@ -2651,6 +2360,38 @@ mod tests {
                 assert_eq!(saved_models(&cfg).unwrap(), ["shared-model"]);
             }
             assert_eq!(load_settings(), settings);
+        });
+    }
+
+    #[test]
+    fn a_cloud_sign_in_is_a_connection_of_its_own_and_a_key_flag_replaces_it() {
+        with_home(|cwd| {
+            let place = [("region".to_string(), "eu-west-1".to_string())];
+            let signed = |profile| signed_settings("bedrock", &place, None, "aws", Some(profile)).unwrap();
+            set_default_provider(ANTHROPIC, &signed("prod")).unwrap();
+            save_provider(ANTHROPIC, &signed("test"), false).unwrap();
+            save_provider(ANTHROPIC, &signed("prod"), false).unwrap(); // the same one again
+            let settings = load_settings();
+            let labels: Vec<_> =
+                settings["connections"].as_object().unwrap().values().map(|p| p["name"].as_str().unwrap()).collect();
+            let of = |profile: &str| format!("Amazon Bedrock (AWS profile {profile})");
+            assert_eq!(labels[1..], [&*of("prod"), &*of("test")]);
+
+            let cfg = |overrides: Value| new_config(cwd, true, overrides.as_object().unwrap());
+            let own = cfg(json!({}));
+            assert_eq!((&own["auth"], &own["auth_source"]), (&json!("aws"), &json!("prod")));
+            assert!(own["api_key_env"].is_null());
+            assert_ne!(
+                crate::models::scope(&own),
+                crate::models::scope(&cfg(json!({"auth_source":"test"}))),
+                "another account's model list"
+            );
+            let flag = cfg(json!({"api_key_env":"MY_KEY"}));
+            assert_eq!((&flag["auth"], &flag["api_key_env"]), (&json!("api_key"), &json!("MY_KEY")));
+            assert!(flag.get("auth_source").is_none());
+            let other = cfg(json!({"provider":"openai-chat"}));
+            assert_eq!(other["auth"], "auto");
+            assert!(other.get("auth_source").is_none());
         });
     }
 

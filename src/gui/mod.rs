@@ -25,8 +25,8 @@ mod tuning_stats;
 mod view;
 
 use crate::chat::{Chat, Draft, Notify};
-use crate::cli::KEY_SERVICES;
 use crate::runtime::{auth, tuning};
+use crate::services::keyed_services;
 use crate::session::{self, Info};
 use crate::util;
 use eframe::egui;
@@ -168,7 +168,7 @@ struct App {
     login: Option<(Job, &'static str)>,
     device: Option<copilot::DeviceLogin>,
     consent: bool,
-    /// The service whose key is being typed, an index into KEY_SERVICES.
+    /// The service whose key is being typed, an index into keyed_services().
     key_open: Option<usize>,
     /// The environment variables a key is saved under in auth.json, as the last `freehand status` found them.
     saved_keys: HashSet<String>,
@@ -1518,6 +1518,19 @@ impl App {
             });
         }
         self.copilot_row(ui, p);
+        group_label(ui, "Cloud account", p);
+        group(ui, p, |ui| {
+            // Azure's address needs a resource name, which the terminal and the browser workbench ask for.
+            detail_row(ui, "Amazon Bedrock", "Your AWS CLI sign-in, for new chats", p, |ui| {
+                ui.add_enabled_ui(!working, |ui| {
+                    if button(ui, "Use AWS sign-in", false, p) {
+                        let ctx = self.notify.clone();
+                        let job = Job::run(&["login", "bedrock", "--auth", "aws", "--default"], None, move || ctx());
+                        self.login = Some((job, "AWS sign-in"));
+                    }
+                });
+            });
+        });
         group_label(ui, "Local model pool", p);
         group(ui, p, |ui| {
             detail_row(ui, "CLIProxy", &crate::runtime::cliproxy::base(), p, |ui| {
@@ -1534,9 +1547,11 @@ impl App {
         group(ui, p, |ui| {
             let env_set = |name: &str| std::env::var(name).is_ok_and(|v| !v.is_empty());
             let saved_keys = self.saved_keys.clone();
-            let has_key = |i: usize| key_state(KEY_SERVICES[i].3, &saved_keys, env_set) != KeyState::Missing;
+            let services: Vec<_> = keyed_services().collect();
+            let has_key = |i: usize| key_state(services[i].1, &saved_keys, env_set) != KeyState::Missing;
             for i in listed_services(self.key_open, has_key) {
-                let (service, label, _, env) = KEY_SERVICES[i];
+                let (svc, env) = services[i];
+                let service = svc.name;
                 let state = key_state(env, &self.saved_keys, env_set);
                 let typing = self.key_open == Some(i);
                 let note = match state {
@@ -1544,7 +1559,7 @@ impl App {
                     KeyState::Environment => format!("From {env}"),
                     KeyState::Missing => "No key".to_string(),
                 };
-                detail_row(ui, label, &note, p, |ui| {
+                detail_row(ui, svc.label, &note, p, |ui| {
                     ui.add_enabled_ui(!working, |ui| match state {
                         KeyState::Saved => {
                             if button(ui, "Remove", false, p) {
@@ -1572,8 +1587,8 @@ impl App {
                     .selected_text(RichText::new("Choose…").font(theme::font(13.0)))
                     .width(190.0)
                     .show_ui(ui, |ui| {
-                        for (i, s) in KEY_SERVICES.iter().enumerate().skip(COMMON_SERVICES) {
-                            if ui.selectable_label(false, s.1).clicked() {
+                        for (i, (s, _)) in services.iter().enumerate().skip(COMMON_SERVICES) {
+                            if ui.selectable_label(false, s.label).clicked() {
                                 pick = Some(i);
                             }
                         }
@@ -1602,9 +1617,10 @@ impl App {
 }
 
 impl App {
-    /// The key of KEY_SERVICES[*i*] being typed: the field, Save and Cancel, and whether new conversations use it.
+    /// The key of the service at *i* being typed: the field, Save and Cancel, and whether new conversations use it.
     fn key_form(&mut self, ui: &mut Ui, i: usize, working: bool, p: &Palette) {
-        let (service, _, _, env) = KEY_SERVICES[i];
+        let Some((svc, env)) = keyed_services().nth(i) else { return };
+        let service = svc.name;
         ui.horizontal(|ui| {
             ui.add_space(14.0);
             let r = ui.add(
@@ -1646,7 +1662,7 @@ impl App {
     }
 }
 
-/// How many of KEY_SERVICES are always listed in the settings; the rest are under "More services".
+/// How many of the services with keys are always listed in the settings; the rest are under "More services".
 const COMMON_SERVICES: usize = 5;
 
 #[derive(Debug, PartialEq)]
@@ -1669,11 +1685,11 @@ fn key_state(env: &str, saved: &HashSet<String>, env_set: impl Fn(&str) -> bool)
     }
 }
 
-/// The services the settings list, as indexes into KEY_SERVICES: the common ones, then every other one that has a
+/// The services the settings list, as indexes into keyed_services(): the common ones, then every other one that has a
 /// key, then the one whose key is being typed.
 fn listed_services(open: Option<usize>, has_key: impl Fn(usize) -> bool) -> Vec<usize> {
     let mut list: Vec<usize> = (0..COMMON_SERVICES).collect();
-    list.extend((COMMON_SERVICES..KEY_SERVICES.len()).filter(|i| has_key(*i)));
+    list.extend((COMMON_SERVICES..keyed_services().count()).filter(|i| has_key(*i)));
     if let Some(i) = open.filter(|i| !list.contains(i)) {
         list.push(i);
     }
@@ -2362,11 +2378,12 @@ mod tests {
 
     #[test]
     fn the_key_list_shows_the_common_services_those_with_a_key_and_the_one_being_added() {
-        let names = |list: Vec<usize>| list.into_iter().map(|i| KEY_SERVICES[i].0).collect::<Vec<_>>();
+        let names =
+            |list: Vec<usize>| list.into_iter().map(|i| keyed_services().nth(i).unwrap().0.name).collect::<Vec<_>>();
         let common = ["openai", "anthropic", "openrouter", "gemini", "deepseek"];
         assert_eq!(names(listed_services(None, |_| false)), common);
-        let groq = KEY_SERVICES.iter().position(|s| s.0 == "groq").unwrap();
-        let xai = KEY_SERVICES.iter().position(|s| s.0 == "xai").unwrap();
+        let groq = keyed_services().position(|(s, _)| s.name == "groq").unwrap();
+        let xai = keyed_services().position(|(s, _)| s.name == "xai").unwrap();
         let shown = names(listed_services(Some(groq), |i| i == xai));
         assert_eq!(shown, [&common[..], &["xai", "groq"]].concat());
     }

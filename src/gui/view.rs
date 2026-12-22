@@ -834,20 +834,20 @@ fn cached_line_offsets(text: &str) -> Arc<Vec<(usize, usize)>> {
 fn cached_credentials_problem(chat: &Chat) -> Option<String> {
     use std::cell::RefCell;
     use std::time::{Duration, Instant};
-    type Key = (String, String, String, String);
+    type Key = [String; 5];
     thread_local! {
         static CACHE: RefCell<Option<(Key, Instant, Option<String>)>> = const { RefCell::new(None) };
     }
     let get = |k: &str| chat.cfg.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
-    let (p, a, b, e) = (get("provider"), get("auth"), get("api_base"), get("api_key_env"));
+    let key = ["provider", "auth", "auth_source", "api_base", "api_key_env"].map(get);
     CACHE.with(|cell| {
         if let Some((ref ck, at, ref val)) = *cell.borrow() {
-            if ck.0 == p && ck.1 == a && ck.2 == b && ck.3 == e && at.elapsed() < Duration::from_secs(1) {
+            if ck.iter().zip(key).all(|(old, new)| old == new) && at.elapsed() < Duration::from_secs(1) {
                 return val.clone();
             }
         }
         let val = chat.credentials_problem();
-        *cell.borrow_mut() = Some(((p.into(), a.into(), b.into(), e.into()), Instant::now(), val.clone()));
+        *cell.borrow_mut() = Some((key.map(String::from), Instant::now(), val.clone()));
         val
     })
 }

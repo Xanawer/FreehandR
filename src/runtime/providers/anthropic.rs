@@ -505,6 +505,18 @@ fn assemble(
     Ok(Value::Object(msg))
 }
 
+/// How a key or another tool's token is sent. Only what the credential itself does not settle is sent both ways: a
+/// command may print a key or a gateway's bearer token, and Anthropic refuses a request with both headers.
+pub(crate) fn key_headers(base: &str, token: &str, kind: &str) -> Vec<(String, String)> {
+    let key = ("x-api-key".to_string(), token.to_string());
+    let bearer = ("Authorization".to_string(), format!("Bearer {token}"));
+    match kind {
+        "azure" | "bearer" => vec![bearer],
+        "command" if super::host_of(base) != "api.anthropic.com" => vec![key, bearer],
+        _ => vec![key],
+    }
+}
+
 impl Anthropic {
     fn destination(
         &self,
@@ -540,7 +552,7 @@ impl Anthropic {
             wire.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
             format!("{base}/publishers/anthropic/models/{model}:streamRawPredict")
         } else {
-            headers.push(("x-api-key".into(), token.to_string()));
+            headers.extend(key_headers(base, token, kind));
             format!("{base}/v1/messages")
         };
         Ok((url, headers))

@@ -8,7 +8,7 @@ use crate::{
     models, pyjson,
     runtime::{
         agent::plan_signs,
-        auth::oauth::OAuth,
+        auth::{external, method::Method, oauth::OAuth},
         cliproxy,
         providers::{self, ANTHROPIC, CHAT, COPILOT, RESPONSES},
     },
@@ -74,6 +74,12 @@ fn credential_with(cfg: &Obj, ctx: &mut CredContext) -> Value {
         let ready = OAuth::selected(cfg).is_ok() && ctx.has_oauth(p);
         return json!({"source":if ready{"sign-in"}else{""},"ready":ready,"variable":"","saved":false});
     }
+    let method = Method::of(cfg).unwrap_or(Method::None);
+    if let Some(label) = method.external_label(cfg) {
+        let problem = method.external_problem(cfg);
+        return json!({"source":if problem.is_none(){"sign-in"}else{""},"ready":problem.is_none(),"variable":"",
+            "saved":false,"label":label,"problem":problem});
+    }
     let env = key_env(cfg);
     let saved = !env.is_empty() && ctx.has_api_key(&env);
     if cliproxy::active(cfg) {
@@ -135,6 +141,13 @@ fn preset(svc: &session::Service, ctx: &mut CredContext) -> Value {
     }
     if svc.deployment {
         value["deployment"] = json!(true);
+    }
+    if let Some(mode) = svc.sign_in {
+        let missing = match mode {
+            "aws" => external::aws_missing(""),
+            _ => external::azure_missing(""),
+        };
+        value["sign_in"] = json!({"auth":mode,"problem":missing});
     }
     if svc.auth == Some("google") {
         value["signin"] = json!(ctx.google().unwrap_or_default());
@@ -277,19 +290,21 @@ fn save(data: &mut Obj, id: &str, d: &Value) -> Result<bool> {
         (key.is_none() && !remove) || provider(&cfg) != COPILOT,
         "Use GitHub Copilot sign-in instead of saving an API key.",
     )?;
-    let oauth = OAuth::from_id(cfg.get("auth").and_then(Value::as_str).unwrap_or("")).is_some();
-    require(!oauth || (key.is_none() && !remove), "OAuth connections do not use API keys.")?;
+    let mode = cfg.get("auth").and_then(Value::as_str).unwrap_or("");
+    let keyless = OAuth::from_id(mode).is_some() || Method::external(mode).is_some();
+    require(!keyless || (key.is_none() && !remove), "This sign-in does not use a saved API key.")?;
     require(key.is_none() || !remove, "Choose either replacing or removing the key.")?;
     if data["active_connection"] == id || d["default"] == true {
         usable(&cfg)?;
     }
     let profiles = data["connections"].as_object().unwrap();
     let previous = profiles.get(id);
+    advanced::signing(&mut cfg, previous.and_then(|p| p["config"].as_object()))?;
     require(previous.is_some() || profiles.len() < 100, "At most 100 connections may be saved.")?;
     if !util::truthy(cfg.get("api_key_env"))
         && !util::truthy(cfg.get("gateway"))
         && id != "current"
-        && !oauth
+        && !keyless
         && provider(&cfg) != COPILOT
         && cfg.get("auth").and_then(Value::as_str) != Some("google")
     {

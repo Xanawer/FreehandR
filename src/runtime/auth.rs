@@ -747,7 +747,9 @@ pub fn list_models(token: &str, api_base: &str, timeout: Duration) -> Result<Vec
 }
 
 pub(crate) mod claude_code;
+pub(crate) mod external;
 mod google;
+pub mod method;
 pub use google::{problem as google_problem, token as google_token};
 
 #[cfg(test)]

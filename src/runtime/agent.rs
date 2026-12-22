@@ -14,7 +14,12 @@
 //!
 //! The files are the same as the Python runtime writes, so one session can be continued by either.
 
-use super::auth::{self, oauth::OAuth, AuthError};
+use super::auth::{
+    self,
+    method::{renews, Method},
+    oauth::OAuth,
+    AuthError,
+};
 use super::calltrace::{trace_dir, Trace};
 use super::compaction;
 use super::http::NetError;
@@ -1241,33 +1246,11 @@ each got an error result. Re-run them if still needed."
             return Ok((None, "copilot"));
         }
         let cfg = self.summary_input.as_ref().map(|s| &s.cfg).unwrap_or(&self.cfg);
-        let mode = cfg.get("auth").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or("auto");
-        if let Some(p) = OAuth::selected(cfg)? {
-            if self.provider.name() != p.provider() {
-                return Err(AuthError::NeedLogin("OAuth provider mismatch.".into()));
-            }
-            if p == OAuth::ClaudeCode {
-                return Ok((None, p.id()));
-            }
-            return auth::Store::default().oauth_token(p, force_refresh).map(|t| (Some(t), p.id()));
+        let method = Method::of(cfg)?;
+        if matches!(method, Method::OAuth(p) if self.provider.name() != p.provider()) {
+            return Err(AuthError::NeedLogin("OAuth provider mismatch.".into()));
         }
-        if mode == "google" {
-            return auth::google_token(force_refresh).map(|t| (Some(t), "google"));
-        }
-        if plan_signs(cfg) {
-            return auth::Store::default().access_token(force_refresh).map(|t| (Some(t), "chatgpt"));
-        }
-        if mode == "auto" || mode == "api_key" {
-            if super::cliproxy::active(cfg) {
-                let key = super::cliproxy::request_key(cfg).map_err(AuthError::NeedLogin)?;
-                return Ok((Some(key), "api_key"));
-            }
-            let env = providers::key_env(cfg, self.provider.name());
-            if let Some(key) = env.and_then(|e| providers::api_key(&e)) {
-                return Ok((Some(key), "api_key"));
-            }
-        }
-        Ok((None, "none"))
+        method.credential(cfg, force_refresh)
     }
 
     fn retry_limit(&self, key: &str) -> u32 {
@@ -1576,6 +1559,11 @@ because waiting does not start a server"),
         } else {
             String::new()
         };
+        // A sign-in of another tool is repaired there; no key of ours is missing.
+        let refused_sign_in = |host: &str, status: u16, detail: &str| {
+            let fix = Method::of(&self.cfg).ok()?.external_fix(&self.cfg)?;
+            Some(format!("{host} did not accept the sign-in (HTTP {status}): {detail} {fix}"))
+        };
         let s = exc.status;
         match s {
             0 => format!("No answer from {host}{retried}: {detail}"),
@@ -1585,6 +1573,9 @@ because waiting does not start a server"),
             401 => {
                 if let Some(p) = self.meta.get("auth").and_then(Value::as_str).and_then(OAuth::from_id) {
                     return format!("{} was not accepted (HTTP 401). Run `freehand login {}`.", p.label(), p.id());
+                }
+                if let Some(text) = refused_sign_in(&host, 401, &detail) {
+                    return text;
                 }
                 let fix = match env {
                     _ if chatgpt => format!("Run {} to sign in again.", self.login_hint),
@@ -1610,7 +1601,8 @@ because waiting does not start a server"),
             _ if s == 402 || exc.code.as_deref() == Some("insufficient_quota") => {
                 format!("{host} says the account has no credit or quota left (HTTP {s}): {detail}")
             }
-            403 => format!("{host} refused the request (HTTP 403): {detail}"),
+            403 => refused_sign_in(&host, 403, &detail)
+                .unwrap_or_else(|| format!("{host} refused the request (HTTP 403): {detail}")),
             404 => format!(
                 "{host} does not know the model {} or the address (HTTP 404): {detail} Pick another model with /model, \
                     or check api_base.",
@@ -1678,7 +1670,7 @@ because waiting does not start a server"),
                 Err(SendErr::Call(CallError::Http { status: s, body, retry_after: ra })) => {
                     self.check_cancel()?;
                     let m = ModelError::new(s, body.clone());
-                    if s == 401 && matches!(kind, "chatgpt" | "google" | "claude" | "codex") && !refreshed {
+                    if renews(kind, s) && !refreshed {
                         refreshed = true;
                         force_refresh = true;
                         continue;

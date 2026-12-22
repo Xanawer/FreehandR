@@ -1,5 +1,8 @@
 //! Model lists follow the session's connection even if another one is now active.
-use crate::runtime::auth::oauth::{OAuth, CODEX_BASE, OPENCODE_BASE};
+use crate::runtime::auth::{
+    method::{renews, Method},
+    oauth::{OAuth, CODEX_BASE, OPENCODE_BASE},
+};
 use crate::runtime::{agent, auth, cliproxy, http, providers};
 use crate::{pyjson, session, util};
 use serde_json::{json, Map, Value};
@@ -25,8 +28,18 @@ fn models_key(cfg: &Config) -> Value {
             setting(cfg, "provider", providers::RESPONSES),
             setting(cfg, "api_base", ""),
             setting(cfg, "api_key_env", ""),
-            setting(cfg, "auth", "auto")
+            signature(cfg)
         ])
+    }
+}
+
+/// The "auth" setting, with the account it names where it names one. Without one it is the setting alone, so a scope
+/// an open page holds stays valid.
+fn signature(cfg: &Config) -> std::borrow::Cow<'_, str> {
+    let mode = setting(cfg, "auth", "auto");
+    match setting(cfg, "auth_source", "") {
+        "" => mode.into(),
+        source => format!("{mode}:{source}").into(),
     }
 }
 
@@ -41,7 +54,7 @@ pub fn scope(cfg: &Config) -> String {
         let prov = setting(cfg, "provider", providers::RESPONSES);
         let base = setting(cfg, "api_base", "");
         let env = setting(cfg, "api_key_env", "");
-        let auth = setting(cfg, "auth", "auto");
+        let auth = &*signature(cfg);
         let hit = FAST.with(|cell| {
             let guard = cell.borrow();
             guard.as_ref().and_then(|(k, v)| {
@@ -77,11 +90,12 @@ pub fn discovery_error(error: &str) -> String {
 pub struct DiscoveryError {
     pub code: &'static str,
     pub message: String,
+    pub status: Option<u16>,
 }
 
 impl DiscoveryError {
     fn credentials(message: impl Into<String>) -> Self {
-        Self { code: "credentials", message: message.into() }
+        Self { code: "credentials", message: message.into(), status: None }
     }
 }
 
@@ -101,7 +115,7 @@ fn service_failure(status: Option<u16>, timeout: bool) -> DiscoveryError {
         None if timeout => ("timeout", "Connection check timed out. Try again later.".into()),
         None => ("network", "Could not reach the service. Check the address, network and TLS certificates.".into()),
     };
-    DiscoveryError { code, message }
+    DiscoveryError { code, message, status }
 }
 
 pub fn list(cfg: &Config) -> Result<Vec<String>, String> {
@@ -234,50 +248,82 @@ fn proxy_models() -> Result<Vec<String>, DiscoveryError> {
         return Err(DiscoveryError {
             code: "empty",
             message: "CLIProxy returned no chat models. Check the pool.".into(),
+            status: None,
         });
     }
     Ok(names)
 }
 
+fn bedrock_guidance(cfg: &Config) -> String {
+    Method::Aws.external_problem(cfg).unwrap_or_else(|| {
+        "Amazon Bedrock does not list its models here; enter a model or inference profile ID, like \
+        global.anthropic.claude-opus-5-5."
+            .into()
+    })
+}
+
 fn fetch(cfg: &Config) -> Result<Vec<String>, DiscoveryError> {
-    if let Some(p) = OAuth::selected(cfg).map_err(sign_in_failure)? {
-        return oauth_models(p).map(|list| list.into_iter().map(|(slug, _, _)| slug).collect());
+    // An OpenAI connection without a key has nothing to list, which is no failure of the picker.
+    let keyless = setting(cfg, "provider", providers::RESPONSES) == providers::RESPONSES
+        && !cfg.get("gateway").is_some_and(Value::is_object)
+        && matches!(Method::of(cfg), Ok(Method::Key { .. }))
+        && providers::key_env(cfg, providers::RESPONSES).and_then(|env| providers::api_key(&env)).is_none();
+    if keyless {
+        return Ok(vec![]);
+    }
+    rows(cfg, false).map(|list| list.into_iter().map(|(slug, _, _)| slug).collect())
+}
+
+/// The models of a connection, asked with the credential its sessions use. *refresh*: also keep the names and limits
+/// a plain list gives.
+pub(crate) fn rows(cfg: &Config, refresh: bool) -> Result<Catalog, DiscoveryError> {
+    let method = Method::of(cfg).map_err(sign_in_failure)?;
+    if let Method::OAuth(p) = method {
+        return oauth_models(p);
     }
     if cliproxy::active(cfg) {
-        return proxy_models();
+        return proxy_models().map(|ids| ids.into_iter().map(|id| (id.clone(), id, None)).collect());
+    }
+    if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
+        // A gateway lists all model families through its OpenAI-compatible route, even for an Anthropic session.
+        let key = providers::api_key(setting(gw, "api_key_env", "")).unwrap_or_default();
+        return query(providers::RESPONSES, &key, setting(gw, "api_base", ""), refresh);
     }
     let name = setting(cfg, "provider", providers::RESPONSES);
-    if name == providers::COPILOT {
-        return crate::runtime::copilot::models()
-            .map(|rows| rows.into_iter().map(|r| r.0).collect())
-            .map_err(DiscoveryError::credentials);
-    }
     let base = setting(cfg, "api_base", providers::defaults(name).0);
-    let mode = setting(cfg, "auth", "auto");
-    let key = |cfg: &Config| providers::api_key(setting(cfg, "api_key_env", ""));
+    match method {
+        Method::Copilot => {
+            return crate::runtime::copilot::models()
+                .map(|rows| rows.into_iter().map(|r| (r.0.clone(), r.0, None)).collect())
+                .map_err(DiscoveryError::credentials);
+        }
+        Method::Google => return Err(DiscoveryError::credentials(vertex_guidance())),
+        Method::Aws if !providers::host_of(base).starts_with("bedrock-mantle.") => {
+            return Err(DiscoveryError::credentials(bedrock_guidance(cfg)));
+        }
+        _ => {}
+    }
+    // Only OpenAI's own address is asked with the ChatGPT sign-in, whatever the setting says.
     let plan = plan_catalog(cfg);
-    let (provider, base, token) = if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
-        (providers::RESPONSES, setting(gw, "api_base", ""), key(gw))
-    } else if mode == "google" {
-        return Err(DiscoveryError::credentials(vertex_guidance()));
-    } else if plan {
-        let token = auth::Store::default().access_token(false).map_err(sign_in_failure)?;
-        (name, base, Some(token))
-    } else {
-        let key = if mode == "none" { None } else { key(cfg) };
-        if key.is_none() && name == providers::ANTHROPIC {
+    let method = if method == Method::ChatGpt && !plan { Method::Key { bearer: false } } else { method };
+    let mut renewed = false;
+    loop {
+        let (token, kind) = method.credential(cfg, renewed).map_err(|e| match e {
+            auth::AuthError::NeedLogin(m) if Method::external(method.id()).is_some() => DiscoveryError::credentials(m),
+            e => sign_in_failure(e),
+        })?;
+        if token.is_none() && name == providers::ANTHROPIC && method != Method::None {
             return Err(DiscoveryError::credentials(format!(
                 "No Anthropic API key: \x60freehand login anthropic\x60 saves one (or set \x24{}).",
                 setting(cfg, "api_key_env", "ANTHROPIC_API_KEY")
             )));
         }
-        if key.is_none() && name != providers::CHAT && mode != "none" {
-            return Ok(vec![]);
+        let refresh = refresh || plan || name == providers::ANTHROPIC;
+        match query_as(name, token.as_deref().unwrap_or_default(), kind, base, refresh) {
+            Err(e) if !renewed && e.status.is_some_and(|s| renews(kind, s)) => renewed = true,
+            result => return result,
         }
-        (name, base, key)
-    };
-    query(provider, token.as_deref().unwrap_or_default(), base, plan || provider == providers::ANTHROPIC)
-        .map(|list| list.into_iter().map(|(slug, _, _)| slug).collect())
+    }
 }
 
 pub(crate) fn sign_in_failure(err: auth::AuthError) -> DiscoveryError {
@@ -288,6 +334,7 @@ pub(crate) fn sign_in_failure(err: auth::AuthError) -> DiscoveryError {
         auth::AuthError::Temporary(_) => DiscoveryError {
             code: "signin",
             message: "Could not refresh the sign-in. Check the network or sign in again.".into(),
+            status: None,
         },
     }
 }
@@ -301,6 +348,7 @@ fn http_failure(error: http::HttpError) -> DiscoveryError {
             message: "Could not load models. This service may not support model discovery; \
                 a model ID can still be entered manually."
                 .into(),
+            status: None,
         },
     }
 }
@@ -338,19 +386,19 @@ pub(crate) fn oauth_models(p: OAuth) -> Result<Catalog, DiscoveryError> {
 }
 
 /// A plain API list contains IDs only. Known services and explicit refreshes can supply shared metadata.
-pub(crate) fn query(
-    provider: &str,
-    token: &str,
-    base: &str,
-    refresh: bool,
-) -> Result<Vec<(String, String, Option<i64>)>, DiscoveryError> {
+pub(crate) fn query(provider: &str, token: &str, base: &str, refresh: bool) -> Result<Catalog, DiscoveryError> {
+    query_as(provider, token, "api_key", base, refresh)
+}
+
+fn query_as(provider: &str, token: &str, kind: &str, base: &str, refresh: bool) -> Result<Catalog, DiscoveryError> {
     let timeout = Duration::from_secs(5);
     let base = base.trim_end_matches('/');
     let anthropic = provider == providers::ANTHROPIC;
     let data = if anthropic {
+        let signed = providers::anthropic::key_headers(base, token, kind);
         let mut headers = vec![("anthropic-version", providers::anthropic::API_VERSION)];
         if !token.is_empty() {
-            headers.push(("x-api-key", token));
+            headers.extend(signed.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
         http::get_json_with(&format!("{base}/v1/models?limit=1000"), &headers, timeout)
     } else {
@@ -361,7 +409,7 @@ pub(crate) fn query(
 }
 
 fn catalog(data: Value, provider: &str, base: &str, refresh: bool) -> Catalog {
-    let refresh = refresh || (provider == providers::CHAT && base == session::ABLITERATION_BASE);
+    let refresh = refresh || (provider == providers::CHAT && base == crate::services::ABLITERATION_BASE);
     let rows = service_rows(data, provider == providers::ANTHROPIC, refresh, base == OPENCODE_BASE);
     if refresh {
         let responses = (provider == providers::RESPONSES).then_some(base);

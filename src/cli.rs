@@ -14,7 +14,8 @@ use crate::runtime::agent::{self, Agent, TurnError, RUST_VERSION, VERSION};
 use crate::runtime::auth::oauth::OAuth;
 use crate::runtime::calltrace;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, COPILOT, RESPONSES};
-use crate::runtime::{agent::Shared, auth, cliproxy, copilot};
+use crate::runtime::{agent::Shared, auth, auth::method::Method, cliproxy, copilot};
+use crate::services::{keyed_services, one_off};
 use crate::session;
 use crate::util;
 use clap::{Parser, Subcommand};
@@ -28,33 +29,15 @@ pub const UNTRUSTED_HEADLESS: &str =
     "This folder is not trusted, so its AGENTS.md and project skills are left out. To \
 load them, run `freehand` here once and trust the folder.";
 
-const PROVIDER_CHOICES: [&str; 9] =
-    [RESPONSES, ANTHROPIC, CHAT, COPILOT, "codex", "claude", "claude-code", "opencode", "abliteration"];
-
-/// `freehand login <service>` saves an API key under the variable the provider reads it from.
-pub const KEY_SERVICES: &[(&str, &str, &str, &str)] = &[
-    ("openai", "OpenAI", RESPONSES, "OPENAI_API_KEY"),
-    ("anthropic", "Anthropic", ANTHROPIC, "ANTHROPIC_API_KEY"),
-    ("openrouter", "OpenRouter", CHAT, "OPENROUTER_API_KEY"),
-    ("gemini", "Google Gemini", CHAT, "GEMINI_API_KEY"),
-    ("deepseek", "DeepSeek", CHAT, "DEEPSEEK_API_KEY"),
-    ("abliteration", "Abliteration AI", CHAT, "ABLITERATION_API_KEY"),
-    ("kimi", "Moonshot Kimi", CHAT, "MOONSHOT_API_KEY"),
-    ("kimi-cn", "Moonshot Kimi (CN)", CHAT, "MOONSHOT_API_KEY"),
-    ("qwen", "Alibaba Qwen", CHAT, "DASHSCOPE_API_KEY"),
-    ("qwen-cn", "Alibaba Qwen (CN)", CHAT, "DASHSCOPE_API_KEY"),
-    ("zai", "Z.ai GLM", CHAT, "ZAI_API_KEY"),
-    ("zhipu", "Zhipu GLM (CN)", CHAT, "ZHIPU_API_KEY"),
-    ("minimax", "MiniMax", CHAT, "MINIMAX_API_KEY"),
-    ("minimax-cn", "MiniMax (CN)", CHAT, "MINIMAX_API_KEY"),
-    ("xai", "xAI", CHAT, "XAI_API_KEY"),
-    ("groq", "Groq", CHAT, "GROQ_API_KEY"),
-    ("mistral", "Mistral", CHAT, "MISTRAL_API_KEY"),
-    ("bedrock", "Amazon Bedrock", ANTHROPIC, "AWS_BEARER_TOKEN_BEDROCK"),
-    ("bedrock-openai", "Bedrock (OpenAI API)", CHAT, "AWS_BEARER_TOKEN_BEDROCK"),
-    ("azure", "Azure OpenAI", RESPONSES, "AZURE_OPENAI_API_KEY"),
-    ("azure-claude", "Azure Foundry Claude", ANTHROPIC, "ANTHROPIC_FOUNDRY_API_KEY"),
-];
+/// What --provider takes: an API, a subscription sign-in, or a service with an address of its own. "anthropic" is the
+/// API, and OpenAI's is the default one.
+fn provider_choices() -> clap::builder::PossibleValuesParser {
+    let services = session::services().iter().filter(|s| one_off(s.name).is_some()).map(|s| s.name);
+    let sign_ins = OAuth::ALL.into_iter().map(OAuth::id);
+    clap::builder::PossibleValuesParser::new(
+        [RESPONSES, ANTHROPIC, CHAT, COPILOT].into_iter().chain(sign_ins).chain(services),
+    )
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "freehand", version = RUST_VERSION)]
@@ -83,8 +66,8 @@ pub struct Cli {
     /// reasoning effort for this session (none turns thinking off, persistent follows long-running tasks)
     #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(crate::modelmetadata::LEVELS.iter().copied()))]
     pub effort: Option<String>,
-    /// model API: OpenAI Responses (default), Anthropic, Chat Completions, Copilot, or OAuth
-    #[arg(long, value_parser = PROVIDER_CHOICES)]
+    /// model API (OpenAI Responses by default), a subscription sign-in, or a service as `freehand login` set it up
+    #[arg(long, value_parser = provider_choices())]
     pub provider: Option<String>,
     /// API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat
     #[arg(long)]
@@ -104,48 +87,8 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Sign in with ChatGPT, Codex, Claude, Claude Code, OpenCode Go or Copilot, or save a service API key
-    Login {
-        /// chatgpt, codex, claude, claude-code, opencode or copilot to sign in; openai or anthropic for keys;
-        /// cliproxy for a pool
-        #[arg(default_value = "chatgpt")]
-        service: String,
-        /// OAuth provider instead of a service name (openai = codex, anthropic = claude)
-        #[arg(long, value_parser = ["openai", "codex", "anthropic", "claude", "claude-code", "opencode"],
-              conflicts_with_all = ["service", "key_env"])]
-        provider: Option<String>,
-        /// save a key under this variable's name instead, for a gateway or another service that config.json names
-        /// with "api_key_env"
-        #[arg(long, value_name = "NAME")]
-        key_env: Option<String>,
-        /// make this the provider of new sessions
-        #[arg(long)]
-        default: bool,
-        /// the region of a regional service (bedrock: default AWS_REGION or us-east-1)
-        #[arg(long)]
-        region: Option<String>,
-        /// the resource name in an Azure service's address (azure, azure-claude)
-        #[arg(long)]
-        resource: Option<String>,
-        /// Google Cloud project ID for vertex or vertex-claude
-        #[arg(long)]
-        project: Option<String>,
-        /// the deployment name an Azure service calls the model by
-        #[arg(long)]
-        deployment: Option<String>,
-        /// register another ChatGPT account
-        #[arg(long)]
-        new_account: bool,
-        /// local callback port
-        #[arg(long, default_value_t = auth::DEFAULT_PORT)]
-        port: u16,
-        /// do not open a browser; for claude-code, require an existing Claude Code sign-in
-        #[arg(long)]
-        no_browser: bool,
-        /// Copilot only: agree to keep the GitHub sign-in in a file under the private Freehand home
-        #[arg(long)]
-        allow_plaintext: bool,
-    },
+    /// Sign in with a subscription or a cloud account, or save a service API key
+    Login(LoginArgs),
     /// revoke ChatGPT sign-in or remove a saved login (codex, claude, claude-code, opencode, copilot) or API key
     Logout {
         #[arg(default_value = "chatgpt")]
@@ -159,7 +102,7 @@ pub enum Cmd {
     /// list the models you can use
     Models {
         /// default: the provider of new sessions
-        #[arg(long, value_parser = PROVIDER_CHOICES)]
+        #[arg(long, value_parser = provider_choices())]
         provider: Option<String>,
         /// refresh model capabilities and pricing from the catalog
         #[arg(long)]
@@ -281,6 +224,77 @@ pub enum Cmd {
     },
 }
 
+#[derive(clap::Args, Debug)]
+pub struct LoginArgs {
+    /// chatgpt, codex, claude, claude-code, opencode or copilot to sign in; openai, anthropic, bedrock, azure or
+    /// another service for its key or cloud account; cliproxy for a pool
+    #[arg(default_value = "chatgpt")]
+    service: String,
+    /// OAuth provider instead of a service name (openai = codex, anthropic = claude)
+    #[arg(long, value_parser = ["openai", "codex", "anthropic", "claude", "claude-code", "opencode"],
+          conflicts_with_all = ["service", "key_env", "auth", "profile", "tenant", "key_command"])]
+    provider: Option<String>,
+    /// save a key under this variable's name instead, for a gateway or another service that config.json names
+    /// with "api_key_env"
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["auth", "profile", "tenant", "key_command"])]
+    key_env: Option<String>,
+    /// sign requests with this cloud account instead of an API key: aws for bedrock, azure for azure and azure-claude
+    #[arg(long, value_parser = ["aws", "azure"])]
+    auth: Option<String>,
+    /// the AWS profile to use (implies --auth aws; default: the environment's credentials or default profile)
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["tenant", "key_command"])]
+    profile: Option<String>,
+    /// the Microsoft Entra tenant to use (implies --auth azure; default: the Azure CLI's)
+    #[arg(long, value_name = "ID", conflicts_with = "key_command")]
+    tenant: Option<String>,
+    /// run this shell command for the API key when one is needed, instead of saving a key: a password manager or a
+    /// company sign-in, like "op read op://work/openai/key"
+    #[arg(long, value_name = "CMD", conflicts_with = "auth")]
+    key_command: Option<String>,
+    /// make this the provider of new sessions
+    #[arg(long)]
+    default: bool,
+    /// the region of a regional service (bedrock: default AWS_REGION or us-east-1)
+    #[arg(long)]
+    region: Option<String>,
+    /// the resource name in an Azure service's address (azure, azure-claude)
+    #[arg(long)]
+    resource: Option<String>,
+    /// Google Cloud project ID for vertex or vertex-claude
+    #[arg(long)]
+    project: Option<String>,
+    /// the deployment name an Azure service calls the model by
+    #[arg(long)]
+    deployment: Option<String>,
+    /// register another ChatGPT account
+    #[arg(long)]
+    new_account: bool,
+    /// local callback port
+    #[arg(long, default_value_t = auth::DEFAULT_PORT)]
+    port: u16,
+    /// do not open a browser; for claude-code, require an existing Claude Code sign-in
+    #[arg(long)]
+    no_browser: bool,
+    /// Copilot only: agree to keep the GitHub sign-in in a file under the private Freehand home
+    #[arg(long)]
+    allow_plaintext: bool,
+}
+
+impl LoginArgs {
+    /// The sign-in that replaces an API key: the "auth" setting and what it reads from.
+    fn signed_by(&self) -> Option<(&str, Option<&str>)> {
+        if let Some(command) = &self.key_command {
+            return Some(("command", Some(command)));
+        }
+        let mode = self.auth.as_deref();
+        match (&self.profile, &self.tenant) {
+            (Some(profile), _) => Some(("aws", Some(profile))),
+            (_, Some(tenant)) => Some(("azure", Some(tenant))),
+            _ => mode.map(|mode| (mode, None)),
+        }
+    }
+}
+
 const COMMANDS: &[&str] = &[
     "login", "logout", "status", "models", "sessions", "trace", "web", "acp", "mcp", "skills", "stats", "doctor", "gc",
     "update", "check", "app", "run", "help", "tuning",
@@ -387,6 +401,13 @@ pub fn main(argv: Vec<String>) -> i32 {
             overrides.insert(k.into(), json!(v));
         }
     }
+    let new = matches!(args.command, None | Some(Cmd::Acp { .. })) && !args.cont && args.resume.is_none();
+    if let Some(problem) =
+        args.provider.as_deref().filter(|_| new).and_then(|p| service_problem(p, &session::load_settings()))
+    {
+        eprintln!("{problem}");
+        return 2;
+    }
     if args.cliproxy {
         let supported = matches!(
             args.command,
@@ -422,37 +443,7 @@ pub fn main(argv: Vec<String>) -> i32 {
     }
     if let Some(cmd) = args.command.take() {
         return match cmd {
-            Cmd::Login {
-                service,
-                provider,
-                key_env,
-                default,
-                region,
-                resource,
-                deployment,
-                project,
-                new_account,
-                port,
-                no_browser,
-                allow_plaintext,
-            } => cmd_login(
-                match provider.as_deref() {
-                    Some("openai" | "codex") => "codex",
-                    Some("anthropic" | "claude") => "claude",
-                    Some("claude-code") => "claude-code",
-                    _ => &service,
-                },
-                key_env,
-                default,
-                region,
-                resource,
-                deployment,
-                project,
-                new_account,
-                port,
-                no_browser,
-                allow_plaintext,
-            ),
+            Cmd::Login(args) => cmd_login(args),
             Cmd::Logout { service, key_env } => cmd_logout(&service, key_env),
             Cmd::Status => cmd_status(),
             Cmd::Models { provider, sync, catalog_url } => {
@@ -807,41 +798,45 @@ fn read_line(prompt: &str, offered: &str) -> String {
     }
 }
 
-/// Save an API key under *name* in auth.json and, when it is the only credential there is or *default* is set, make
-/// its provider (and service preset) the one new sessions use. Returns what to tell the person, and whether another
-/// provider is still the default.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn save_key(
-    label: &str,
-    provider: Option<&str>,
-    name: &str,
-    key: &str,
-    default: bool,
-    service: &str,
-    places: &[(String, String)],
-    model: Option<&str>,
-) -> Result<(Vec<String>, bool), String> {
-    let store = auth::Store::default();
-    let others = store.has_login()
+/// Whether anything can sign a request already. The first credential becomes the default; a later one does not take
+/// new sessions over unasked.
+fn has_credential(store: &auth::Store) -> bool {
+    store.has_login()
         || OAuth::ALL.iter().any(|&p| store.has_oauth(p))
         || copilot::ready()
-        || KEY_SERVICES.iter().any(|s| providers::api_key(s.3).is_some());
-    store.set_api_key(name, Some(key)).map_err(|e| e.to_string())?;
-    let mut said = vec![format!(
-        "Saved in {} (only your account can read it). It is used when {name} is not set in the environment.",
-        store.path.display()
-    )];
-    let Some(provider) = provider else {
-        said.push(format!("Name it in the settings that use it: \"api_key_env\": \"{name}\"."));
-        return Ok((said, false));
-    };
-    let extra = session::service_settings(service, places, model)?;
-    let settings = session::load_settings();
-    let current = settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES);
-    let same_service =
-        current == provider && extra.iter().filter(|(k, _)| *k != "model").all(|(k, v)| settings.get(k) == Some(v));
-    if default || (!same_service && !others) {
-        let dropped = session::set_default_provider(provider, &extra)?;
+        || keyed_services().any(|(_, env)| providers::api_key(env).is_some())
+        || Method::of(&session::load_settings())
+            .is_ok_and(|m| m == Method::Google || Method::external(m.id()).is_some())
+}
+
+/// What saving a credential came to.
+pub(crate) struct Saved {
+    /// what to tell the person
+    pub said: Vec<String>,
+    /// the connection it signs, for `session::set_default_provider`
+    pub settings: Map<String, Value>,
+    /// another provider is still the default
+    pub other: bool,
+}
+
+/// Keep *settings* as a connection of *svc* and, when it is the only credential there is (*first*) or *default* is
+/// set, make it the one new sessions use.
+fn use_service(
+    svc: &session::Service,
+    settings: Map<String, Value>,
+    first: bool,
+    default: bool,
+    mut said: Vec<String>,
+) -> Result<Saved, String> {
+    let now = session::load_settings();
+    let current = now.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES);
+    let elsewhere = current == svc.provider && session::reaches_another(&now, svc);
+    let same = !elsewhere
+        && current == svc.provider
+        && now.get("auth_source") == settings.get("auth_source")
+        && settings.iter().filter(|(k, _)| *k != "model").all(|(k, v)| now.get(k) == Some(v));
+    if default || (!same && first) {
+        let dropped = session::set_default_provider(svc.provider, &settings)?;
         let note = if dropped.is_empty() {
             ".".to_string()
         } else {
@@ -851,13 +846,69 @@ pub(crate) fn save_key(
                 session::settings_path().display()
             )
         };
-        said.push(format!("New sessions use {label}{note}"));
-        return Ok((said, false));
+        said.push(format!("New sessions use {}{note}", svc.label));
+        return Ok(Saved { said, settings, other: false });
     }
-    if service == "abliteration" && !same_service {
-        session::save_provider(provider, &extra, false)?;
+    // The region, resource or account it was set up with stays with it, for --provider and the model picker.
+    if !same && (elsewhere || one_off(svc.name).is_some() || settings.contains_key("auth_source")) {
+        session::save_provider(svc.provider, &settings, false)?;
     }
-    Ok((said, !same_service))
+    Ok(Saved { said, settings, other: !same })
+}
+
+/// Save an API key under the service's variable in auth.json, and keep the service's connection (`use_service`).
+pub(crate) fn save_key(
+    svc: &session::Service,
+    key: &str,
+    default: bool,
+    places: &[(String, String)],
+    model: Option<&str>,
+) -> Result<Saved, String> {
+    let name = svc.api_key_env.ok_or("This service has no key variable.")?;
+    let settings = session::service_settings(svc.name, places, model)?;
+    let store = auth::Store::default();
+    let first = !has_credential(&store);
+    let said = vec![save_named(&store, name, key)?];
+    use_service(svc, settings, first, default, said)
+}
+
+fn save_named(store: &auth::Store, name: &str, key: &str) -> Result<String, String> {
+    store.set_api_key(name, Some(key)).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Saved in {} (only your account can read it). It is used when {name} is not set in the environment.",
+        store.path.display()
+    ))
+}
+
+/// Use a cloud account or a key command for *svc*. It has to work once before anything is saved.
+pub(crate) fn save_signed(
+    svc: &session::Service,
+    (mode, source): (&str, Option<&str>),
+    default: bool,
+    places: &[(String, String)],
+    model: Option<&str>,
+) -> Result<Saved, String> {
+    let method = Method::external(mode).ok_or("Unknown sign-in.")?;
+    if method != Method::Command && svc.sign_in != Some(mode) {
+        return Err(match svc.sign_in {
+            Some(own) => format!("{} is signed in to with --auth {own}.", svc.label),
+            None => format!("{} takes an API key: `freehand login {}`, or --key-command.", svc.label, svc.name),
+        });
+    }
+    let settings = session::signed_settings(svc.name, places, model, mode, source)?;
+    let mut cfg = settings.clone();
+    cfg.insert("provider".into(), json!(svc.provider));
+    method.credential(&cfg, true).map_err(|e| e.to_string())?;
+    let said = vec![match method {
+        Method::Command => "The command printed a key. It runs again when a session needs one; no key is saved.".into(),
+        _ => format!(
+            "{} gave a token for {}. No key is saved.",
+            method.external_label(&cfg).unwrap_or_default(),
+            svc.label
+        ),
+    }];
+    let first = !has_credential(&auth::Store::default());
+    use_service(svc, settings, first, default, said)
 }
 
 /// On a machine reached over SSH, or in a container, the browser that signs in is on another computer.
@@ -893,135 +944,131 @@ pub(crate) fn use_google(svc: &session::Service, project: &str, show_file: bool)
     Ok(message + ".")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmd_login(
-    service: &str,
-    key_env: Option<String>,
-    default: bool,
-    region: Option<String>,
-    resource: Option<String>,
-    deployment: Option<String>,
-    project: Option<String>,
-    new_account: bool,
-    port: u16,
-    no_browser: bool,
-    allow_plaintext: bool,
-) -> i32 {
-    if key_env.is_none() {
-        if let Some(p) = oauth_service(service) {
-            return match login_oauth(p, default, no_browser, port) {
-                Ok(()) => 0,
-                Err(e) => {
-                    eprintln!("{e}");
-                    1
-                }
-            };
-        }
-    }
-    if key_env.is_none() && service == "cliproxy" {
-        return match login_proxy(default) {
-            Ok(msg) => {
-                println!("{msg}");
-                0
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        };
-    }
-    if key_env.is_none() && matches!(service, "vertex" | "vertex-claude") {
-        let svc = session::service(service).unwrap();
-        let offered = session::service_places(service).into_iter().next().unwrap().1;
-        let value = project.unwrap_or_else(|| read_line(&format!("{} project", svc.label), &offered));
-        let value = value.trim();
-        match use_google(svc, value, true) {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("{e}{}", if value.is_empty() { " Pass --project." } else { "" });
-                return 1;
-            }
-        }
-        if let Some(problem) = auth::google_problem() {
-            eprintln!("{problem}");
-        }
-        return 0;
-    }
-    if key_env.is_none() && service == COPILOT {
-        return login_copilot(default, no_browser, allow_plaintext);
-    }
-    let target: Option<(String, Option<&str>, String)> = match &key_env {
-        Some(env) => Some((env.clone(), None, env.clone())),
-        None => KEY_SERVICES.iter().find(|s| s.0 == service).map(|s| (s.1.to_string(), Some(s.2), s.3.to_string())),
+fn cmd_login(args: LoginArgs) -> i32 {
+    let service = match args.provider.as_deref() {
+        Some("openai" | "codex") => "codex",
+        Some("anthropic" | "claude") => "claude",
+        Some(other) => other,
+        None => &args.service,
     };
-    if target.is_none() && service != "chatgpt" {
-        eprintln!(
-            "Unknown service '{service}'. Try chatgpt, codex, claude, claude-code, opencode, cliproxy, copilot, \
-                vertex, vertex-claude, {}.",
-            KEY_SERVICES.iter().map(|s| s.0).collect::<Vec<_>>().join(", ")
-        );
+    let done = |result: Result<String, String>| match result {
+        Ok(said) => {
+            if !said.is_empty() {
+                println!("{said}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    };
+    if let Some(env) = &args.key_env {
+        return done(read_key(env).and_then(|key| {
+            let said = save_named(&auth::Store::default(), env, &key)?;
+            Ok(format!("{said}\nName it in the settings that use it: \"api_key_env\": \"{env}\"."))
+        }));
+    }
+    if let Some(svc) = session::service(service).filter(|s| s.api_key_env.is_some()) {
+        return done(login_service(svc, &args));
+    }
+    if args.signed_by().is_some() {
+        eprintln!("--auth, --profile, --tenant and --key-command are for a service with API keys, like bedrock.");
         return 2;
     }
-    if let Some((label, provider, name)) = target {
-        // the places the service's address leaves open, from the flags or typed at a terminal
-        let mut places = vec![];
-        if key_env.is_none() {
-            for (place, offered) in session::service_places(service) {
-                let given = match place.as_str() {
-                    "region" => region.clone(),
-                    "resource" => resource.clone(),
-                    _ => None,
-                };
-                let value =
-                    given.unwrap_or_else(|| read_line(&format!("{label} {place}"), &offered)).trim().to_string();
-                if let Some(problem) = session::place_problem(&place, &value) {
-                    eprintln!(
-                        "{problem}{}",
-                        if value.is_empty() { format!(" Pass --{place}.") } else { String::new() }
-                    );
-                    return 1;
-                }
-                places.push((place, value));
+    if let Some(p) = oauth_service(service) {
+        return done(login_oauth(p, args.default, args.no_browser, args.port).map(|()| String::new()));
+    }
+    match service {
+        "cliproxy" => return done(login_proxy(args.default)),
+        COPILOT => return login_copilot(args.default, args.no_browser, args.allow_plaintext),
+        "chatgpt" => {}
+        _ => {
+            if let Some(svc) = session::service(service) {
+                return login_google(svc, args.project);
             }
+            eprintln!(
+                "Unknown service '{service}'. Try chatgpt, codex, claude, claude-code, opencode, cliproxy, \
+                copilot, {}.",
+                session::services().iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+            );
+            return 2;
         }
-        let preset = if key_env.is_none() { session::service(service) } else { None };
-        let model = preset.filter(|p| p.deployment).map(|p| {
-            deployment
-                .clone()
-                .unwrap_or_else(|| read_line(&format!("{label} deployment name"), p.model.unwrap_or("")))
-                .trim()
-                .to_string()
-        });
-        let key = match read_secret(&format!("{label} API key (not shown): ")) {
-            Ok(k) => k,
-            Err(_) => return 1,
+    }
+    login_chatgpt(args.new_account, args.port, args.no_browser, args.default)
+}
+
+fn read_key(label: &str) -> Result<String, String> {
+    let key = read_secret(&format!("{label} API key (not shown): ")).map_err(|e| e.to_string())?;
+    if key.is_empty() {
+        return Err("No key given; nothing was saved.".into());
+    }
+    Ok(key)
+}
+
+/// A service with an API key, or the cloud account or command that stands in for one.
+fn login_service(svc: &session::Service, args: &LoginArgs) -> Result<String, String> {
+    // the places the service's address leaves open, from the flags or typed at a terminal
+    let mut places = vec![];
+    for (place, offered) in session::service_places(svc.name) {
+        let given = match place.as_str() {
+            "region" => args.region.clone(),
+            "resource" => args.resource.clone(),
+            _ => None,
         };
-        if key.is_empty() {
-            eprintln!("No key given; nothing was saved.");
+        let value = given.unwrap_or_else(|| read_line(&format!("{} {place}", svc.label), &offered)).trim().to_string();
+        if let Some(problem) = session::place_problem(&place, &value) {
+            return Err(format!(
+                "{problem}{}",
+                if value.is_empty() { format!(" Pass --{place}.") } else { String::new() }
+            ));
+        }
+        places.push((place, value));
+    }
+    let model = svc.deployment.then(|| {
+        let prompt = format!("{} deployment name", svc.label);
+        args.deployment.clone().unwrap_or_else(|| read_line(&prompt, svc.model.unwrap_or(""))).trim().to_string()
+    });
+    let Saved { mut said, other, .. } = match args.signed_by() {
+        Some(signed) => save_signed(svc, signed, args.default, &places, model.as_deref())?,
+        None => save_key(svc, &read_key(svc.label)?, args.default, &places, model.as_deref())?,
+    };
+    if other {
+        // OpenAI and Anthropic are named by their API, and a key is all their preset has to say.
+        let name = if one_off(svc.name).is_some() { svc.name } else { svc.provider };
+        let signed = args.signed_by().is_some();
+        // --provider would find the default connection where that is the same API at another address
+        let now = session::load_settings();
+        let hidden = now.get("provider") == Some(&json!(svc.provider)) && session::reaches_another(&now, svc);
+        let default = format!("make it the default: `freehand login {} --default`", svc.name);
+        said.push(if one_off(svc.name).is_none() && (signed || hidden) {
+            let options = if signed { " with the same options" } else { "" };
+            format!("Pick it with /model in a session, or {default}{options}.")
+        } else {
+            format!("Use it with `freehand --provider {name}`, or {default}.")
+        });
+    }
+    Ok(said.join("\n"))
+}
+
+fn login_google(svc: &session::Service, project: Option<String>) -> i32 {
+    let offered = session::service_places(svc.name).into_iter().next().map(|p| p.1).unwrap_or_default();
+    let value = project.unwrap_or_else(|| read_line(&format!("{} project", svc.label), &offered));
+    let value = value.trim();
+    match use_google(svc, value, true) {
+        Ok(msg) => println!("{msg}"),
+        Err(e) => {
+            eprintln!("{e}{}", if value.is_empty() { " Pass --project." } else { "" });
             return 1;
         }
-        let (said, other_default) =
-            match save_key(&label, provider, &name, &key, default, service, &places, model.as_deref()) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return 1;
-                }
-            };
-        println!("{}", said.join("\n"));
-        if other_default {
-            let extra = session::service_settings(service, &places, model.as_deref()).unwrap_or_default();
-            let mut flags = format!("--provider {}", provider.unwrap_or(""));
-            if let Some(b) = extra.get("api_base").and_then(Value::as_str) {
-                flags += &format!(" --api-base {b} --api-key-env {name}");
-            }
-            if let Some(m) = model.filter(|_| preset.map(|p| p.deployment).unwrap_or(false)) {
-                flags += &format!(" --model {m}");
-            }
-            println!("Use it with `freehand {flags}`, or make it the default: `freehand login {service} --default`.");
-        }
-        return 0;
     }
+    if let Some(problem) = auth::google_problem() {
+        eprintln!("{problem}");
+    }
+    0
+}
+
+fn login_chatgpt(new_account: bool, port: u16, no_browser: bool, default: bool) -> i32 {
     let store = auth::Store::default();
     let hint = remote_sign_in(port);
     if let Some(h) = &hint {
@@ -1083,10 +1130,7 @@ fn login_oauth(p: OAuth, default: bool, no_browser: bool, port: u16) -> Result<(
     let store = auth::Store::default();
     let settings = session::load_settings();
     let first = !["provider", "gateway", "api_base", "active_connection"].iter().any(|k| settings.contains_key(*k))
-        && !store.has_login()
-        && !copilot::ready()
-        && !OAuth::ALL.iter().any(|&q| store.has_oauth(q))
-        && !KEY_SERVICES.iter().any(|s| providers::api_key(s.3).is_some());
+        && !has_credential(&store);
     let manual = no_browser || remote_sign_in(port).is_some();
     if p == OAuth::ClaudeCode {
         if !manual {
@@ -1218,7 +1262,9 @@ fn cmd_logout(service: &str, key_env: Option<String>) -> i32 {
     let store = auth::Store::default();
     let target = match &key_env {
         Some(env) => Some((env.clone(), env.clone())),
-        None => KEY_SERVICES.iter().find(|s| s.0 == service).map(|s| (s.1.to_string(), s.3.to_string())),
+        None => {
+            keyed_services().find(|(s, _)| s.name == service).map(|(s, env)| (s.label.to_string(), env.to_string()))
+        }
     };
     if let Some((label, name)) = target {
         match store.set_api_key(&name, None) {
@@ -1287,7 +1333,8 @@ fn cmd_status() -> i32 {
         }
     }
     let saved = store.api_keys();
-    let mut names: Vec<String> = KEY_SERVICES.iter().map(|s| s.3.to_string()).chain(saved.keys().cloned()).collect();
+    let mut names: Vec<String> =
+        keyed_services().map(|(_, env)| env.to_string()).chain(saved.keys().cloned()).collect();
     names.sort();
     names.dedup();
     let found: Vec<(String, &str)> = names
@@ -1331,8 +1378,16 @@ fn cmd_status() -> i32 {
     if let Ok(Some(p)) = OAuth::selected(&settings) {
         println!("Authentication: {}", p.label());
     }
+    let mut external_ready = false;
+    if let Ok(method) = Method::of(&settings) {
+        if let Some(label) = method.external_label(&settings) {
+            let problem = method.external_problem(&settings);
+            external_ready = problem.is_none();
+            println!("Authentication: {label}{}", problem.map(|p| format!(". {p}")).unwrap_or_default());
+        }
+    }
     println!("Credentials: {}", store.path.display());
-    if signed_in || oauth_ready || !found.is_empty() || copilot_ready || proxy_ready {
+    if signed_in || oauth_ready || !found.is_empty() || copilot_ready || proxy_ready || external_ready {
         0
     } else {
         1
@@ -1347,7 +1402,6 @@ pub fn fetch_models(name: &str, token: &str, base: &str) -> Result<Vec<(String, 
     crate::models::query(name, token, base, true).map_err(|e| e.message)
 }
 
-/// The models of the provider new sessions use (or --provider), with whatever credential a session would.
 fn cmd_sync(url: Option<&str>) -> i32 {
     match session::sync_catalog(url) {
         Ok(0) => println!("Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries."),
@@ -1387,103 +1441,46 @@ fn list_proxy() -> i32 {
     }
 }
 
+/// The models of the provider new sessions use (or --provider), with whatever credential a session would.
 fn cmd_models(provider: Option<String>) -> i32 {
     let settings = session::load_settings();
     if provider.is_none() && cliproxy::active(&settings) {
         return list_proxy();
     }
-    let gw = if provider.is_some() { None } else { session::gateway() };
-    // A gateway lists all model families through its OpenAI-compatible route, even for an Anthropic session.
-    let name = gw
-        .as_ref()
-        .map(|_| RESPONSES.into())
-        .or(provider)
-        .or_else(|| settings.get("provider").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| RESPONSES.into());
-    if name == "abliteration" {
-        let extra = session::service_settings(&name, &[], None).expect("built-in service");
-        let env = extra["api_key_env"].as_str().unwrap();
-        let Some(key) = providers::api_key(env) else {
-            eprintln!("No Abliteration AI key. Run `freehand login abliteration` or set {env}.");
-            return 1;
-        };
-        return print_models(crate::models::query(CHAT, &key, extra["api_base"].as_str().unwrap(), true));
-    }
-    if let Some(p) = OAuth::from_id(&name) {
-        return print_models(crate::models::oauth_models(p));
-    }
-    if settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES) == name {
-        match OAuth::selected(&settings) {
-            Ok(Some(p)) => return print_models(crate::models::oauth_models(p)),
-            Err(e) => {
-                eprintln!("{e}");
-                return 1;
-            }
-            Ok(None) => {}
-        }
-    }
-    if name == COPILOT {
-        return match copilot::models() {
-            Ok(list) => {
-                for (slug, _, _) in list {
-                    println!("{slug}");
-                }
-                0
-            }
-            Err(e) => {
-                eprintln!("Could not list Copilot models: {e}");
-                1
-            }
-        };
-    }
-    let default_base = providers::defaults(&name).0;
-    let mine = settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES) == name;
-    let pick = |k: &str| -> Option<String> {
-        gw.as_ref()
-            .or_else(|| mine.then_some(&settings))
-            .and_then(|cfg| cfg.get(k))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    let auth_mode = pick("auth").unwrap_or_else(|| "auto".into());
-    if gw.is_none() && mine && auth_mode == "google" {
-        eprintln!("{}", crate::models::vertex_guidance());
+    if let Some(problem) = provider.as_deref().and_then(|p| service_problem(p, &settings)) {
+        eprintln!("{problem}");
         return 1;
     }
-    let base = pick("api_base").unwrap_or_else(|| default_base.to_string());
-    let signs = json!({"provider":name, "api_base":base, "api_key_env":pick("api_key_env"), "auth":auth_mode});
-    let env = if gw.is_some() { pick("api_key_env") } else { providers::key_env(signs.as_object().unwrap(), &name) }
-        .unwrap_or_default();
-    if base.is_empty() {
+    let overrides = Map::from_iter(provider.map(|p| ("provider".to_string(), json!(p))));
+    let cfg = session::new_config(&std::env::current_dir().unwrap_or_default(), false, &overrides);
+    if cfg.get("api_base").and_then(Value::as_str).is_none_or(str::is_empty) {
         eprintln!("This provider has no address of its own: set \"api_base\" in config.json.");
         return 1;
     }
-    let official = base.trim_end_matches('/') == default_base.trim_end_matches('/');
-    let plan = gw.is_none() && official && agent::plan_signs(signs.as_object().unwrap());
-    let token = if auth_mode == "none" {
-        String::new()
-    } else if plan {
-        match auth::Store::default().access_token(false) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("{}", crate::models::sign_in_failure(e).message);
-                return 1;
-            }
+    if !util::truthy(cfg.get("gateway")) {
+        if let Some(problem) = session::credentials_problem(&cfg) {
+            eprintln!("{problem}");
+            return 1;
         }
-    } else {
-        match providers::api_key(&env) {
-            Some(k) => k,
-            None if gw.is_none() && official => {
-                let mut cfg = Map::new();
-                cfg.insert("provider".into(), json!(name));
-                eprintln!("{}", session::credentials_problem(&cfg).unwrap_or_else(|| format!("Set {env}.")));
-                return 1;
-            }
-            None => String::new(),
-        }
+    }
+    print_models(crate::models::rows(&cfg, false))
+}
+
+/// Why `--provider <service>` cannot start: a place in its address was never filled in, or it has no key. A Chat
+/// Completions address of the person's own may need no key, but a service in the catalog does.
+fn service_problem(name: &str, settings: &Map<String, Value>) -> Option<String> {
+    let svc = one_off(name)?;
+    let mut cfg = match session::one_off_settings(svc, settings) {
+        Ok(cfg) => cfg,
+        Err(e) => return Some(e),
     };
-    print_models(crate::models::query(&name, &token, &base, plan || name == ANTHROPIC))
+    cfg.insert("provider".into(), json!(svc.provider));
+    if let Some(problem) = session::credentials_problem(&cfg) {
+        return Some(problem);
+    }
+    let env = providers::key_env(&cfg, svc.provider).unwrap_or_default();
+    let keyless = matches!(Method::of(&cfg), Ok(Method::Key { .. })) && providers::api_key(&env).is_none();
+    keyless.then(|| format!("No {} key. Run `freehand login {}` or set {env}.", svc.label, svc.name))
 }
 
 fn print_models(result: Result<crate::models::Catalog, crate::models::DiscoveryError>) -> i32 {

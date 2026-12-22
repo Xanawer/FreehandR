@@ -1561,3 +1561,36 @@ fn a_herdr_pane_reopens_the_session_on_screen_after_new() {
     pty.send("\x04");
     assert_eq!(pty.wait_exit(), 0);
 }
+
+#[test]
+fn login_asks_how_a_cloud_service_is_signed_in_to_and_saves_no_key_for_an_aws_profile() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = tempfile::tempdir().unwrap();
+    let (aws, log) = (tools.path().join("aws"), tools.path().join("aws.log"));
+    let answer = r#"{"Version":1,"AccessKeyId":"AKIDMADEUP","SecretAccessKey":"made-up-secret"}"#;
+    std::fs::write(&aws, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho '{answer}'\n", log.display())).unwrap();
+    std::fs::set_permissions(&aws, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let fake = serve(vec![]);
+    let mut pty = Pty::start_env(&fake.base, false, &[], json!({}), &[("PATH", &path)]);
+    pty.wait_for("Ask anything", 1);
+    pty.send("/login\r");
+    pty.wait_for("Another service", 1);
+    pty.send("\x1b[B\x1b[B\x1b[B\r");
+    pty.wait_for("Which service?", 1);
+    pty.send("Amazon\r"); // typing narrows the list to the first Bedrock entry
+    pty.wait_for("Amazon Bedrock region", 1);
+    pty.send("\r");
+    pty.wait_for("How are requests to Amazon Bedrock signed?", 1);
+    pty.send("\r");
+    pty.wait_for("AWS profile", 1);
+    pty.send("\r");
+    let config = || freehand::util::read_json(&pty.freehand_home.join("config.json")).unwrap();
+    wait_until(|| config()["auth"] == "aws", "the saved sign-in", &pty);
+    assert_eq!(config()["auth_source"], "default");
+    assert_eq!(config()["api_base"], "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic");
+    assert!(std::fs::read_to_string(&log).unwrap().contains("--profile default"));
+    let shown = plain(&pty.raw());
+    assert!(!shown.contains("made-up-secret") && !config().to_string().contains("AKIDMADEUP"), "{shown}");
+    assert!(!pty.freehand_home.join("auth.json").exists());
+}
