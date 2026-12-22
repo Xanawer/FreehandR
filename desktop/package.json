@@ -1,7 +1,7 @@
 {
   "name": "freehand-rust-workbench",
   "productName": "Freehand Workbench",
-  "version": "0.1.5-r1",
+  "version": "0.1.5-r2",
   "description": "The Freehand desktop workbench with the Rust runtime.",
   "author": "Freehand Rust contributors",
   "license": "MIT",
