@@ -311,6 +311,9 @@ freehand acp                       # stdio server for an ACP-compatible editor
 To use the Rust agent in [T3 Code with CLIProxy or a Codex Pool](docs/t3-code.md), add it as a local ACP provider.
 The model picker follows the pool's catalog and saves model and reasoning choices per session.
 
+In a [Herdr](docs/herdr.md) pane `freehand` reports its state, its session title and a resume command over OSC, so
+Herdr's agents list, tab bar and notifications follow it like a built-in agent.
+
 In the native app, click the magnifying glass beside **Projects** to filter folders by name or path and
 threads by title. Esc clears the filter. Cmd/Ctrl+K still searches conversations and actions.
 

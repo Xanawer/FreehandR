@@ -108,6 +108,10 @@ impl Repl {
         *self.stage.lock() = super::Stage::default();
         super::watch_interrupts(&self.agent.shared);
         self.draw_conversation(true, false, true);
+        // A Herdr pane reopens the session on screen, not the one left.
+        if self.log.is_some() {
+            crate::herdr::begin(&self.dir);
+        }
         if moved {
             let text = format!("This session works in {}: commands and @ files are from there now.", short(&self.cwd));
             self.report(&text, "dim");

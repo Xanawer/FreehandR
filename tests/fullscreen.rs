@@ -1542,3 +1542,22 @@ fn full_screen_uses_the_requested_color_depth_and_bold_accent_prompt() {
         assert_eq!(p.wait_exit(), 0);
     }
 }
+
+#[test]
+fn a_herdr_pane_reopens_the_session_on_screen_after_new() {
+    let fake = serve(vec![]);
+    let mut pty = Pty::start_env(&fake.base, false, &[], json!({}), &[("OSC7577_TOKEN", "token")]);
+    let commands = |pty: &Pty| -> Vec<String> {
+        let report = Regex::new(r"\x1b\]7577;[^\x1b]*:argv=([^:\x1b]+):mac=").unwrap();
+        report.captures_iter(&pty.raw()).map(|c| c[1].to_string()).collect()
+    };
+    wait_until(|| commands(&pty).len() == 1, "the first resume report", &pty);
+    pty.wait_for("Ask anything", 1);
+    pty.send("/new\r");
+    pty.wait_for("New session", 1);
+    wait_until(|| commands(&pty).len() == 2, "a resume report for the new session", &pty);
+    let seen = commands(&pty);
+    assert_ne!(seen[0], seen[1]);
+    pty.send("\x04");
+    assert_eq!(pty.wait_exit(), 0);
+}

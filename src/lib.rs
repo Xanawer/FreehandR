@@ -10,6 +10,7 @@ pub mod conversation;
 pub mod export;
 #[cfg(feature = "gui")]
 pub mod gui;
+mod herdr;
 pub mod hooks;
 pub mod inputs;
 mod json_process;
