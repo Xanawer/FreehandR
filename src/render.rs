@@ -1077,11 +1077,7 @@ impl Renderer {
     /// A message the person sent, on a shaded band across the full width; it opens the turn.
     pub fn user(&mut self, text: &str, attachments: &[String]) {
         // Answers to the model's questions read as what was said, not as the form that was sent.
-        let form = text.strip_prefix("Reply to ").and_then(|t| t.split_once(":\n"));
-        let text = match form.filter(|(id, _)| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
-            Some((_, answers)) => answers,
-            None => text,
-        };
+        let text = questions::said(text);
         self.close_line();
         self.gap("user");
         let lines: Vec<String> = crate::util::splitlines(text).map(clean).collect();

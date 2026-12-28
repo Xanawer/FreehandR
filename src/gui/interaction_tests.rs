@@ -903,3 +903,36 @@ fn context_meter_opens_its_window_and_leads_to_the_transcript() {
     catalog_frame(&ctx, &mut app, vec![]);
     assert!(!egui::Popup::is_any_open(&ctx));
 }
+
+#[test]
+fn a_question_is_answered_with_a_click_and_waits_for_every_answer() {
+    let Some((ctx, mut app)) = test_app() else { return };
+    let ask = serde_json::json!({"id":"r1","wait":true,"questions":[{"title":"Which colour?","options":["Red","Blue"]},
+        {"title":"What size?"}]});
+    let i = app.current;
+    app.open[i].chat.show_question(ask.clone());
+    let mut actions = vec![];
+    let mut draw = |events: Vec<Event>, app: &mut App| {
+        frame(&ctx, 700., events, |ui| view::questions(ui, &mut app.open[i].chat, &mut actions))
+    };
+    let click = |label: &str, app: &mut App, draw: &mut dyn FnMut(Vec<Event>, &mut App) -> FullOutput| {
+        draw(vec![], app);
+        let at = text(&draw(vec![], app), label).center();
+        draw(vec![Event::PointerMoved(at)], app);
+        draw(pointer(at, true), app);
+        draw(pointer(at, false), app);
+    };
+    click("Blue", &mut app, &mut draw);
+    assert_eq!(app.open[i].chat.answers(&ask)[0], "Blue");
+    click("Send answers", &mut app, &mut draw); // one is still missing
+    app.open[i].chat.answers(&ask)[1] = "Large".into();
+    click("Send answers", &mut app, &mut draw);
+    let sent: Vec<_> = actions
+        .into_iter()
+        .filter_map(|a| match a {
+            view::Action::Answer(id, answers) => Some((id, answers)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [("r1".to_string(), Some(vec!["Blue".to_string(), "Large".to_string()]))]);
+}

@@ -157,6 +157,15 @@ pub fn answered(result: &str) -> Vec<Value> {
     rows.map(|a| json!({"question": s(a, "question"), "answer": s(a, "answer")})).collect()
 }
 
+/// A message as the person said it: answers to questions without the form they were sent in.
+pub fn said(text: &str) -> &str {
+    let form = text.strip_prefix("Reply to ").and_then(|t| t.split_once(":\n"));
+    match form.filter(|(id, _)| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        Some((_, answers)) => answers,
+        None => text,
+    }
+}
+
 #[derive(Default)]
 struct State {
     pending: Vec<Value>,

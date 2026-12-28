@@ -41,6 +41,8 @@ pub enum Action {
     /// A new conversation in this folder; None: in no folder.
     WorkIn(Option<PathBuf>),
     AddFolder,
+    /// The answers to a request of the model; None skips it.
+    Answer(String, Option<Vec<String>>),
 }
 
 /// The models the picker offers for one provider.
@@ -852,6 +854,87 @@ fn cached_credentials_problem(chat: &Chat) -> Option<String> {
         *cell.borrow_mut() = Some((key.map(String::from), Instant::now(), val.clone()));
         val
     })
+}
+
+/// The model's questions above the message box: one request at a time, with its choices as buttons and a line to type
+/// another answer. What is typed stays with the request, also while another conversation is open.
+pub fn questions(ui: &mut Ui, chat: &mut Chat, actions: &mut Vec<Action>) {
+    let open = chat.questions();
+    let Some(request) = open.first() else { return };
+    let id = request["id"].as_str().unwrap_or_default().to_string();
+    let asked = request["questions"].as_array().cloned().unwrap_or_default();
+    let waiting = request["wait"] == true;
+    let p = theme::pal(ui);
+    let answers = chat.answers(request);
+    let text = |t: &str, size: f32, color: Color32| RichText::new(t).font(theme::font(size)).color(color);
+    Frame::new()
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, p.hair))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let most = (ui.ctx().content_rect().height() * 0.45).max(120.0);
+            ScrollArea::vertical().id_salt(("questions", &id)).max_height(most).auto_shrink([false, true]).show(
+                ui,
+                |ui| {
+                    for (i, q) in asked.iter().enumerate() {
+                        if i > 0 {
+                            ui.add_space(12.0);
+                        }
+                        ui.label(text(q["title"].as_str().unwrap_or_default(), 14.0, p.ink));
+                        ui.add_space(4.0);
+                        let options: Vec<_> = q["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect();
+                        ui.horizontal_wrapped(|ui| {
+                            for option in options {
+                                let on = answers[i] == option;
+                                let chip = egui::Button::new(text(option, 13.0, if on { p.bg } else { p.ink }))
+                                    .fill(if on { p.ink } else { p.bg })
+                                    .stroke(Stroke::new(1.0, p.hair))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .wrap();
+                                if ui.add(chip).clicked() {
+                                    answers[i] = if on { String::new() } else { option.to_string() };
+                                }
+                            }
+                        });
+                        ui.add(
+                            TextEdit::singleline(&mut answers[i])
+                                .id(Id::unique(("answer", &id, i)))
+                                .hint_text(text("Type your answer", 13.0, p.secondary))
+                                .font(theme::font(13.0))
+                                .text_color(p.ink)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                },
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let ready = answers.iter().all(|a| !a.trim().is_empty());
+                let send = egui::Button::new(text("Send answers", 13.0, p.ink)).corner_radius(CornerRadius::same(8));
+                if ui.add_enabled(ready, send).clicked() {
+                    actions.push(Action::Answer(id.clone(), Some(answers.clone())));
+                }
+                let skip = egui::Button::new(text("Skip", 13.0, p.muted)).frame(false);
+                if ui.add(skip).clicked() {
+                    actions.push(Action::Answer(id.clone(), None));
+                }
+                let more = open.len() - 1;
+                let note = match (waiting, more) {
+                    (true, 0) => "The model is waiting for this".to_string(),
+                    (false, 0) => "The model goes on meanwhile".to_string(),
+                    (_, n) => format!("{n} more after this"),
+                };
+                ui.label(text(&note, 12.0, p.secondary));
+            });
+        });
+    ui.add_space(8.0);
 }
 
 /// The message box (`#composer`) with the model chip and the send / stop button, and the hint under it.

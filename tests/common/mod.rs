@@ -134,6 +134,17 @@ pub fn usage() -> Value {
            "output_tokens_details": {"reasoning_tokens": 10}})
 }
 
+/// The model asks the person.
+#[allow(dead_code)]
+pub fn responses_ask(id: &str, args: Value) -> Reply {
+    let item = json!({"type": "function_call", "id": id, "call_id": id, "name": "request_user_input",
+        "arguments": args.to_string()});
+    Reply::Sse(sse(&[
+        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        json!({"type": "response.completed", "response": {"status": "completed", "usage": usage()}}),
+    ]))
+}
+
 pub fn responses_call(call_id: &str, command: &str) -> Reply {
     let args = json!({"command": command, "description": "Run a test command"}).to_string();
     Reply::Sse(sse(&[

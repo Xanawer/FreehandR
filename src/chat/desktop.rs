@@ -74,6 +74,15 @@ impl Chat {
         Ok(())
     }
 
+    /// Follow a turn that something other than a message from here started.
+    pub(super) fn watch_service(&mut self, client: DesktopSession, notify: Notify) {
+        let events = client.watch(None, notify);
+        self.background = Some(Background { client, events, initial: None, error: None });
+        self.started = Some(util::now());
+        self.question = None;
+        self.agent = None;
+    }
+
     pub(super) fn poll_background(&mut self) -> bool {
         let Some(mut bg) = self.background.take() else { return false };
         let mut changed = false;
@@ -96,8 +105,12 @@ impl Chat {
             if let Some(now) = ContextUse::from_json(state).or_else(|| ContextUse::from_json(&event["usage"])) {
                 self.context = now;
             }
+            if let Some(asks) = state["questions"].as_array() {
+                self.asks.clone_from(asks);
+            }
             let now = util::now();
             match kind {
+                "question_drafts" => self.report_drafts(&bg.client, s(&event, "check")),
                 "hello" | "queue_changed" | "unqueued" => {
                     self.queued = state["queued"]
                         .as_array()
@@ -140,6 +153,7 @@ impl Chat {
                     };
                     self.conv.apply("stream", &json!({"event":name,"data":event}), now);
                 }
+                "tool_end" if event["name"] == crate::questions::TOOL => self.conv.apply(kind, &event, now),
                 "tool_end" => {
                     let result = format!("{}\n[{}]", s(&event, "output"), s(&event, "status"));
                     self.conv.apply(kind, &json!({"result":result}), now);

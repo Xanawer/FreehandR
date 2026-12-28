@@ -148,3 +148,75 @@ fn ongoing_chat_remembers_a_background_model_change_after_the_window_closes() {
     assert_eq!(req[2].body["model"], "second");
     assert_eq!(session::load_settings()["model"], "first");
 }
+
+#[test]
+fn a_question_reaches_the_window_from_a_local_and_from_a_background_turn() {
+    let Some(home) = isolated(|cmd| {
+        cmd.env("FREEHAND_WEB_BUILD", "test-native-questions");
+    }) else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let ask = |wait: bool| json!({"wait": wait, "questions": [{"title": "Which colour?", "options": ["Red", "Blue"]}]});
+    let fake = serve(vec![
+        responses_ask("q1", ask(true)),
+        responses_text("Local."),
+        responses_ask("q2", ask(true)),
+        responses_text("Service."),
+        responses_ask("q3", ask(false)),
+        responses_call("c", "sleep 1"),
+        responses_text("Asked."),
+        responses_text("Got it."),
+    ]);
+    let cfg = json!({"session_titles":"off","model":"gpt-6.1-sol","api_base":format!("{}/v1",fake.base),
+        "api_key_env":KEY_ENV});
+    util::write_json(&home.join("config.json"), &cfg).unwrap();
+    let server = Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["web", "--background"])
+        .env("FREEHAND_WEB_IDLE_S", "3")
+        .output()
+        .unwrap();
+    assert!(server.status.success());
+    let quiet = || Arc::new(|| {});
+    let mut chat = Chat::new_in(work.path(), true);
+    for (background, reply) in [(false, "Local."), (true, "Service.")] {
+        chat.send_desktop(&Draft::plain("choose"), quiet(), background).unwrap();
+        until(|| {
+            chat.poll();
+            !chat.questions().is_empty()
+        });
+        let request = chat.questions()[0].clone();
+        assert_eq!((&request["wait"], chat.answers(&request).len()), (&json!(true), 1));
+        chat.answer(request["id"].as_str().unwrap(), Some(vec!["Blue".into()]), quiet()).unwrap();
+        until(|| {
+            chat.poll();
+            !chat.busy()
+        });
+        assert_eq!(chat.conv.last_reply(), Some(reply));
+        assert!(chat.questions().is_empty());
+        let shown = format!("{:?}", chat.conv.entries);
+        assert!(shown.contains("Asked: Which colour?") && shown.contains("Which colour? → Blue"), "{shown}");
+    }
+    // A question with a draft outlives its turn. The answer then starts the next one.
+    chat.send_desktop(&Draft::plain("later"), quiet(), true).unwrap();
+    until(|| {
+        chat.poll();
+        !chat.questions().is_empty()
+    });
+    let request = chat.questions()[0].clone();
+    chat.answers(&request)[0] = "Green".into();
+    until(|| {
+        chat.poll();
+        !chat.busy()
+    });
+    assert_eq!(chat.questions().len(), 1);
+    let answers = chat.answers(&request).clone();
+    chat.answer(request["id"].as_str().unwrap(), Some(answers), quiet()).unwrap();
+    until(|| {
+        chat.poll();
+        !chat.busy()
+    });
+    assert_eq!(chat.conv.last_reply(), Some("Got it."));
+    let shown = format!("{:?}", chat.conv.entries);
+    assert!(shown.contains("Which colour?\\nGreen") && !shown.contains("Reply to"), "{shown}");
+}

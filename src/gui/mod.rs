@@ -533,6 +533,11 @@ impl App {
                         ctx.memory_mut(|m| m.request_focus(view::composer_id()));
                     }
                 }
+                Action::Answer(id, answers) => {
+                    if let Err(e) = self.open[i].chat.answer(&id, answers, self.notify.clone()) {
+                        self.say(e, true);
+                    }
+                }
                 Action::Stop => {
                     if let Err(e) = self.open[i].chat.try_stop() {
                         self.say(e, true);
@@ -2276,6 +2281,7 @@ impl eframe::App for App {
                     view::column(ui, 0.0, |ui| {
                         let o = &mut self.open[self.current];
                         let models = self.models.get(&provider).unwrap_or(&empty_models);
+                        view::questions(ui, &mut o.chat, &mut actions);
                         let prefs = self.model_preferences.picker(&provider, &o.chat.cfg);
                         view::composer(ui, &o.chat, &mut o.draft, o.imports.busy(), models, prefs, &mut actions);
                     });

@@ -1771,19 +1771,11 @@ fn a_terminal_opened_while_another_window_works_shows_the_finished_turn_once() {
     assert_once_in_order(&shown, &["› from terminal", "terminal reply", "› from browser", "browser reply"]);
 }
 
-fn asks(id: &str, args: serde_json::Value) -> Reply {
-    let item = json!({"type": "function_call", "id": id, "call_id": id, "name": "request_user_input",
-        "arguments": args.to_string()});
-    Reply::Sse(sse(&[
-        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-        json!({"type": "response.completed", "response": {"status": "completed", "usage": usage()}}),
-    ]))
-}
-
 #[test]
 fn a_question_is_answered_above_the_input_and_the_status_line_stays_with_the_person() {
     let questions = json!([{"title": "Which colour?", "options": ["Red", "Blue"]}, {"title": "What size?"}]);
-    let fake = serve(vec![asks("q1", json!({"wait": true, "questions": questions})), responses_text("Noted.")]);
+    let fake =
+        serve(vec![responses_ask("q1", json!({"wait": true, "questions": questions})), responses_text("Noted.")]);
     let status = json!({"status_line": {"command": "cat >/dev/null; echo my status"}});
     let mut pty = Pty::start_config(&fake.base, false, &[], status);
     pty.wait_for("for shortcuts", 1);

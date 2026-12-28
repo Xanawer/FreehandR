@@ -5,6 +5,7 @@
 //! it. While a turn runs, a message is queued for the model (the runtime delivers it at the next step) and Stop
 //! cancels the turn. Nothing here draws; src/gui shows a `Chat`.
 
+mod ask;
 pub(crate) mod connection;
 mod desktop;
 mod draft;
@@ -184,6 +185,11 @@ pub struct Chat {
     fresh: bool,
     /// In no folder: the first message gives the session a workspace of its own.
     loose: bool,
+    /// The questions of turns in this process, and the open ones of the background service.
+    questions: ask::Asked,
+    asks: Vec<Value>,
+    /// What is typed for each request so far.
+    answers: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Chat {
@@ -221,6 +227,9 @@ impl Chat {
             draft_connection: None,
             fresh: true,
             loose: false,
+            questions: ask::asked(),
+            asks: vec![],
+            answers: Default::default(),
         }
     }
 
@@ -280,6 +289,9 @@ impl Chat {
             draft_connection: None,
             fresh,
             loose: false,
+            questions: ask::asked(),
+            asks: vec![],
+            answers: Default::default(),
         })
     }
 
@@ -461,6 +473,8 @@ impl Chat {
             let _ = events.send(Msg::Event(kind.to_string(), event));
             wake();
         }));
+        self.ask_with(&mut agent, &notify);
+        let questions = self.questions.clone();
         agent.reset_cancel();
         self.shared = Some(agent.shared.clone());
         self.rx = Some(rx);
@@ -500,6 +514,10 @@ impl Chat {
                     crate::control::record_outcome(&agent.h, result);
                 },
             );
+            questions.finish_turn(result.as_ref().is_ok_and(|(s, _)| matches!(s.as_str(), "replied" | "done")));
+            if matches!(result, Err(TurnError::Cancelled)) {
+                questions.clear();
+            }
             if let Ok((status, _)) = &result {
                 crate::hooks::post_turn(&agent.h, &work, status, util::now() - t0)
             }
@@ -526,6 +544,7 @@ impl Chat {
 
     /// Take what the worker reported. True when something changed.
     pub fn poll(&mut self) -> bool {
+        self.sync_answers();
         let changed = self.poll_turn();
         if !self.busy() {
             if let Some(next) = self.next_model.take() {

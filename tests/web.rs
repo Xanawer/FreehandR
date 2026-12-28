@@ -1693,15 +1693,6 @@ fn ongoing_chat_switches_connection_without_changing_defaults_or_losing_history(
     assert!(request.body["input"].to_string().contains("second reply"));
 }
 
-fn asks(args: Value) -> Reply {
-    let item = json!({"type":"function_call","id":"f","call_id":"q1","name":"request_user_input",
-        "arguments":args.to_string()});
-    Reply::Sse(sse(&[
-        json!({"type":"response.output_item.done","output_index":0,"item":item}),
-        json!({"type":"response.completed","response":{"status":"completed","usage":usage()}}),
-    ]))
-}
-
 fn state(app: &App, id: &str) -> Value {
     app.get(&format!("/api/sessions/{id}"))["state"].clone()
 }
@@ -1713,7 +1704,9 @@ fn new_session(app: &App) -> String {
 
 #[test]
 fn a_question_waits_for_its_answer_on_the_page_and_an_answer_can_be_taken_back() {
-    let ask = |wait: bool| asks(json!({"wait":wait,"questions":[{"title":"Which colour?","options":["Red","Blue"]}]}));
+    let ask = |wait: bool| {
+        responses_ask("q1", json!({"wait":wait,"questions":[{"title":"Which colour?","options":["Red","Blue"]}]}))
+    };
     let fake = serve(vec![ask(true), responses_text("Blue it is."), ask(false), responses_text("Asked.")]);
     let app = App::start(Some(&fake));
     let id = new_session(&app);
