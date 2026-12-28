@@ -334,6 +334,7 @@ freehand trace --verify ID                    # rebuild recorded requests locall
 
 In the terminal, `/help` lists commands. Use `/model` to choose a model, `@` to find project files and `/diff`
 to review edits. Enter queues a message during a turn. The up arrow takes it back. Esc or Ctrl-C stops a turn.
+When the model asks you something, press F2 to answer above the input. F3 skips the questions.
 Press Esc twice at the prompt to rewind. `!command` shares shell output with the model and `!!command` keeps
 it local. Ctrl-D leaves an empty prompt.
 
@@ -343,6 +344,28 @@ In the native window and the browser, the ring beside the model's name shows how
 amber at 85% and red at 95%, and follows a running turn. Click it to see what fills the context.
 A turn lasting at least 30 seconds rings the bell. Set `"notify": "off"` in `config.json` to silence it or
 `"notify": "system"` for a macOS notification.
+
+### Questions, retries and your own settings
+
+In an interactive session the model can ask up to three questions at once and go on, or wait for the answers.
+The terminal, the browser and the native app show them above the message box. Scripts (`-p`) never ask. Set
+`"request_user_input": false` in `config.json` to turn this off for new sessions.
+
+**Try again** in the browser sends a failed request once more with the same conversation, without a second message.
+
+These `config.json` settings are optional:
+
+| Setting | Effect |
+| --- | --- |
+| `"instruction_fallbacks": ["CLAUDE.md"]` | file names to read in a folder without an `AGENTS.md`. `[]` reads only `AGENTS.md` |
+| `"status_line": {"command": "…", "refresh_s": 30}` | shows the first line your command prints above the terminal's footer. It gets the session's facts as JSON on stdin. The model does not see it |
+| `"hooks": {"on_session_end": "…"}` | runs when the terminal leaves a session |
+| `"cache_keepalive_s": 240` | with Claude, refreshes the prompt cache while a long command runs, as long as that costs less than writing the cache again. `null` turns it off |
+| `"model_catalog_url": null` | stops the daily background read of public model prices and limits from models.dev |
+
+`/add-dir FOLDER` makes the files of another folder available to `@` in this project, and `/remove-dir` takes it
+off. Name a skill anywhere in a message, as in `check this with /review-style`. Skills in `~/.agents/skills` are
+shared with other agents that read that folder.
 
 ### Persistent mode
 
@@ -357,6 +380,9 @@ Persistent asks the model to follow work through to completion, check the result
 monitoring. Each user turn gets a 24-hour budget that renews on the first request after 12 hours. The model
 can finish earlier. The process running the turn must stay alive. Normal turn, cost and command limits still apply.
 Longer runs can incur more charges.
+
+With GPT-6.3 Astra and an OpenAI API key at OpenAI's own address, OpenAI runs Persistent itself and sets the
+deadline. With a ChatGPT plan, a gateway or another model, FreehandR supplies the guidance and the clock.
 
 The choice stays with this session. Use `/effort high` or choose another effort to turn it off. Passing
 `--effort` when resuming an existing session overrides its saved choice for that invocation only.
@@ -409,11 +435,15 @@ freehand mcp tools NAME
 freehand mcp call NAME TOOL '{}'
 ```
 
-`freehand mcp add` also accepts `--url URL` for an HTTP server. Freehand tells the model the configured server
+`freehand mcp add` also accepts `--url URL` for an HTTP server. If the server asks for a sign-in, the first call
+opens your browser. `freehand mcp login NAME` does it ahead of time (`--no-browser` prints the link) and
+`freehand mcp logout NAME` forgets it. The tokens stay in `~/.freehand/mcp-oauth.json` and renew themselves. Give the
+server's final address: redirects are not followed. Freehand tells the model the configured server
 names and how to use the CLI through Bash. It keeps the same single model tool.
 
 Suggested next questions in the desktop and browser use a separate request when you enable
-`"next_question": true`. `freehand models --sync` fetches model metadata. `freehand check`
+`"next_question": true`. Model prices and limits are read from
+models.dev at most once a day, and `freehand models --sync` fetches them now. `freehand check`
 runs a live provider test that can incur charges. `freehand stats` and `freehand doctor` work offline.
 `freehand gc --dry-run` previews cleanup.
 
