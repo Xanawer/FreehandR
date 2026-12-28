@@ -5,6 +5,13 @@ use crate::tui::{self, Choice, Choices};
 use crate::{chat, models, session, util};
 use serde_json::Value;
 
+/// A model of another saved connection.
+struct Other {
+    id: String,
+    connection: String,
+    model: String,
+}
+
 fn label<'a>(level: &'a str, offered: &[&str]) -> &'a str {
     match level {
         "none" => "off",
@@ -222,6 +229,54 @@ impl Repl {
         self.set_model("")
     }
 
+    /// The models of the other saved connections, asked for at once. One that does not answer hides only its own.
+    fn other_models(&self, log: &tui::ScreenLog) -> Vec<Other> {
+        let current = self.agent.cfg.get("connection_id").and_then(Value::as_str).unwrap_or("");
+        let found: Vec<_> = chat::connection::others(current)
+            .into_iter()
+            .filter(|(_, _, cfg)| session::credentials_problem(cfg).is_none())
+            .collect();
+        if found.is_empty() {
+            return vec![];
+        }
+        let work = move |_, _| {
+            let asks: Vec<_> = found
+                .into_iter()
+                .map(|(id, connection, cfg)| {
+                    std::thread::spawn(move || {
+                        let names = session::saved_models(&cfg).or_else(|| models::list(&cfg).ok()).unwrap_or_default();
+                        let own = |model| Other { id: id.clone(), connection: connection.clone(), model };
+                        names.into_iter().map(own).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            asks.into_iter().filter_map(|t| t.join().ok()).flatten().collect()
+        };
+        tui::wait(log, "Listing the models of your other connections", work).unwrap_or_default()
+    }
+
+    /// Go on with this conversation on another connection. The default for new sessions stays what it was.
+    fn move_to(&mut self, other: &Other) {
+        let Some(log) = &self.log else { return };
+        if !self.agent.items.is_empty() {
+            let rows = vec![
+                ("Stay on this connection".to_string(), String::new()),
+                (format!("Continue on {}", other.connection), "it gets this conversation, with tool results".into()),
+            ];
+            let title = format!("Send this conversation to {}?", other.connection);
+            if Choices::new(&title, rows).fixed().pick(log) != Some(1) {
+                return;
+            }
+        }
+        self.catch_up_unless_running();
+        let moved = chat::connection::Target::prepare(&other.id, &other.model).and_then(|t| t.apply(&mut self.agent));
+        if let Err(e) = moved {
+            return self.report(&e, "err");
+        }
+        self.all_shown();
+        self.report(&format!("This session now uses {}; new ones keep their default.", other.connection), "dim");
+    }
+
     fn model_choice(&mut self, arg: &str) -> Option<String> {
         let current = self.agent.model();
         if !arg.is_empty() && current == arg {
@@ -241,12 +296,19 @@ impl Repl {
                     .collect();
                 return tui::pick(&mut tui::Picker::new("Switch model", rows, &current)).ok().flatten();
             };
-            let heading = "Used for this session and new ones · type any ID, listed or not";
+            let others = self.other_models(log);
+            let heading = if others.is_empty() {
+                "Used for this session and new ones · type any ID, listed or not"
+            } else {
+                "Used for this session and new ones · a model of another connection moves only this session there"
+            };
             let at = models.iter().position(|m| m == &current).unwrap_or(0);
-            let choice = Choices::new("Model", picker_rows(&models, &current))
+            let mut rows = picker_rows(&models, &current);
+            rows.extend(others.iter().map(|o| (readable(&o.model), format!("{} · {}", o.connection, o.model))));
+            let choice = Choices::new("Model", rows)
                 .initial(at)
                 .subtitle(heading)
-                .values(models.clone())
+                .values(models.iter().chain(others.iter().map(|o| &o.model)).cloned().collect())
                 .typed("Use “{}”", "an ID the service did not list")
                 .choose(log);
             return match choice {
@@ -255,6 +317,10 @@ impl Repl {
                         list.push(name.clone())
                     }
                     Some(name)
+                }
+                Choice::Row(i) if i >= models.len() => {
+                    self.move_to(&others[i - models.len()]);
+                    None
                 }
                 Choice::Row(i) => Some(models[i].clone()),
                 _ => None,

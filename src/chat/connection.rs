@@ -82,6 +82,14 @@ impl Target {
     }
 }
 
+/// The connections a chat can move to, each with its settings: every saved one but `current`.
+pub(crate) fn others(current: &str) -> Vec<(String, String, Obj)> {
+    let settings = session::load_settings();
+    let saved = settings.get("connections").and_then(Value::as_object);
+    let ids: Vec<_> = saved.into_iter().flatten().map(|(id, _)| id.clone()).filter(|id| id != current).collect();
+    ids.into_iter().filter_map(|id| route(&id, "").ok().map(|(cfg, name)| (id, name, cfg))).collect()
+}
+
 const CHANGED: &str = "The destination changed. Pick the connection again.";
 
 fn route(id: &str, model: &str) -> Result<(Obj, String), String> {
