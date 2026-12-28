@@ -496,7 +496,7 @@ impl Chat {
                     Checkpoint::begin(a, snapshots, &asked)
                 },
                 |checkpoint, agent, result| {
-                    checkpoint.record(agent, |_| {});
+                    let _ = checkpoint.record(agent, |_| {});
                     crate::control::record_outcome(&agent.h, result);
                 },
             );

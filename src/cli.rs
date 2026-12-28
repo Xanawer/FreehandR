@@ -359,6 +359,13 @@ pub fn opened_as_app(exe: Option<&Path>, args: &[String]) -> bool {
 }
 
 pub fn main(argv: Vec<String>) -> i32 {
+    let code = run_command(argv);
+    // A text reply does not wait for its file checkpoint. The process does.
+    crate::snapshots::settle_all();
+    code
+}
+
+fn run_command(argv: Vec<String>) -> i32 {
     if argv == ["__acp_mcp__"] {
         return crate::acp::worker();
     }
@@ -513,6 +520,17 @@ pub(crate) fn resume_overrides(cfg: &mut Map<String, Value>, overrides: &Map<Str
         bound.iter().filter(|k| overrides.contains_key(**k)).map(|k| format!("--{}", k.replace('_', "-"))).collect();
     if !flags.is_empty() {
         eprintln!("Ignored for a resumed session: {}.", flags.join(", "));
+    }
+    // A new model brings its own context window and output limits, as /model and a new session give it. Repeating the
+    // saved model is not a model switch.
+    if let Some(model) = overrides.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+        if cfg.get("model").and_then(Value::as_str) != Some(model) {
+            let mut wanted = cfg.clone();
+            wanted.extend(
+                overrides.iter().filter(|(k, _)| !bound.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())),
+            );
+            cfg.extend(session::model_changes(&wanted, model));
+        }
     }
     for (key, value) in overrides {
         if !bound.contains(&key.as_str()) {
@@ -1748,7 +1766,7 @@ fn cmd_skills() -> i32 {
     }
     if found.is_empty() {
         println!("No skills. A skill is a directory with a SKILL.md that opens with `name:` and `description:`, in:");
-        for d in session::skill_dirs(&cwd, trusted) {
+        for (d, _) in session::skill_dirs(&cwd, trusted) {
             println!("  {}", d.display());
         }
     }

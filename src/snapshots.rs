@@ -4,6 +4,7 @@ mod restore;
 pub use restore::Restore;
 mod turn;
 pub use turn::Checkpoint;
+pub(crate) use turn::{settle, settle_all};
 
 use crate::process::capture;
 use crate::runtime::auth;
@@ -24,6 +25,11 @@ const LIMIT: usize = 64 * 1024 * 1024;
 const LARGE: u64 = 1024 * 1024;
 const IGNORE: &str = "node_modules/\n.venv/\nvenv/\n__pycache__/\n*.pyc\n.mypy_cache/\n.pytest_cache/\n\
     .ruff_cache/\n.tox/\n.DS_Store\n";
+/// How long a first command waits for the files' snapshot before it runs without one.
+const TOOL_WAIT: Duration = Duration::from_secs(2);
+const SKIPPED: &str = "File snapshot timed out. File changes from this turn cannot be undone.";
+/// The last line of a checkpoint's message, before a JSON list of paths.
+const LEFT_OUT: &str = "left out: ";
 type Result<T> = std::result::Result<T, Error>;
 pub type Changes = Vec<(String, String)>;
 
@@ -97,6 +103,14 @@ pub fn ignores_case(folder: &Path) -> bool {
             .is_ok_and(|m| m.dev() == own.dev() && m.ino() == own.ino());
     }
     false
+}
+
+/// Files, and "name/" for whole folders, that were there but not saved in a checkpoint.
+struct LeftOut(std::collections::HashSet<String>);
+impl LeftOut {
+    fn has(&self, path: &str) -> bool {
+        self.0.contains(path) || path.match_indices('/').any(|(i, _)| self.0.contains(&path[..=i]))
+    }
 }
 
 #[derive(Default, Debug)]
@@ -252,6 +266,7 @@ impl Snapshots {
         entries(&self.index)
     }
     pub fn last(&self) -> Option<Value> {
+        settle(&self.index);
         self.entries().pop()
     }
 
@@ -323,14 +338,29 @@ impl Snapshots {
         check_id(&oid).ok().map(|()| oid)
     }
 
-    fn commit(&self, message: &str) -> Result<String> {
+    /// Bring the index up to the files now. Returns the nested repositories it had to skip. `warm` fills a separate
+    /// index ahead of the first turn: only a real turn may exclude a large file for good, it might still shrink.
+    fn stage(&self, warm: bool) -> Result<Vec<String>> {
         if !self.git_dir.join("HEAD").is_file() {
             self.init()?;
         }
-        let mut add = self.cmd();
+        let cached = self.git_dir.join("warm-index");
+        let reused = !warm && cached.is_file() && self.reuse(&cached);
+        let cmd = || {
+            let mut cmd = self.cmd();
+            if warm {
+                cmd.env("GIT_INDEX_FILE", &cached);
+            }
+            cmd
+        };
+        let mut add = cmd();
         add.args(["add", "-A", "--", "."]);
-        let mut list = self.cmd();
-        list.args(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]);
+        let mut list = cmd();
+        list.args(["ls-files", "--others", "--exclude-standard", "-z"]);
+        if reused {
+            list.arg("--modified");
+        }
+        list.args(["--", "."]);
         for path in [&self.home, &self.git_dir] {
             if let Ok(rel) = path.strip_prefix(&self.workdir) {
                 // Without an escape in the first component Git treats an ignored directory as an
@@ -345,11 +375,11 @@ impl Snapshots {
         }
         let listing = run(&mut list)?;
         if !listing.status.success() {
-            return git_text(listing);
+            return git_text(listing).map(|_| vec![]);
         }
         let names = std::str::from_utf8(&listing.stdout)
             .map_err(|_| Error::Failed("the work folder contains non-UTF-8 filenames".into()))?;
-        let mut big = String::new();
+        let (mut big, mut grown, mut skipped) = (String::new(), vec![], vec![]);
         for path in names.split_terminator('\0') {
             let full = self.workdir.join(path);
             if path.ends_with('/') {
@@ -357,17 +387,106 @@ impl Snapshots {
                     run(git(&full).args(["rev-parse", "--verify", "-q", "HEAD"])).is_ok_and(|out| out.status.success());
                 if !exists {
                     add.arg(format!(":(exclude,literal){}", path.trim_end_matches('/')));
+                    skipped.push(path.to_string());
                 }
             } else if full.symlink_metadata().is_ok_and(|meta| meta.len() > LARGE) {
+                if warm {
+                    add.arg(format!(":(exclude,literal){path}"));
+                    continue;
+                }
                 big += &format!("/{}\n", literal(path)?);
+                grown.push(path);
             }
+        }
+        if reused && !grown.is_empty() {
+            // A file staged ahead of the turn may have grown past the limit since.
+            self.unstage(&(grown.join("\0") + "\0"))?;
         }
         if !big.is_empty() {
             let path = self.git_dir.join("info/exclude");
             OpenOptions::new().append(true).create(true).open(path)?.write_all(big.as_bytes())?;
         }
         git_text(run(&mut add)?)?;
-        self.git(&["commit", "-q", "--allow-empty", "--no-verify", "-m", &message.replace('\0', "")])?;
+        Ok(skipped)
+    }
+
+    fn unstage(&self, paths: &str) -> Result<String> {
+        let mut cmd = self.cmd();
+        cmd.args(["update-index", "--force-remove", "-z", "--stdin"]);
+        git_text(run_with_input(&mut cmd, paths.as_bytes())?)
+    }
+
+    /// `git add` refreshes edited files itself. Only newly ignored files must leave the index made ahead.
+    fn reuse(&self, cached: &Path) -> bool {
+        let taken = fs::rename(cached, self.git_dir.join("index")).is_ok();
+        taken
+            && self
+                .git(&["ls-files", "--cached", "--ignored", "--exclude-standard", "-z"])
+                .and_then(|ignored| if ignored.is_empty() { Ok(ignored) } else { self.unstage(&ignored) })
+                .is_ok()
+    }
+
+    /// Prepare only a cold shared store. Opening a project must not create a session or an undo point.
+    pub(crate) fn warm(workdir: &Path) {
+        let (workdir, home) = (workdir.to_owned(), auth::home());
+        let work = move || {
+            let store = Self::at(&home, &home.join("sessions/.warm"), &workdir);
+            // Never scan Freehand's private state, even when a parent of its folder is trusted.
+            let apart = !store.home.starts_with(&store.workdir) && !store.workdir.starts_with(&store.home);
+            let cold = || !store.git_dir.join("HEAD").is_file();
+            if store.disabled().is_some() || !apart || !cold() || crate::session::trust(&workdir) != Some(true) {
+                return;
+            }
+            let _ = fs::create_dir_all(&store.git_dir);
+            // A terminal, another tab or the actual first turn may already have started the scan. This is optional:
+            // the first turn always makes its own attempt.
+            if let Ok(Some(_lock)) = FileLock::try_exclusive(&store.git_dir.join("freehand.lock")) {
+                if cold() {
+                    let _ = store.stage(true);
+                }
+            }
+        };
+        let _ = std::thread::Builder::new().name("freehand-snapshot-warm".into()).spawn(work);
+    }
+
+    /// The ignored files, and as "name/" the folders ignored as a whole. A folder that only happens to hold nothing
+    /// but ignored files is not named: a turn may add others there.
+    fn ignored(&self) -> Result<Vec<String>> {
+        let rows = self.git(&[
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=all",
+        ])?;
+        Ok(rows.split_terminator('\0').filter_map(|row| row.strip_prefix("!! ")).map(str::to_string).collect())
+    }
+
+    /// What was there at checkpoint `commit` but not saved in it; empty for a checkpoint from before this list.
+    fn left_out(&self, commit: &str) -> Result<LeftOut> {
+        check_id(commit)?;
+        let message = self.git(&["show", "-s", "--format=%B", commit])?;
+        let last = message.trim().lines().next_back().and_then(|line| line.strip_prefix(LEFT_OUT));
+        Ok(LeftOut(last.and_then(|list| serde_json::from_str(list).ok()).unwrap_or_default()))
+    }
+
+    fn commit(&self, message: &str) -> Result<String> {
+        self.commit_listing(message, false)
+    }
+
+    fn commit_listing(&self, message: &str, list_left_out: bool) -> Result<String> {
+        let mut skipped = self.stage(false)?;
+        let mut message = message.replace('\0', "");
+        if list_left_out {
+            let mut names = self.ignored()?;
+            names.append(&mut skipped);
+            message += &format!("\n\n{LEFT_OUT}{}", json!(names));
+        }
+        let mut commit = self.cmd();
+        commit.args(["commit", "-q", "--allow-empty", "--no-verify", "-F", "-"]);
+        git_text(run_with_input(&mut commit, message.as_bytes())?)?;
         let id = match self.read_head_oid() {
             Some(oid) => oid,
             None => {
@@ -380,19 +499,31 @@ impl Snapshots {
     }
 
     pub fn checkpoint(&self, label: &str) -> Option<String> {
+        self.checkpoint_if(label, |_, save| save().map(|()| true))
+    }
+
+    /// `accept` gets the commit and saves it, or returns false when the turn went on without it.
+    fn checkpoint_if(
+        &self,
+        label: &str,
+        accept: impl FnOnce(&str, &mut dyn FnMut() -> Result<()>) -> Result<bool>,
+    ) -> Option<String> {
         let label = label.chars().take(200).collect::<String>();
-        let result = (|| -> Result<String> {
+        let result = (|| -> Result<Option<String>> {
             let _lock = self.lock()?;
-            let id = self.commit(&format!("before: {label}"))?;
-            let mut list = self.entries();
-            let owner = name(self.index.parent().unwrap_or(Path::new("")));
-            list.push(json!({"commit":id,"label":label,"time":util::float(util::now()),"owner":owner}));
-            self.save(list)?;
-            Ok(id)
+            let id = self.commit_listing(&format!("before: {label}"), true)?;
+            let saved = accept(&id, &mut || {
+                let mut list = self.entries();
+                let owner = name(self.index.parent().unwrap_or(Path::new("")));
+                list.push(json!({"commit":id,"label":label,"time":util::float(util::now()),"owner":owner}));
+                self.save(list)
+            })?;
+            Ok(saved.then_some(id))
         })();
         let mut state = self.state.lock().unwrap();
         match result {
-            Ok(id) => {
+            Ok(None) => None,
+            Ok(Some(id)) => {
                 state.timeouts = 0;
                 state.disabled = None;
                 Some(id)
@@ -408,6 +539,18 @@ impl Snapshots {
                 None
             }
         }
+    }
+
+    /// Close a checkpoint whose turn ran nothing: no later edit is ever this turn's.
+    fn finish_unchanged(&self, commit: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut list = self.entries();
+        if let Some(entry) = list.iter_mut().find(|v| v["commit"] == commit && v["end"].is_null()) {
+            entry["end"] = json!(commit);
+            entry["end_time"] = util::float(util::now());
+            self.save(list)?;
+        }
+        Ok(())
     }
 
     fn finish_locked(&self, commit: &str) -> Result<String> {
@@ -456,8 +599,17 @@ impl Snapshots {
     }
 
     pub fn changes_since(&self, id: &str) -> Result<Changes> {
+        settle(&self.index);
         let _lock = self.lock()?;
-        self.pairs(id, &self.commit("now")?, &[])
+        self.since(id, &self.commit("now")?)
+    }
+
+    /// The changes from a checkpoint to `now`. A file the checkpoint left out is not one that was added.
+    fn since(&self, id: &str, now: &str) -> Result<Changes> {
+        let left_out = self.left_out(id)?;
+        let mut pairs = self.pairs(id, now, &[])?;
+        pairs.retain(|(status, path)| status != "A" || !left_out.has(path));
+        Ok(pairs)
     }
 
     pub fn diff(&self, id: &str, to: Option<&str>, max_chars: usize, paths: &[String]) -> Result<Value> {
@@ -480,8 +632,16 @@ impl Snapshots {
             cmd.args(paths.iter().map(|p| format!(":(literal){p}")));
             git_text(run(&mut cmd)?)
         };
+        // A tool often writes LF into a CRLF checkout. Show the edited lines, not a rewrite of the file. Where ignoring
+        // the CR would hide a changed file entirely, keep the exact diff instead.
+        let mut exact: &[&str] = &["--ignore-cr-at-eol"];
+        let mut stats = get(&["--numstat", "-z", "--ignore-cr-at-eol"])?;
+        if stats.matches('\0').count() != status.len() {
+            exact = &[];
+            stats = get(&["--numstat", "-z"])?;
+        }
         let mut files = vec![];
-        for row in get(&["--numstat", "-z"])?.split_terminator('\0') {
+        for row in stats.split_terminator('\0') {
             let mut parts = row.splitn(3, '\t');
             if let (Some(a), Some(d), Some(p)) = (parts.next(), parts.next(), parts.next()) {
                 let status = status.get(p).map(String::as_str).unwrap_or("M");
@@ -492,7 +652,7 @@ impl Snapshots {
         let (patch, cut) = if max_chars == 0 {
             (String::new(), false)
         } else {
-            let mut text = get(&["--no-color", "--unified=3"])?;
+            let mut text = get(&[&["--no-color", "--unified=3"], exact].concat())?;
             let cut = if let Some((idx, _)) = text.char_indices().nth(max_chars) {
                 text.truncate(idx);
                 true

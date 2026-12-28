@@ -83,6 +83,13 @@ fn nested(path: &str) -> Error {
     ))
 }
 
+fn in_the_way(path: &str) -> Error {
+    Error::Failed(format!(
+        "{path} is in the way of a file the agent removed, and holds files that could not be put back afterwards. \
+         Nothing was restored. Move it somewhere else, then try again."
+    ))
+}
+
 fn merge(now: &Content, after: &Content, before: &Content) -> Result<Option<Version>> {
     let (Some(Version::File(ours, a)), Some(Version::File(end, b)), Some(Version::File(start, c))) =
         (now, after, before)
@@ -333,6 +340,7 @@ impl Snapshots {
     /// Missing end records are accepted for old-format snapshots only when the caller explicitly requests it.
     pub fn preview_restore_to(&self, commit: &str, require_end: bool) -> Result<Restore> {
         check_id(commit)?;
+        super::settle(&self.index);
         let _guard = self.lock()?;
         let list = self.entries();
         let at = list
@@ -362,6 +370,10 @@ impl Snapshots {
         let paths: Vec<_> = paths.into_iter().collect();
         let trees = ids.into_iter().map(|id| Ok((id, self.tree(id, &paths)?))).collect::<Result<BTreeMap<_, _>>>()?;
         let blobs = self.load_blobs(trees.values());
+        let left_out = rows
+            .iter()
+            .map(|e| Ok((id(e, "commit")?, self.left_out(id(e, "commit")?)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let mut steps = vec![];
         for path in paths {
             let current = self.version_with(&trees[now.as_str()], &path, &blobs)?;
@@ -370,7 +382,9 @@ impl Snapshots {
             for entry in rows.iter().rev() {
                 let t0 = &trees[id(entry, "commit")?];
                 let t1 = &trees[id(entry, "end")?];
-                if t0.get(&path) == t1.get(&path) {
+                // Ignored when the turn began, so not a file the turn added.
+                let ignored = !t0.contains_key(&path) && left_out[id(entry, "commit")?].has(&path);
+                if t0.get(&path) == t1.get(&path) || ignored {
                     continue;
                 }
                 let before = self.version_with(t0, &path, &blobs)?;
@@ -407,7 +421,7 @@ impl Snapshots {
         let now = self.commit("now")?;
         let filter_set: Option<std::collections::HashSet<&str>> = paths.map(|f| f.iter().map(String::as_str).collect());
         let paths = self
-            .pairs(commit, &now, &[])?
+            .since(commit, &now)?
             .into_iter()
             .map(|(_, p)| p)
             .filter(|p| filter_set.as_ref().is_none_or(|set| set.contains(p.as_str())))
@@ -431,8 +445,22 @@ impl Snapshots {
     }
 
     pub fn restore_paths(&self, commit: &str, paths: &[String]) -> Result<Changes> {
+        self.restore_checked(commit, paths, None).map(|(_, changes)| changes)
+    }
+
+    /// Put back only `paths`, when they are still as in `expected`. Also returns the commit of the files before, so
+    /// recovery can use exactly the version that was checked.
+    pub fn restore_checked(&self, commit: &str, paths: &[String], expected: Option<&str>) -> Result<(String, Changes)> {
         let plan = self.preview_paths(commit, paths)?;
-        self.apply(plan, false)
+        if let Some(shown) = expected {
+            if self.tree(shown, paths)? != self.tree(&plan.now, paths)? {
+                return Err(Error::Failed(
+                    "The selected files changed. Review the latest changes and try again.".into(),
+                ));
+            }
+        }
+        let before = plan.now.clone();
+        Ok((before, self.apply(plan, false)?))
     }
 
     pub fn restore_to(&self, commit: &str, require_end: bool, force: bool) -> Result<Changes> {
@@ -545,7 +573,7 @@ impl Snapshots {
                             }
                             let rel = p.strip_prefix(&self.workdir).unwrap().to_string_lossy();
                             if !removed.contains(rel.as_ref()) {
-                                return Err(Error::Failed(format!("Cannot replace a folder containing {rel}.")));
+                                return Err(in_the_way(&step.path));
                             }
                         }
                     }
@@ -553,6 +581,8 @@ impl Snapshots {
                         return Err(changed());
                     }
                 }
+                // Not in the tree of the files now, so nothing could give it back: a file left out of snapshots.
+                (Ok(_), None) => return Err(in_the_way(&step.path)),
                 _ => return Err(changed()),
             }
         }

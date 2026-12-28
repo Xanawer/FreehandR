@@ -69,6 +69,8 @@ pub(crate) struct Session {
     pub names: Option<Vec<String>>,
     pub refresh: bool,
     pub titling: crate::background::Titling,
+    /// Why the last turn's file changes cannot be undone, when its command could not wait for the snapshot.
+    pub snapshot_warning: Option<String>,
 }
 
 impl Session {
@@ -80,7 +82,15 @@ impl Session {
         agent.start()?;
         let work = agent.cfg.get("workdir").and_then(Value::as_str).map(Path::new).unwrap_or(cwd);
         let snaps = Snapshots::new(dir, work);
-        Ok(Self { agent, cwd: cwd.into(), snaps, names: None, refresh: false, titling: Default::default() })
+        Ok(Self {
+            agent,
+            cwd: cwd.into(),
+            snaps,
+            names: None,
+            refresh: false,
+            titling: Default::default(),
+            snapshot_warning: None,
+        })
     }
 
     fn context(&self) -> String {
@@ -111,6 +121,7 @@ impl Session {
         let text = self.context() + asked;
         let parts = images.iter().filter_map(|(_, bytes)| image_part(bytes)).collect();
         let begin = Instant::now();
+        let mut skipped = None;
         self.agent.observer = Some(events::observer(self.agent.h.clone(), emit.clone()));
         let result = self.agent.submit_recorded(
             &text,
@@ -124,11 +135,12 @@ impl Session {
                 Checkpoint::begin(agent, self.snaps.clone(), asked)
             },
             |checkpoint, agent, result| {
-                checkpoint.record(agent, |record| emit(record));
+                skipped = checkpoint.record(agent, |record| emit(record));
                 end(&agent.h, result);
             },
         );
         self.agent.observer = None;
+        self.snapshot_warning = skipped;
         if self.agent.submitted {
             self.refresh = false;
         }

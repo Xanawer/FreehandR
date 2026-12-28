@@ -14,6 +14,8 @@ pub fn isolated(configure: impl FnOnce(&mut Command)) -> Option<PathBuf> {
     let home = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", name, "--nocapture"]).env("FH_TEST_ISOLATED", name).env("FREEHAND_HOME", home.path());
+    // Nothing in a test may reach the network.
+    cmd.env("FREEHAND_CATALOG_SYNC", "off");
     configure(&mut cmd);
     let result = cmd.output().unwrap();
     assert!(

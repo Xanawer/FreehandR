@@ -318,6 +318,16 @@ impl FileLock {
         Ok(FileLock { file })
     }
 
+    /// A lock that others may share, or None while someone holds it alone.
+    pub(crate) fn try_shared(path: &Path) -> io::Result<Option<FileLock>> {
+        let file = Self::open(path)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(Some(FileLock { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     /// The lock now, or None when another process holds it.
     pub fn try_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
         let file = Self::open(path)?;

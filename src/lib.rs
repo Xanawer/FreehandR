@@ -24,6 +24,7 @@ mod platform;
 mod process;
 pub mod projects;
 pub mod pyjson;
+pub mod questions;
 pub mod render;
 pub mod repl;
 pub mod rich;

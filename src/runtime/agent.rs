@@ -653,6 +653,9 @@ pub struct CacheWire {
     pub tokens: i64,
 }
 
+/// The usage of a refresh, or the status of the error that answered it.
+type CacheAnswer = Result<Value, Option<u16>>;
+
 /// The prompt-cache refreshes during one command.
 struct KeepAlive {
     interval: Duration,
@@ -660,7 +663,7 @@ struct KeepAlive {
     stop_at: f64,
     budget: Option<f64>,
     left: u64,
-    running: Option<(std::sync::mpsc::Receiver<Result<Value, Option<u16>>>, Arc<AtomicBool>)>,
+    running: Option<(std::sync::mpsc::Receiver<CacheAnswer>, Arc<AtomicBool>)>,
 }
 
 impl Drop for KeepAlive {
@@ -671,6 +674,8 @@ impl Drop for KeepAlive {
     }
 }
 
+/// Waits up to the given time; true once commands may run.
+pub type ToolsGate = Box<dyn Fn(Duration) -> bool + Send>;
 pub type PreBash = Box<dyn Fn(&str) -> Option<String> + Send>;
 pub type PostBash = Box<dyn Fn(&str, i64, f64) + Send>;
 pub type Observer = Box<dyn FnMut(&str, &Value) + Send>;
@@ -732,8 +737,8 @@ pub struct Agent {
     /// Whether the last `submit` put its message in the transcript. It returns before that when the session runs
     /// in another process or a stop came first, and the message is then still the caller's.
     pub submitted: bool,
-    /// Work that overlaps the first request but must finish before a command can change files.
-    pub tools_gate: Option<std::sync::mpsc::Receiver<()>>,
+    /// Work that overlaps the first request but should finish before a command can change files.
+    pub tools_gate: Option<ToolsGate>,
     req: Option<i64>,
     summary: String,
     pending_summaries: Vec<String>,
@@ -3271,8 +3276,11 @@ because waiting does not start a server"),
                 } else {
                     Value::Null
                 };
-                if let Some(gate) = self.tools_gate.take() {
-                    let _ = gate.recv();
+                if let Some(gate) = self.tools_gate.take_if(|_| name == "bash") {
+                    // Polled, so that Stop works while the work is slow.
+                    while !gate(Duration::from_millis(50)) {
+                        self.check_cancel()?;
+                    }
                     self.check_cancel()?;
                 }
                 self.observe_with("tool_start", || json!({"name": &name, "args": &args, "output": &output}));
