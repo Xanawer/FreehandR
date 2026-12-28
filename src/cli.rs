@@ -492,7 +492,7 @@ fn run_command(argv: Vec<String>) -> i32 {
         return 2;
     }
     if let Some(task) = args.task.clone() {
-        return run_print(&task, &cwd, overrides, args.json, args.cont, args.resume.clone());
+        return run_print(&task, &cwd, overrides, args.json, args.cont, args.resume.clone(), args.fork);
     }
     crate::repl::run_interactive(&cwd, &args, overrides)
 }
@@ -552,8 +552,18 @@ pub(crate) fn resume_overrides(cfg: &mut Map<String, Value>, overrides: &Map<Str
     None
 }
 
+/// A problem before anything ran. A script reading the events still gets its result line.
+fn startup_error(problem: &str, code: &str, as_json: bool) -> i32 {
+    eprintln!("{problem}");
+    if as_json {
+        let line = json!({"type": "result", "status": "error", "error_code": code, "summary": problem});
+        println!("{}", crate::pyjson::dumps(&line));
+    }
+    2
+}
+
 /// Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the task is the
-/// next message of an earlier session; `-` reads the task from standard input.
+/// next message of an earlier session, or with *fork* of a copy of it; `-` reads the task from standard input.
 pub fn run_print(
     task: &str,
     cwd: &Path,
@@ -561,6 +571,7 @@ pub fn run_print(
     as_json: bool,
     cont: bool,
     resume: Option<String>,
+    fork: bool,
 ) -> i32 {
     let mut task = task.to_string();
     if task.trim() == "-" {
@@ -568,16 +579,16 @@ pub fn run_print(
         let _ = std::io::stdin().read_to_string(&mut task);
     }
     if task.trim().is_empty() {
-        eprintln!("No task: give it after -p, or use `-p -` and write it to standard input.");
-        return 2;
+        let problem = "No task: give it after -p, or use `-p -` and write it to standard input.";
+        return startup_error(problem, "empty_task", as_json);
     }
     let mut d: Option<PathBuf> = None;
     match resume.as_deref() {
         Some(id) if !id.is_empty() => match session::find(id) {
             Some(found) => d = Some(found),
             None => {
-                eprintln!("No single session matches '{id}' (see `freehand sessions --all`).");
-                return 2;
+                let problem = format!("No single session matches '{id}' (see `freehand sessions --all`).");
+                return startup_error(&problem, "session_not_found", as_json);
             }
         },
         _ if cont || resume.is_some() => match session::for_cwd(cwd, false).first() {
@@ -586,12 +597,22 @@ pub fn run_print(
         },
         _ => {}
     }
+    if let Some(old) = d.as_mut().filter(|_| fork) {
+        // Go on in a copy: the session picked stays as it was.
+        let name = |d: &Path| d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match session::fork(old) {
+            Ok(new) => {
+                eprintln!("Forked {} into {}.", name(old), name(&new));
+                *old = new;
+            }
+            Err(e) => return startup_error(&e, "fork_failed", as_json),
+        }
+    }
     let (rc, summary) = match d {
         Some(d) => run_headless(&d, as_json, Some(task.trim()), &overrides),
         None => {
             if let Some(problem) = new_effort_problem(cwd, &overrides) {
-                eprintln!("{problem}");
-                return 2;
+                return startup_error(&problem, "invalid_request", as_json);
             }
             let trusted = session::trust(cwd) == Some(true);
             if !trusted && (!session::project_files(cwd).is_empty() || session::has_project_skills(cwd)) {
@@ -616,14 +637,7 @@ pub fn run_print(
                 // before any request: the service would only answer 401
                 let _ = std::fs::remove_dir_all(&d);
                 let _ = std::fs::remove_dir_all(calltrace::trace_dir(&d));
-                eprintln!("{problem}");
-                if as_json {
-                    println!(
-                        "{}",
-                        crate::pyjson::dumps(&json!({"type": "result", "status": "error", "summary": problem}))
-                    );
-                }
-                return 2;
+                return startup_error(&problem, "credentials", as_json);
             }
             let expanded = crate::usercommands::expand(cwd, task.trim(), trusted).filter(|s| !s.is_empty());
             let text = expanded.as_deref().unwrap_or_else(|| task.trim());
@@ -710,7 +724,7 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             // The message index and cancellation cleanup belong to the same locked turn.
             agent
                 .submit_guarded(
-                    message,
+                    agent::Prompt { text: message.into(), resume: None, interactive: false },
                     vec![],
                     false,
                     stopped,
@@ -1609,13 +1623,30 @@ fn cmd_sessions(
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
             let _ = std::io::stdin().lock().read_line(&mut answer);
+            if answer.is_empty() {
+                eprintln!("\nNo answer; nothing was deleted (use -y).");
+                return 1;
+            }
             if answer.trim().to_lowercase() != "y" {
                 return 1;
             }
         }
-        if let Err(e) = std::fs::remove_dir_all(&d) {
-            eprintln!("{e}");
-            return 1;
+        // Never from under a turn that is running, here or in another window.
+        match util::FileLock::try_exclusive(&d.join(".state/session.lock")) {
+            Ok(Some(_lock)) => {
+                if let Err(e) = std::fs::remove_dir_all(&d) {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            }
+            Ok(None) => {
+                eprintln!("The model is working on this session in another Freehand window or terminal.");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
         }
         let _ = std::fs::remove_dir_all(calltrace::trace_dir(&d));
         println!("Deleted {}", d.file_name().unwrap().to_string_lossy());

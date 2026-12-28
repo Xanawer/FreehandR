@@ -196,7 +196,7 @@ impl Store {
         (*self.load_arc()).clone()
     }
 
-    fn write_private(&self, path: &Path, text: &str) -> std::io::Result<()> {
+    pub(crate) fn write_private(&self, path: &Path, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

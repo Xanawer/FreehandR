@@ -233,7 +233,8 @@ impl Hub {
             ["api", "additional-directories"] => {
                 let project = self.search_location(q)?.1;
                 let settings = session::load_settings();
-                json!({"directories":project.map(|p| session::additional_directories(&p, &settings)).unwrap_or_default()})
+                let paths = project.map(|p| session::additional_directories(&p, &settings));
+                json!({"directories":paths.unwrap_or_default()})
             }
             ["api", "archived"] => self.archived(q),
             ["api", "search"] => self.search(q)?,

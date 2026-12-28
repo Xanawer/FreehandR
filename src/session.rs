@@ -2473,11 +2473,14 @@ mod tests {
             let docs = docs.canonicalize().unwrap();
             assert!(set_additional_directory(&project, &project, ".", false).is_err());
             assert!(set_additional_directory(&project, &project, "../nowhere", false).is_err());
-            assert_eq!(set_additional_directory(&project, &project, "'../docs'", false).unwrap(), [docs.clone()]);
+            assert_eq!(
+                set_additional_directory(&project, &project, "'../docs'", false).unwrap(),
+                std::slice::from_ref(&docs)
+            );
             assert_eq!(file_search_roots(&project, Some(&project)), [project.clone(), docs.clone()]);
-            assert_eq!(file_search_roots(&docs, Some(&docs)), [docs.clone()]);
+            assert_eq!(file_search_roots(&docs, Some(&docs)), std::slice::from_ref(&docs));
             std::fs::remove_dir(&docs).unwrap();
-            assert_eq!(file_search_roots(&project, Some(&project)), [project.clone()]);
+            assert_eq!(file_search_roots(&project, Some(&project)), std::slice::from_ref(&project));
             assert!(set_additional_directory(&project, &project, "../docs", true).unwrap().is_empty());
         });
     }
@@ -2760,7 +2763,8 @@ mod tests {
         std::fs::write(d.join("log/journal.jsonl"), journal).unwrap();
         // Both expected texts are what Python's export_markdown printed for this session.
         let head = "# 20261211-000000-abcdef\n\nFreehand session `20261211-000000-abcdef` · None · openai-responses \
-                    None · started None\n\n## You\n\nsplit\u{2028}me\n\n## You\n\nhello\n\n````console\n$ printf demo\n";
+                    None · started None\n\n## You\n\nsplit\u{2028}me\n\n\
+                    ## You\n\nhello\n\n````console\n$ printf demo\n";
         assert_eq!(export_markdown(&d, 2), format!("{head}one\n… 2 lines …\nfour\n[exit 0, 0.1s]\n````\n"));
         assert_eq!(export_markdown(&d, 60), format!("{head}one\ntwo\nthree\nfour\n[exit 0, 0.1s]\n````\n"));
     }

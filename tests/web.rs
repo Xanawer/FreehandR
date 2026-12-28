@@ -33,6 +33,7 @@ fn sandbox() -> (tempfile::TempDir, PathBuf, PathBuf, Command) {
         .env("HOME", &root)
         .env("SHELL", "/bin/bash")
         .env("FREEHAND_HOME", &home)
+        .env("FREEHAND_CATALOG_SYNC", "off")
         .current_dir(&cwd)
         .arg("web");
     (tmp, cwd, home, cmd)

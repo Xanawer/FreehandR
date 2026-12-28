@@ -87,6 +87,7 @@ impl Pty {
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &home)
             .env("FREEHAND_HOME", &freehand_home)
+            .env("FREEHAND_CATALOG_SYNC", "off")
             .env("SSH_TTY", "test")
             .env("TERM", "xterm-256color")
             .env("LANG", "en_US.UTF-8")
@@ -1768,4 +1769,39 @@ fn a_terminal_opened_while_another_window_works_shows_the_finished_turn_once() {
     std::thread::sleep(Duration::from_millis(2500));
     let shown = quit_and_read(&mut pty);
     assert_once_in_order(&shown, &["› from terminal", "terminal reply", "› from browser", "browser reply"]);
+}
+
+fn asks(id: &str, args: serde_json::Value) -> Reply {
+    let item = json!({"type": "function_call", "id": id, "call_id": id, "name": "request_user_input",
+        "arguments": args.to_string()});
+    Reply::Sse(sse(&[
+        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+        json!({"type": "response.completed", "response": {"status": "completed", "usage": usage()}}),
+    ]))
+}
+
+#[test]
+fn a_question_is_answered_above_the_input_and_the_status_line_stays_with_the_person() {
+    let questions = json!([{"title": "Which colour?", "options": ["Red", "Blue"]}, {"title": "What size?"}]);
+    let fake = serve(vec![asks("q1", json!({"wait": true, "questions": questions})), responses_text("Noted.")]);
+    let status = json!({"status_line": {"command": "cat >/dev/null; echo my status"}});
+    let mut pty = Pty::start_config(&fake.base, false, &[], status);
+    pty.wait_for("for shortcuts", 1);
+    pty.wait_for("my status", 1);
+    pty.send("choose for me\r");
+    pty.wait_for("Which colour?", 1);
+    pty.wait_for("F2 to answer", 1);
+    pty.send("\x1bOQ"); // F2
+    pty.wait_for("esc returns to your message", 1);
+    pty.send("\x1b[B\x1b[B\r"); // the second choice, then on to the next question
+    pty.wait_for("What size?", 1);
+    pty.send("Large\r");
+    pty.wait_for("Noted.", 1);
+    let reqs = fake.requests.lock().unwrap();
+    let sent = reqs[1].body["input"].to_string();
+    assert!(sent.contains("Blue") && sent.contains("Large") && !sent.contains("my status"), "{sent}");
+    drop(reqs);
+    pty.wait_input("Noted.", "Ask anything");
+    let shown = quit_and_read(&mut pty);
+    assert_once_in_order(&shown, &["Asked 2 questions", "Which colour?", "Blue", "What size?", "Large", "Noted."]);
 }

@@ -102,7 +102,10 @@ impl Repl {
                     return false;
                 }
             };
-        new.log = self.log.take();
+        crate::hooks::session_end(&self.dir, &self.cwd);
+        if let Some(log) = self.log.take() {
+            new.on_screen(log);
+        }
         new.overrides = std::mem::take(&mut self.overrides);
         *self = new;
         *self.stage.lock() = super::Stage::default();

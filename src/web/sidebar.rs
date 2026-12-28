@@ -157,6 +157,7 @@ impl Hub {
         let cwd = self.location(q)?;
         let settings = session::load_settings_arc();
         let options = projects::Settings::from_map(&settings);
+        session::sync_catalog_later();
         let found = self.listed();
         let aliases = &options.projects.names;
         let mut rows = self.rows(&found, aliases);

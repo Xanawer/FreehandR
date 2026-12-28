@@ -37,7 +37,7 @@
     "More actions…": "更多操作…", "Export…": "导出…", "Loading changes…": "正在加载改动…",
     "Archived conversations": "已归档会话", "Search in the sidebar": "在侧栏中搜索",
     "Welcome to FreehandR": "欢迎使用 FreehandR", "Give the model a freehand.": "让模型放手去做。",
-    "Connect a model to start": "连接模型即可开始", "Give the model a freehand.": "让模型放手去做。",
+    "Connect a model to start": "连接模型即可开始",
     "Your model. Your files. Room to get things done.": "用你选择的模型，在你的文件里，把想法变成成果。",
     "Local file": "本地文件", "Attached files": "附件",
     "Add images or files (or paste, or drop them here)": "添加图片或文件（也可以粘贴或拖入）",

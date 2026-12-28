@@ -257,8 +257,8 @@ impl Conversation {
                         "not_sent":unsent,"returned_images":imgs,"kept":kept})
                 }
                 Err(TurnError::SessionBusy(_)) => json!({"type":"turn_end","status":"error","not_sent":text.as_slice(),
-                    "give_back":text.as_slice(),"summary":"The model is working on this session in another Freehand window \
-                    or terminal; your message was not sent."}),
+                    "give_back":text.as_slice(),"summary":"The model is working on this session in another \
+                    Freehand window or terminal; your message was not sent."}),
                 Err(TurnError::Io(message)) => json!({"type":"turn_end","status":"error","summary":message}),
             };
             v.suggestion = suggestion;

@@ -102,7 +102,7 @@ fn failure() -> Value {
 fn serve_worker() -> Option<()> {
     let mut reader = io::stdin().lock();
     let hello = read(&mut reader)?;
-    let mut client = mcp::Client::direct(&hello["spec"], Duration::from_secs(120), Arc::default(), false).ok()?;
+    let mut client = mcp::Client::direct("", &hello["spec"], Duration::from_secs(120), Arc::default(), false).ok()?;
     while let Some(msg) = read(&mut reader) {
         let reply = match s(&msg, "method") {
             "tools" => client.tools().map(Value::Array),

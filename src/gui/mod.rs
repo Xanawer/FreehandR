@@ -67,6 +67,7 @@ fn viewport() -> egui::ViewportBuilder {
 
 /// Open the window in *start*, or on *session* when one is given.
 pub fn run(start: Option<PathBuf>, session: Option<PathBuf>) -> i32 {
+    crate::session::sync_catalog_later();
     let options = eframe::NativeOptions { viewport: viewport(), ..Default::default() };
     match eframe::run_native("FreehandR", options, Box::new(move |cc| Ok(Box::new(App::new(cc, start, session))))) {
         Ok(()) => 0,
