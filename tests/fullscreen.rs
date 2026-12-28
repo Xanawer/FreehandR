@@ -766,7 +766,8 @@ fn queued_pastes_can_be_taken_back_and_images_wait_for_their_own_turn() {
     pty.wait_for("Worked for", 2);
     assert_eq!(last_user_text(&fake.requests.lock().unwrap()[1]), format!("{body} question again"));
     pty.send("\r");
-    pty.wait_for("Worked for", 3);
+    // A redraw repeats lines, so the screen alone does not say that the last turn has run.
+    wait_until(|| fake.requests.lock().unwrap().len() == 3, "the third request", &pty);
     let requests = fake.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[2].body["input"].to_string().contains("data:image/png;base64,"));
