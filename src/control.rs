@@ -1,9 +1,10 @@
 //! A live session and the events shared by the editor and browser interfaces. Each submission owns the
 //! agent and releases its session lock only after recording both ends of the checkpoint.
 mod events;
+pub(crate) mod history;
 pub(crate) mod timeline;
 use crate::runtime::{
-    agent::{Agent, TurnError},
+    agent::{Agent, Prompt, TurnError},
     images::image_part,
 };
 use crate::snapshots::{Changes, Checkpoint, Snapshots};
@@ -119,12 +120,30 @@ impl Session {
         self.agent.sync();
         let asked = if asked.trim().is_empty() { "(see the image)" } else { asked.trim() };
         let text = self.context() + asked;
+        self.run(asked, Prompt::from(&text), images, emit, end)
+    }
+
+    /// Send the failed model call of `turn` again. Its message is not sent twice.
+    pub fn resume(&mut self, turn: i64, emit: Listener, end: impl FnOnce(&Path, &Outcome)) -> Outcome {
+        self.agent.sync();
+        self.run("Try again", Prompt::resume(turn), vec![], emit, end)
+    }
+
+    fn run(
+        &mut self,
+        asked: &str,
+        prompt: Prompt,
+        images: Images,
+        emit: Listener,
+        end: impl FnOnce(&Path, &Outcome),
+    ) -> Outcome {
+        let resuming = prompt.resume.is_some();
         let parts = images.iter().filter_map(|(_, bytes)| image_part(bytes)).collect();
         let begin = Instant::now();
         let mut skipped = None;
         self.agent.observer = Some(events::observer(self.agent.h.clone(), emit.clone()));
         let result = self.agent.submit_recorded(
-            &text,
+            prompt,
             parts,
             false,
             Agent::interrupted_with_reply,
@@ -132,7 +151,7 @@ impl Session {
                 for (_, bytes) in &images {
                     inputs::store_image(&agent.h, bytes)?;
                 }
-                Checkpoint::begin(agent, self.snaps.clone(), asked)
+                Checkpoint::start(agent, self.snaps.clone(), asked, resuming)
             },
             |checkpoint, agent, result| {
                 skipped = checkpoint.record(agent, |record| emit(record));

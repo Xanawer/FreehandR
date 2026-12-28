@@ -142,6 +142,11 @@ fn pick_remote(text: &str) -> &str {
     }
 }
 
+/// A read the header makes by itself.
+fn peek(root: &Path, args: &[&str]) -> String {
+    look(root, args).unwrap_or_default().trim().to_owned()
+}
+
 pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> {
     if !session::may_be_git_repo(cwd) {
         return Ok(json!({"repo":false}));
@@ -152,9 +157,10 @@ pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> 
     let root = &dir;
     let (st, remotes, branches_raw, main) = std::thread::scope(|sc| {
         let st_h = sc.spawn(|| status_v2(root));
-        let rem_h = sc.spawn(|| query(root, &["remote"]));
-        let br_h = sc
-            .spawn(|| git(root, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"]));
+        let rem_h = sc.spawn(|| peek(root, &["remote"]));
+        let br_h = sc.spawn(|| {
+            look(root, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])
+        });
         let main = main_tree(root);
         (st_h.join().unwrap(), rem_h.join().unwrap(), br_h.join().unwrap(), main)
     });
@@ -167,12 +173,12 @@ pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> 
     let need_ahead = upstream.is_empty() && !branch.is_empty() && !st.initial;
     let (ahead_opt, head, web_raw) = std::thread::scope(|sc| {
         let ahead_h =
-            need_ahead.then(|| sc.spawn(|| query(root, &["rev-list", "--count", "HEAD"]).parse().unwrap_or(0)));
+            need_ahead.then(|| sc.spawn(|| peek(root, &["rev-list", "--count", "HEAD"]).parse().unwrap_or(0)));
         let head_h = (!remote.is_empty()).then(|| {
             let r = format!("refs/remotes/{remote}/HEAD");
-            sc.spawn(move || query(root, &["symbolic-ref", "--quiet", "--short", &r]))
+            sc.spawn(move || peek(root, &["symbolic-ref", "--quiet", "--short", &r]))
         });
-        let web = if remote.is_empty() { String::new() } else { query(root, &["remote", "get-url", remote]) };
+        let web = if remote.is_empty() { String::new() } else { peek(root, &["remote", "get-url", remote]) };
         (ahead_h.map(|h| h.join().unwrap()), head_h.map(|h| h.join().unwrap()).unwrap_or_default(), web)
     });
     if let Some(n) = ahead_opt {
@@ -193,6 +199,12 @@ pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> 
     let mut data = json!({"repo":true,"root":root,"branch":branch,"changes":files.len(),"upstream":upstream,
         "changed":changed,"ahead":ahead,"behind":behind,"remote":remote,"default":base,"web":web,
         "worktree":&main!=root,"main":main,"gh":gh,"branches":branches,"pr":pr});
+    let target = if upstream.is_empty() {
+        (!remote.is_empty() && !branch.is_empty()).then(|| (remote.to_string(), branch.clone()))
+    } else {
+        push_target(root, &branch)
+    };
+    data["push_to"] = json!(target.map(|(r, b)| format!("{r}/{b}")).unwrap_or_default());
     data["quick"] = quick(&data);
     Ok(data)
 }
@@ -229,20 +241,61 @@ pub(in crate::web) fn new_worktree(cwd: &Path, raw: &str, base: &str, grouped: b
     Ok((Path::new(path.as_ref()).canonicalize()?, out))
 }
 
-fn push(root: &Path) -> Result<String> {
+/// Where a push of the current branch goes: the branch, the remote, the branch there, and whether to set the
+/// upstream. From the repository's state alone, so it can be shown first and checked again right before.
+fn push_plan(root: &Path, upstream: Option<&str>) -> Result<(String, String, String, bool)> {
     let branch = query(root, &["branch", "--show-current"]);
     if branch.is_empty() {
         return Err(problem(400, "Switch to a branch before pushing."));
     }
-    if !query(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_empty() {
-        return long(root, &["push"]);
-    }
+    branch_name(root, &branch)?;
     let remotes = git(root, &["remote"])?;
-    let remote = pick_remote(&remotes);
-    if remote.is_empty() || remote.starts_with('-') {
+    if remotes.trim().is_empty() {
         return Err(problem(400, "Add a remote in the Git panel before pushing."));
     }
-    long(root, &["push", "--set-upstream", remote, &branch])
+    // By its exact name: never an option, an empty or an unknown name.
+    let known = |name: &str| {
+        if name.is_empty() || name.starts_with('-') || !remotes.lines().any(|r| r == name) {
+            return Err(problem(400, "Choose a configured remote."));
+        }
+        Ok(name.to_string())
+    };
+    if let Some(name) = upstream {
+        return Ok((branch.clone(), known(name)?, branch, true));
+    }
+    if query(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_empty() {
+        return Ok((branch.clone(), known(pick_remote(&remotes))?, branch, true));
+    }
+    let (remote, into) = push_target(root, &branch).ok_or_else(|| {
+        problem(409, "Git's configuration does not name one branch this push would update. Push from a terminal.")
+    })?;
+    Ok((branch, known(&remote)?, into, false))
+}
+
+/// Push the current branch to the one branch the plan names, as one explicit refspec: push.default or a remote's
+/// push refspecs cannot widen it. `expect` is the "remote/branch" the confirmation showed. If that changed, nothing
+/// is pushed and the person confirms again.
+pub(super) fn push(root: &Path, upstream: Option<&str>, expect: Option<&str>) -> Result<String> {
+    let (branch, remote, into, track) = push_plan(root, upstream)?;
+    if expect.is_some_and(|e| e != format!("{remote}/{into}")) {
+        return Err(problem(
+            409,
+            &format!(
+                "The push target changed to {remote}/{into} after you confirmed. Nothing was pushed; check the branch \
+                 and remote, then push again."
+            ),
+        ));
+    }
+    let refspec = format!("refs/heads/{branch}:refs/heads/{into}");
+    branch_name(root, &into)?;
+    // The repository's config does not choose the program run on the other side (a command-line --receive-pack wins
+    // over remote.<name>.receivepack; a -c one would not), nor an ext:: transport.
+    let mut args = vec!["-c", "protocol.ext.allow=never", "push", "--receive-pack=git-receive-pack"];
+    if track {
+        args.push("--set-upstream");
+    }
+    args.extend(["--", &remote, &refspec]);
+    long(root, &args)
 }
 
 fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
@@ -258,7 +311,7 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
         ));
     }
     if s(&state, "upstream").is_empty() || state["ahead"] != 0 {
-        push(root)?;
+        push(root, None, d["expect"].as_str())?;
     }
     hub.pull_requests.cache.lock().unwrap().0.remove(&(root.into(), branch.into()));
     if state["gh"] == true {
@@ -350,7 +403,7 @@ impl Hub {
             out = commit(root, d, true)?;
         }
         if matches!(op, "commit-push" | "push-auto") {
-            out += &push(root)?;
+            out += &push(root, None, d["expect"].as_str())?;
         }
         if op == "create-pr" {
             let mut pr = create_pr(self, root, d)?;

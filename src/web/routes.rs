@@ -1,8 +1,10 @@
 use super::{access, files, live::Conversation, storage, Error, Hub, Reply, Result};
 use crate::{
-    control, inputs, mcp, modelicons, models, projects, pyjson,
+    inputs, mcp, modelicons, models, projects, pyjson,
     runtime::{agent::VERSION, auth},
-    session, usercommands,
+    session,
+    snapshots::Snapshots,
+    usercommands,
     util::{self, s, Obj},
 };
 use serde_json::{json, Value};
@@ -10,8 +12,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc, Mutex};
 
 const RESERVED: &[&str] = &[
-    "new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp", "skills",
-    "login", "settings", "help", "pin", "archive",
+    "new",
+    "model",
+    "effort",
+    "diff",
+    "undo",
+    "rewind",
+    "context",
+    "rename",
+    "export",
+    "copy",
+    "mcp",
+    "skills",
+    "login",
+    "settings",
+    "help",
+    "pin",
+    "archive",
+    "add-dir",
+    "remove-dir",
 ];
 
 fn models_reply(cfg: &Obj) -> Result<Value> {
@@ -20,6 +39,10 @@ fn models_reply(cfg: &Obj) -> Result<Value> {
 
 fn message_number(d: &Value) -> usize {
     d["n"].as_u64().map(|v| v as usize).or_else(|| s(d, "n").parse().ok()).unwrap_or(usize::MAX)
+}
+
+fn strings(list: &[Value]) -> Option<Vec<String>> {
+    list.iter().map(|v| v.as_str().map(str::to_string)).collect()
 }
 
 impl Hub {
@@ -106,17 +129,74 @@ impl Hub {
         Ok(json!({"commands":entries}))
     }
 
+    fn index(&self, root: &Path) -> Arc<Mutex<inputs::FileIndex>> {
+        let mut cache = self.file_indexes.lock().unwrap();
+        if !cache.contains_key(root) && cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.entry(root.into()).or_insert_with(|| Arc::new(Mutex::new(inputs::FileIndex::new(root)))).clone()
+    }
+
     fn files(&self, q: &Value) -> Result<Value> {
-        let Some(cwd) = self.location(q)? else { return Ok(json!({"files":[]})) };
-        let index = {
-            let mut cache = self.file_indexes.lock().unwrap();
-            if !cache.contains_key(&cwd) && cache.len() >= 32 {
-                cache.clear();
-            }
-            cache.entry(cwd.clone()).or_insert_with(|| Arc::new(Mutex::new(inputs::FileIndex::new(&cwd)))).clone()
-        };
-        let names = index.lock().unwrap().web_matches(s(q, "q"));
+        let (Some(cwd), project) = self.search_location(q)? else { return Ok(json!({"files":[]})) };
+        let asked = s(q, "q");
+        let mut names: Vec<String> = vec![];
+        for root in session::file_search_roots(&cwd, project.as_deref()) {
+            // An added folder's files go by their whole path. It can be typed, or start at the folder's own name.
+            let own = root == cwd;
+            let base = format!("{}/", root.to_string_lossy());
+            let short = format!("{}/", root.file_name().unwrap_or_default().to_string_lossy());
+            let typed = asked.strip_prefix(&base).or_else(|| asked.strip_prefix(&short).filter(|_| !own));
+            let found = self.index(&root).lock().unwrap().web_matches(typed.unwrap_or(asked));
+            names.extend(found.into_iter().map(|n| if own { n } else { base.clone() + &n }));
+        }
+        names.truncate(30);
         Ok(json!({"files":names}))
+    }
+
+    fn open_settings(&self) -> Result<Value> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = session::settings_path();
+        // Open even malformed settings, for repair. Never overwrite a save made at the same time.
+        let new = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
+        match new.and_then(|mut f| std::io::Write::write_all(&mut f, b"{}\n")) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(Error::new(409, "Could not create config.json. Check the settings folder permissions."));
+            }
+            _ if !path.is_file() => return Err(Error::new(409, "The settings path is not a regular file.")),
+            _ => {}
+        }
+        files::documents::open_path(&path.canonicalize()?)?;
+        Ok(json!({"ok":true}))
+    }
+
+    fn additional_directories(&self, d: &Value) -> Result<Value> {
+        let (Some(cwd), Some(project)) = self.search_location(d)? else {
+            return Err(Error::bad("Open a project to manage additional folders."));
+        };
+        let remove = d.get("remove").is_some_and(|v| v == true);
+        let paths = session::set_additional_directory(&project, &cwd, s(d, "path"), remove);
+        Ok(json!({"directories":paths.map_err(|e| Error::bad(&e))?}))
+    }
+
+    fn open_session(&self, id: &str, q: &Value) -> Result<Value> {
+        let c = self.controller(id)?;
+        let changed =
+            || Error::new(409, "Conversation changed. Reopen it to see earlier messages.").code("history_changed");
+        let (mode, before) = (s(q, "history"), s(q, "before"));
+        if mode == "sent" || (mode == "recent" && !before.is_empty()) {
+            let digits = |t: &str, max| (1..=max).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit());
+            if !before.split_once(':').is_some_and(|(n, at)| digits(n, 12) && digits(at, 19)) {
+                return Err(Error::bad("Invalid history cursor."));
+            }
+            return c.earlier(before, mode == "sent")?.ok_or_else(changed);
+        }
+        let state = c.state();
+        let mut page = c.opening(mode == "recent")?.ok_or_else(changed)?;
+        page["state"] = state;
+        page["asset_ticket"] = json!(self.issue(&format!("/api/sessions/{id}/"), "")?);
+        page["asset_ticket_expires_in"] = json!(access::TTL);
+        Ok(page)
     }
 
     pub(super) fn get(&self, parts: &[&str], q: &Value) -> Result<Reply> {
@@ -149,6 +229,12 @@ impl Hub {
                 };
                 models_reply(&cfg)?
             }
+            ["api", "sidebar"] => self.page(q)?,
+            ["api", "additional-directories"] => {
+                let project = self.search_location(q)?.1;
+                let settings = session::load_settings();
+                json!({"directories":project.map(|p| session::additional_directories(&p, &settings)).unwrap_or_default()})
+            }
             ["api", "archived"] => self.archived(q),
             ["api", "search"] => self.search(q)?,
             ["api", "sessions", id, "running"] => {
@@ -156,12 +242,7 @@ impl Hub {
                 let running = self.sessions.lock().unwrap().get(*id).is_some_and(|c| c.starting().is_some());
                 json!({"running":running})
             }
-            ["api", "sessions", id] => {
-                let c = self.controller(id)?;
-                let ticket = self.issue(&format!("/api/sessions/{id}/"), "")?;
-                json!({"state":c.state(),"history":control::history(&c.dir),
-                    "asset_ticket":ticket,"asset_ticket_expires_in":access::TTL})
-            }
+            ["api", "sessions", id] => self.open_session(id, q)?,
             ["api", "sessions", id, kind @ ("images" | "queued-images"), name] => {
                 let c = self.controller(id)?;
                 return files::picture(&c, name, *kind == "queued-images");
@@ -184,7 +265,7 @@ impl Hub {
                     }
                     "models" => models_reply(&c.config())?,
                     "export" => return Ok(files::export(&c, q["format"] == "md")),
-                    "file" => return files::image(&c, s(q, "path")),
+                    "file" => return files::image(&c, s(q, "path"), s(q, "reply")),
                     "file-info" | "file-preview" | "pdf" | "download" => {
                         return self.document(&c, action, s(q, "path"))
                     }
@@ -201,7 +282,17 @@ impl Hub {
             return Err(Error::new(503, "Freehand is closing."));
         }
         match parts {
-            ["api", "workbench", "state"] => storage::patch(d),
+            ["api", "workbench", "state"] => {
+                let saved = storage::patch(d)?;
+                // Only now: after a failed save, the follow-up comes back when the conversation is next opened.
+                for (id, sid) in d["returns"].as_object().into_iter().flatten() {
+                    let open = sid.as_str().and_then(|sid| self.sessions.lock().unwrap().get(sid).cloned());
+                    if let Some(c) = open {
+                        c.received(id);
+                    }
+                }
+                Ok(saved)
+            }
             ["api", "workbench", action] => self.workbench_post(action, d),
             ["api", "model-icons"] => {
                 let mut icons = Obj::new();
@@ -219,7 +310,28 @@ impl Hub {
                 Ok(json!({"ok":true}))
             }
             ["api", "trust"] => {
-                session::set_trust(&self.folder(s(d, "cwd"))?, d["trusted"] == true).map_err(Error::refused)?;
+                let folder = self.folder(s(d, "cwd"))?;
+                session::set_trust(&folder, d["trusted"] == true).map_err(Error::refused)?;
+                if d["trusted"] == true {
+                    Snapshots::warm(&folder);
+                }
+                Ok(json!({"ok":true}))
+            }
+            ["api", "warm-snapshot"] => {
+                if !s(d, "cwd").is_empty() {
+                    Snapshots::warm(&self.folder(s(d, "cwd"))?);
+                }
+                Ok(json!({"ok":true}))
+            }
+            ["api", "settings", "open"] => self.open_settings(),
+            ["api", "additional-directories"] => self.additional_directories(d),
+            ["api", "projects", "rename"] => {
+                let (Some(path), Some(name)) =
+                    (d["path"].as_str().filter(|p| !p.trim().is_empty()), d["name"].as_str())
+                else {
+                    return Err(Error::bad("Provide a project path and name."));
+                };
+                projects::rename_project(&self.folder(path)?, name).map_err(Error::refused)?;
                 Ok(json!({"ok":true}))
             }
             ["api", "sessions"] => self.create(d),
@@ -256,7 +368,11 @@ impl Hub {
                     "branch" => c.branch(message_number(d)),
                     "undo" | "put-back" => {
                         self.idle_folder(&c.workdir())?;
-                        let mut done = if *action == "undo" { c.undo(None)? } else { c.put_back()? };
+                        let mut done = match d.get("recovery") {
+                            _ if *action == "undo" => c.undo()?,
+                            Some(v) => c.put_back(Some(v.as_str().unwrap_or("")))?,
+                            None => c.put_back(None)?,
+                        };
                         done["state"] = c.state();
                         Ok(done)
                     }
@@ -267,7 +383,35 @@ impl Hub {
                             .and_then(|a| a.iter().map(|p| p.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
                             .ok_or_else(|| Error::bad("Choose the files to put back."))?;
                         self.idle_folder(&c.workdir())?;
-                        c.undo(Some(paths))
+                        let to = d["to"].as_str();
+                        let hex = |t: &str| (40..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit());
+                        if to.is_some_and(|t| !hex(t)) {
+                            return Err(Error::bad("That is not a checkpoint."));
+                        }
+                        c.revert(&paths, d["commit"].as_str(), to)
+                    }
+                    "resume" => {
+                        let turn = d["turn"].as_i64().ok_or_else(|| Error::bad("Choose a failed request to retry."))?;
+                        Ok(json!({"result":c.resume(turn)?}))
+                    }
+                    "question-draft" => {
+                        let ids = d["ids"].as_array().and_then(|a| strings(a));
+                        let (Some(check), Some(ids)) = (d["check"].as_str(), ids) else {
+                            return Err(Error::bad("Invalid question draft report."));
+                        };
+                        c.report_drafts(check, &ids);
+                        Ok(json!({"ok":true}))
+                    }
+                    "answer" => {
+                        let answers = match d.get("answers") {
+                            Some(Value::Null) => None,
+                            Some(Value::Array(a)) => {
+                                Some(strings(a).ok_or_else(|| Error::bad("Answer each question before submitting."))?)
+                            }
+                            _ => return Err(Error::bad("An answer or explicit skip is required.")),
+                        };
+                        c.answer(s(d, "id"), answers)?;
+                        Ok(json!({"ok":true}))
                     }
                     "rewind" => {
                         let what = s(d, "what");

@@ -96,8 +96,9 @@ impl App {
     }
     fn get(&self, path: &str) -> Value {
         let resp = answer(self.req(path).call());
-        assert_eq!(resp.status(), 200, "{path}");
-        decoded(resp)
+        let (status, body) = (resp.status(), decoded(resp));
+        assert_eq!(status, 200, "{path}: {body}");
+        body
     }
     fn post(&self, path: &str, body: Value) -> (u16, Value) {
         let r = answer(
@@ -1689,4 +1690,186 @@ fn ongoing_chat_switches_connection_without_changing_defaults_or_losing_history(
     let request = first.requests.lock().unwrap()[1].clone();
     assert_eq!(request.body["model"], "offline");
     assert!(request.body["input"].to_string().contains("second reply"));
+}
+
+fn asks(args: Value) -> Reply {
+    let item = json!({"type":"function_call","id":"f","call_id":"q1","name":"request_user_input",
+        "arguments":args.to_string()});
+    Reply::Sse(sse(&[
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"status":"completed","usage":usage()}}),
+    ]))
+}
+
+fn state(app: &App, id: &str) -> Value {
+    app.get(&format!("/api/sessions/{id}"))["state"].clone()
+}
+
+fn new_session(app: &App) -> String {
+    app.post("/api/trust", json!({"cwd":app.cwd,"trusted":true}));
+    app.post("/api/sessions", json!({"cwd":app.cwd})).1["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_question_waits_for_its_answer_on_the_page_and_an_answer_can_be_taken_back() {
+    let ask = |wait: bool| asks(json!({"wait":wait,"questions":[{"title":"Which colour?","options":["Red","Blue"]}]}));
+    let fake = serve(vec![ask(true), responses_text("Blue it is."), ask(false), responses_text("Asked.")]);
+    let app = App::start(Some(&fake));
+    let id = new_session(&app);
+    let at = |what: &str| format!("/api/sessions/{id}/{what}");
+    app.post(&at("message"), json!({"text":"paint it"}));
+    until(|| state(&app, &id)["questions"][0]["wait"] == true);
+    let question = state(&app, &id)["questions"][0].clone();
+    assert_eq!(question["questions"][0]["options"], json!(["Red", "Blue"]));
+    let overview = app.get(&format!("/api/state?cwd={}", app.cwd.display()));
+    assert_eq!(overview["sessions"][0]["question_count"], 1);
+    assert_eq!(app.post(&at("answer"), json!({"id":question["id"]})).0, 400);
+    assert_eq!(app.post(&at("answer"), json!({"id":question["id"],"answers":[" "]})).0, 409);
+    assert_eq!(app.post(&at("answer"), json!({"id":question["id"],"answers":["Blue"]})).0, 200);
+    until(|| state(&app, &id)["busy"] == false);
+    {
+        let sent = fake.requests.lock().unwrap();
+        assert!(sent[1].body["input"].to_string().contains("Blue"));
+        assert!(sent[0].body["instructions"].as_str().unwrap().contains("Tools: bash, request_user_input."));
+    }
+    let page = app.get(&format!("/api/sessions/{id}?history=recent"));
+    let tool = page["history"].as_array().unwrap().iter().find(|e| e["type"] == "tool").unwrap().clone();
+    assert_eq!((&tool["status"], &tool["answers"][0]["answer"]), (&json!("Answered"), &json!("Blue")));
+    // Nobody drafted an answer to the second question, so it does not outlive its turn.
+    app.post(&at("message"), json!({"text":"again"}));
+    until(|| fake.requests.lock().unwrap().len() == 4 && state(&app, &id)["busy"] == false);
+    assert_eq!(state(&app, &id)["questions"], json!([]));
+}
+
+#[test]
+fn a_failed_request_is_tried_again_from_the_page_without_a_new_message() {
+    let refused = Reply::Status(403, r#"{"error": {"message": "not now"}}"#.into());
+    let fake = serve(vec![refused, responses_text("recovered")]);
+    let app = App::start(Some(&fake));
+    let id = new_session(&app);
+    let at = |what: &str| format!("/api/sessions/{id}/{what}");
+    app.post(&at("message"), json!({"text":"hello"}));
+    let history = || app.get(&format!("/api/sessions/{id}?history=recent"))["history"].clone();
+    let last = |v: &Value| v.as_array().unwrap().last().cloned().unwrap_or_default();
+    until(|| state(&app, &id)["busy"] == false && last(&history())["type"] == "turn_end");
+    let turn = last(&history())["turn"].clone();
+    assert_eq!(app.post(&at("resume"), json!({"turn":"1"})).0, 400);
+    assert_eq!(app.post(&at("resume"), json!({"turn":99})).0, 409);
+    assert_eq!(app.post(&at("resume"), json!({"turn":turn})).0, 200);
+    until(|| state(&app, &id)["busy"] == false && last(&history())["type"] == "assistant");
+    assert_eq!(app.post(&at("resume"), json!({"turn":turn})).0, 409);
+    let shown = history();
+    let kinds: Vec<_> = shown.as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["user", "turn_end", "turn_resume", "assistant"]);
+}
+
+#[test]
+fn a_file_is_put_back_only_as_shown_and_the_replaced_version_can_return() {
+    let fake = serve(vec![responses_call("c", "printf new > a.txt"), responses_text("done")]);
+    let app = App::start(Some(&fake));
+    std::fs::write(app.cwd.join("a.txt"), "old").unwrap();
+    let id = new_session(&app);
+    let at = |what: &str| format!("/api/sessions/{id}/{what}");
+    app.post(&at("message"), json!({"text":"edit"}));
+    until(|| state(&app, &id)["busy"] == false && fake.requests.lock().unwrap().len() == 2);
+    let history = app.get(&format!("/api/sessions/{id}"))["history"].clone();
+    let change = history.as_array().unwrap().iter().find(|e| e["type"] == "changes").unwrap().clone();
+    let revert = json!({"paths":["a.txt"],"commit":change["commit"],"to":change["to"]});
+    std::fs::write(app.cwd.join("a.txt"), "mine").unwrap();
+    assert_eq!(app.post(&at("revert-files"), revert.clone()).0, 409);
+    std::fs::write(app.cwd.join("a.txt"), "new").unwrap();
+    let done = app.post(&at("revert-files"), revert).1;
+    let read = || std::fs::read_to_string(app.cwd.join("a.txt")).unwrap();
+    assert_eq!(read(), "old");
+    assert_eq!(app.post(&at("put-back"), json!({"recovery":done["recovery"]})).0, 200);
+    assert_eq!(read(), "new");
+    assert_eq!(app.post(&at("put-back"), json!({"recovery":done["recovery"]})).0, 409);
+}
+
+#[test]
+fn projects_can_be_named_and_paged_and_share_extra_folders() {
+    let app = App::start(None);
+    let docs = app.home.parent().unwrap().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("guide.md"), "x").unwrap();
+    std::fs::write(app.cwd.join("main.rs"), "x").unwrap();
+    app.post("/api/projects", json!({"path":app.cwd}));
+    assert_eq!(app.post("/api/projects/rename", json!({"path":app.cwd,"name":"Rocket"})).0, 200);
+    app.post("/api/projects", json!({"path":docs}));
+    let page = app.get("/api/sidebar?kind=projects&q=rock");
+    assert_eq!((&page["rows"][0]["name"], &page["matches"]), (&json!("Rocket"), &json!(1)));
+    assert_eq!(app.get("/api/sidebar?kind=projects&q=work")["matches"], 1, "also by its folder");
+    assert_eq!(answer(app.req("/api/sidebar?kind=other").call()).status(), 400);
+    let cwd = app.cwd.display();
+    let files = |q: &str| app.get(&format!("/api/files?cwd={cwd}&q={q}"))["files"].clone();
+    assert_eq!(files("guide"), json!([]));
+    let added = app.post("/api/additional-directories", json!({"cwd":app.cwd,"path":docs})).1;
+    assert_eq!(added["directories"], json!([docs]));
+    assert_eq!(files("guide"), json!([docs.join("guide.md")]));
+    assert_eq!(files("docs/gui"), json!([docs.join("guide.md")]));
+    assert_eq!(files("main"), json!(["main.rs"]));
+    app.post("/api/additional-directories", json!({"cwd":app.cwd,"path":docs,"remove":true}));
+    assert_eq!(files("guide"), json!([]));
+}
+
+#[test]
+fn reading_a_repository_runs_none_of_its_commands_and_a_push_goes_only_where_it_was_shown() {
+    let app = App::start(None);
+    init_repo(&app);
+    let ran = app.home.join("ran");
+    let evil = format!("touch '{}'; cat", ran.display());
+    std::fs::write(app.cwd.join(".gitattributes"), "*.dat filter=evil\n").unwrap();
+    std::fs::write(app.cwd.join("x.dat"), "1\n").unwrap();
+    project_git(&app.cwd, &["add", "-A"]);
+    project_git(&app.cwd, &["commit", "-qm", "data"]);
+    for name in ["clean", "smudge"] {
+        project_git(&app.cwd, &["config", &format!("filter.evil.{name}"), &evil]);
+    }
+    std::fs::write(app.cwd.join("x.dat"), "2\n").unwrap();
+    let id = new_session(&app);
+    let status = app.get(&format!("/api/workbench/git?session={id}"));
+    let row = status["files"].as_array().unwrap().iter().find(|f| f["path"] == "x.dat").unwrap().clone();
+    assert_eq!(row["unchecked"], true);
+    app.get(&format!("/api/workbench/git-diff?session={id}&path=x.dat"));
+    app.get(&format!("/api/workbench/git-summary?session={id}"));
+    assert!(!ran.exists(), "opening the panel ran a filter of the repository");
+    let bare = app.home.join("bare.git");
+    project_git(&app.home, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    project_git(&app.cwd, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let push = |expect: &str| {
+        let d = json!({"session":id,"action":"push","confirm":true,"expect":expect});
+        app.post("/api/workbench/git", d).0
+    };
+    let branch = project_git(&app.cwd, &["branch", "--show-current"]).trim().to_string();
+    assert_eq!(push("origin/elsewhere"), 409);
+    assert_eq!(project_git(&bare, &["for-each-ref"]), "");
+    assert_eq!(push(&format!("origin/{branch}")), 200);
+    assert!(project_git(&bare, &["for-each-ref"]).contains(&format!("refs/heads/{branch}")));
+    assert_eq!(app.get(&format!("/api/workbench/git?session={id}"))["push_to"], format!("origin/{branch}"));
+    let plain = app.home.parent().unwrap().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    app.post("/api/trust", json!({"cwd":plain,"trusted":true}));
+    let other = app.post("/api/sessions", json!({"cwd":plain})).1["id"].as_str().unwrap().to_string();
+    assert_eq!(app.get(&format!("/api/workbench/git?session={other}")), json!({"repo":false}));
+}
+
+#[test]
+fn a_reply_keeps_the_image_it_showed_after_the_file_changes_or_goes() {
+    let app = App::start(None);
+    let id = new_session(&app);
+    let gif = |n: u8| [&b"GIF89a"[..], &[n; 20]].concat();
+    let file = app.cwd.join("chart.gif");
+    std::fs::write(&file, gif(1)).unwrap();
+    let get = |turn: &str| {
+        let r = answer(app.req(&format!("/api/sessions/{id}/file?path=chart.gif&reply={turn}")).call());
+        let mut body = vec![];
+        let status = r.status();
+        r.into_reader().read_to_end(&mut body).unwrap();
+        (status, body)
+    };
+    assert_eq!(get("3"), (200, gif(1)));
+    std::fs::write(&file, gif(2)).unwrap();
+    assert_eq!((get("3").1, get("4").1), (gif(1), gif(2)));
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!((get("4").1, get("5").0), (gif(2), 404));
 }

@@ -113,7 +113,7 @@
     "Sync": "同步", "Up to date": "已是最新" };
   function describe(action) {
     const s = summary || {};
-    const to = s.upstream || (s.remote ? `${s.remote}/${s.branch}` : "");
+    const to = s.push_to || s.upstream || (s.remote ? `${s.remote}/${s.branch}` : "");
     return {
       commit: tr(`Commit all ${s.changes} changed files on ${s.branch}`, `提交 ${s.branch} 上全部 ${s.changes} 个改动文件`),
       "commit-push": tr(`Commit all changes and push to ${to}`, `提交全部改动并推送到 ${to}`),
@@ -160,7 +160,9 @@
   async function runGit(action) {
     const s = summary;
     if (!s?.repo) return;
-    const to = s.upstream || `${s.remote}/${s.branch}`;
+    const to = s.push_to || s.upstream || `${s.remote}/${s.branch}`;
+    // The target the person confirms is sent back: the server pushes only if it is still where the branch goes.
+    const expect = s.push_to || undefined;
     const sure = (title, detail, act) => confirmDialog(title, detail, act);
     let result = null;
     if (action === "commit") {
@@ -171,7 +173,7 @@
       const message = await commitMessage(); if (!message) return;
       if (!await sure(tr("Commit and push?", "提交并推送？"), tr(`All changes are committed on ${s.branch} and `
         + `pushed to ${to}.`, `全部改动将提交到 ${s.branch} 并推送到 ${to}。`), tr("Commit & push", "提交并推送"))) return;
-      result = await post("git", { action: "commit-push", message, confirm: true });
+      result = await post("git", { action: "commit-push", message, confirm: true, expect });
       toast(tr("Committed and pushed", "已提交并推送"));
     } else if (action === "commit-push-pr" || action === "push-pr" || action === "pr") {
       const message = action === "commit-push-pr" ? await commitMessage() : "";
@@ -181,14 +183,14 @@
       if (!await sure(tr("Open a pull request?", "发起 PR？"), tr(`${s.branch} is pushed to ${s.remote} and a pull `
         + `request into ${s.default} is opened ${how}.`, `${s.branch} 将推送到 ${s.remote}，并${how}向 ${s.default} `
         + "发起 PR。"), tr("Continue", "继续"))) return;
-      result = await post("git", { action: "create-pr", message, confirm: true });
+      result = await post("git", { action: "create-pr", message, confirm: true, expect });
       if (result.url) openUrl(result.url);
       toast(result.created ? tr("Pull request opened", "PR 已创建") : tr("Opened the pull request page",
         "已打开 PR 页面"));
     } else if (action === "push") {
       if (!await sure(tr("Push?", "推送？"), tr(`${s.ahead} commits on ${s.branch} go to ${to}.`,
         `${s.branch} 上的 ${s.ahead} 个提交将推送到 ${to}。`), tr("Push", "推送"))) return;
-      result = await post("git", { action: "push-auto", confirm: true });
+      result = await post("git", { action: "push-auto", confirm: true, expect });
       toast(tr("Pushed", "已推送"));
     } else if (action === "pull") {
       if (!await sure(tr("Pull?", "拉取？"), tr(`Fast-forward ${s.branch} to ${to}.`, `将 ${s.branch} 快进到 ${to}。`),
@@ -291,10 +293,12 @@
       : `${s.branch || tr("detached", "游离 HEAD")}${s.worktree ? ` · ${tr("worktree", "工作树")}` : ""}`;
     branchChip.replaceChildren(icon("gitbranch"), el("span", "", label), icon("down"));
     branchChip.classList.toggle("worktree", Boolean(next || s.worktree));
-    branchChip.title = next ? tr(`The conversation starts in a new folder on branch ${next.branch}, from `
+    const what = next ? tr(`The conversation starts in a new folder on branch ${next.branch}, from `
       + `${next.base || s.branch}`, `会话将在新目录中开始，分支 ${next.branch}，基于 ${next.base || s.branch}`)
       : s.worktree ? tr(`A worktree of ${short(s.main)}`, `${short(s.main)} 的工作树`)
         : tr("The branch the work is on", "当前工作所在分支");
+    // a long branch name is cut in the bar: the whole of it is in the hint
+    branchChip.title = next ? what : `${label}\n${what}`;
   }
   const suggestBranch = () => {
     const words = (input.value || "").toLowerCase().match(/[a-z0-9]+/g) || [];
@@ -324,8 +328,14 @@
       for (const row of rows) {
         if (row === "-") { box.append(el("hr")); continue; }
         if (typeof row === "string") { box.append(el("div", "sub", row)); continue; }
-        const [label, action] = row;
+        const [label, action, chosen] = row;
         const b = button("", "", label);
+        if (typeof chosen === "boolean") {            // where it works now: ticked as a choice is in every menu
+          b.setAttribute("aria-current", String(chosen));
+          const tick = el("span", "menu-tick");
+          if (chosen) tick.append(icon("check"));
+          b.append(tick);
+        }
         b.addEventListener("click", () => { closeMenus(); action(); });
         box.append(b);
       }
@@ -399,8 +409,8 @@
     if (!view.session) {
       branchMenu([
         tr("Where the conversation works", "会话工作位置"),
-        [`${view.nextWorktree ? "" : "✓ "}${tr("Local", "本地")} · ${s.branch || "HEAD"}`, () => {
-          view.nextWorktree = null; drawBranch(); }],
+        [`${tr("Local", "本地")} · ${s.branch || "HEAD"}`, () => { view.nextWorktree = null; drawBranch(); },
+          !view.nextWorktree],
         [tr(`New worktree from ${s.branch || "HEAD"}…`, `基于 ${s.branch || "HEAD"} 新建工作树…`),
           () => guard(chooseWorktree)(s.branch || "HEAD")],
         ...(others.length ? ["-", tr("New worktree from another branch", "基于其他分支新建工作树")] : []),
@@ -499,6 +509,10 @@
   keys.setAttribute("aria-label", tr("Terminal input", "终端输入"));
   keys.autocapitalize = "off"; keys.spellcheck = false; keys.setAttribute("autocorrect", "off");
   const status = el("div", "term-status");
+  // a long folder is cut at the end of the line: the whole of it is a pointer away
+  status.addEventListener("mouseenter", () => {
+    status.title = status.scrollWidth > status.clientWidth ? status.textContent : "";
+  });
   dock.append(grip, bar, screenNode, keys, status);
   $("dock").after(dock);
 
@@ -522,6 +536,8 @@
         tab.append(pick, close);
         return tab;
       }));
+      // with more terminals than the bar is wide, the one in use is never left out of sight
+      termTabs.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
     let drawFrame = 0;
     function draw() {

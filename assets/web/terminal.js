@@ -21,6 +21,8 @@
     || (code >= 0xffe0 && code <= 0xffe6) || (code >= 0x1f300 && code <= 0x1f64f) || (code >= 0x1f900 &&
       code <= 0x1f9ff)
     || (code >= 0x20000 && code <= 0x3fffd));
+  // Combining marks do not advance the cursor. Bound the text retained in one cell, in UTF-16 code units.
+  const MAX_CELL_UNITS = 64;
   const blank = (attr) => ({ ch: " ", attr });
   const PLAIN = Object.freeze({ fg: null, bg: null, bold: false, dim: false, italic: false, underline: false,
     inverse: false });
@@ -190,7 +192,19 @@
       else if (this.y < this.rows - 1) this.y++;
     }
     put(ch) {
-      const code = ch.codePointAt(0), width = wide(code) ? 2 : 1;
+      const code = ch.codePointAt(0);
+      if (code >= 0x300 && /[\p{Mn}\p{Me}]/u.test(ch)) {
+        // A leading mark has no base. In particular, never overwrite the first character after CR.
+        if (!this.pendingWrap && this.x === 0) return;
+        const line = this.lines[this.y];
+        // At the margin x still points to the last cell; a wide glyph stores its text in its first cell.
+        let at = this.pendingWrap ? this.x : this.x - 1;
+        if (line[at]?.ch === "") at--;
+        const cell = line[at];
+        if (cell && cell.ch.length + ch.length <= MAX_CELL_UNITS) cell.ch += ch;
+        return;
+      }
+      const width = wide(code) ? 2 : 1;
       if (this.pendingWrap || this.x + width > this.cols) {
         this.x = 0; this.newline();
         this.pendingWrap = false;

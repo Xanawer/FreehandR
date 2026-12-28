@@ -380,21 +380,14 @@ impl<H: Host> Questions<H> {
         let mut state = self.state.lock().unwrap();
         let Some(request) = state.replied.remove(key) else { return false };
         state.pending.push(request);
-        drop(state);
-        self.host.changed();
         true
     }
 
+    /// Drop every question. Like `reopen`, the caller shows the change with its own.
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap();
-        state.checks.clear();
-        state.drafts.clear();
+        *state = State::default();
         self.moved.notify_all();
-        if !state.pending.is_empty() {
-            state.pending.clear();
-            drop(state);
-            self.host.changed();
-        }
     }
 
     /// Wait until something is asked, answered or cleared, for an interface that polls.

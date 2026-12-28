@@ -38,6 +38,82 @@ fn run(root: &Path, program: &str, args: &[&str], timeout: u64) -> Result<String
     }
     Ok(util::clip(&String::from_utf8_lossy(&out.stdout), 1_000_000))
 }
+/// What reading a repository never needs, and what its own config could otherwise make a read start: hooks (a status
+/// that refreshes the index runs post-index-change) and a signature check (log.showSignature runs gpg.program). It
+/// takes no optional lock and writes no index either.
+const READ_ONLY: &[&str] = &["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"];
+
+/// The content filters Git is configured with here, from any config file.
+fn filters(root: &Path) -> Vec<String> {
+    let found = query(root, &["config", "-z", "--includes", "--get-regexp", r"^filter\."]);
+    let mut names: Vec<String> = found
+        .split('\0')
+        .filter_map(|entry| entry.lines().next()?.strip_prefix("filter.")?.rsplit_once('.'))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Git that only reads, for what the panels show by themselves: no command the repository's config names is run.
+/// Content filters are off, so a file that one of them converts may look changed: see `unchecked`.
+fn read_git(root: &Path, names: &[String], args: &[&str]) -> Result<String> {
+    let mut own: Vec<String> = READ_ONLY.iter().map(|s| s.to_string()).collect();
+    for name in names {
+        for var in ["clean=", "smudge=", "process=", "required=false"] {
+            own.extend(["-c".to_string(), format!("filter.{name}.{var}")]);
+        }
+    }
+    let args: Vec<&str> = own.iter().map(String::as_str).chain(args.iter().copied()).collect();
+    run(root, "git", &args, 20)
+}
+
+/// The same for refs and history, where no file contents are converted.
+fn look(root: &Path, args: &[&str]) -> Result<String> {
+    read_git(root, &[], args)
+}
+
+/// Mark the changed files whose filter was turned off: they may not really have changed.
+fn unchecked(root: &Path, names: &[String], files: &mut [Value]) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<String> = files.iter().map(|f| s(f, "path").to_string()).collect();
+    let mut filtered = std::collections::HashSet::new();
+    // In groups that fit a command line.
+    for group in paths.chunks(200) {
+        let mut args = vec!["check-attr", "-z", "filter", "--"];
+        args.extend(group.iter().map(String::as_str));
+        let out = read_git(root, names, &args)?;
+        let fields: Vec<&str> = out.split('\0').collect();
+        let hit = |f: &&[&str]| f.len() == 3 && names.iter().any(|n| n == f[2]);
+        filtered.extend(fields.chunks(3).filter(hit).map(|f| f[0].to_string()));
+    }
+    for f in files {
+        f["unchecked"] = json!(filtered.contains(s(f, "path")) && !matches!(s(f, "worktree"), "?" | "D"));
+    }
+    Ok(())
+}
+
+/// Where a push of `branch` goes when it has an upstream: the remote Git pushes to, and there the branch it tracks if
+/// that is the upstream's remote, else the same name. Exactly this is pushed, so it is also what is shown before.
+fn push_target(root: &Path, branch: &str) -> Option<(String, String)> {
+    if branch.is_empty() || branch.starts_with('-') {
+        return None;
+    }
+    let config = |key: &str| look(root, &["config", "--get", key]).unwrap_or_default().trim().to_string();
+    let upstream = config(&format!("branch.{branch}.remote"));
+    if upstream.is_empty() || upstream == "." {
+        return None;
+    }
+    let first = [config(&format!("branch.{branch}.pushRemote")), config("remote.pushDefault")];
+    let remote = first.into_iter().find(|r| !r.is_empty()).unwrap_or_else(|| upstream.clone());
+    let merge = config(&format!("branch.{branch}.merge"));
+    let tracked = merge.strip_prefix("refs/heads/").filter(|_| remote == upstream);
+    Some((remote, tracked.unwrap_or(branch).to_string()))
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<String> {
     run(root, "git", args, 20)
 }
@@ -71,14 +147,19 @@ fn relative(root: &Path, raw: &str) -> Result<String> {
     let path = root.join(raw);
     let rel = path.strip_prefix(root).map_err(|_| outside())?;
     let mut clean = PathBuf::new();
-    for part in rel.components() {
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
         match part {
             std::path::Component::Normal(v) if !v.eq_ignore_ascii_case(".git") => clean.push(v),
             std::path::Component::CurDir => {}
             _ => return Err(outside()),
         }
         let component = root.join(&clean);
-        if component.is_symlink() && !component.canonicalize().is_ok_and(|p| p.starts_with(root)) {
+        // Git tracks the link at the path itself. Its target may be missing or outside the repository.
+        if parts.peek().is_some()
+            && component.is_symlink()
+            && !component.canonicalize().is_ok_and(|p| p.starts_with(root))
+        {
             return Err(outside());
         }
     }
@@ -109,7 +190,10 @@ fn porcelain_code(ch: u8) -> &'static str {
 }
 
 fn status_v2(root: &Path) -> Result<StatusV2> {
-    let text = git(root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"])?;
+    // Submodules are compared by the commit they are at, not by a status in each: their own config is not read.
+    let args = ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignore-submodules=dirty"];
+    let names = filters(root);
+    let text = read_git(root, &names, &args)?;
     let mut fields = text.split_terminator('\0');
     let mut out = StatusV2 {
         files: Vec::new(),
@@ -163,11 +247,12 @@ fn status_v2(root: &Path) -> Result<StatusV2> {
             out.files.push(json!({"index":x,"worktree":y,"path":path,"from":Value::Null}));
         }
     }
+    unchecked(root, &names, &mut out.files)?;
     Ok(out)
 }
 
 fn worktrees(root: &Path) -> Result<Vec<Value>> {
-    let listing = git(root, &["worktree", "list", "--porcelain", "-z"])?;
+    let listing = look(root, &["worktree", "list", "--porcelain", "-z"])?;
     let mut trees = vec![];
     for block in listing.split("\0\0") {
         let mut row = Obj::new();
@@ -185,9 +270,9 @@ fn worktrees(root: &Path) -> Result<Vec<Value>> {
 fn status(root: &Path) -> Result<Value> {
     let (st, branches, remotes, stashes, trees) = std::thread::scope(|sc| {
         let st_h = sc.spawn(|| status_v2(root));
-        let br_h = sc.spawn(|| git(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]));
-        let rem_h = sc.spawn(|| git(root, &["remote"]));
-        let stash_h = sc.spawn(|| git(root, &["stash", "list"]));
+        let br_h = sc.spawn(|| look(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]));
+        let rem_h = sc.spawn(|| look(root, &["remote"]));
+        let stash_h = sc.spawn(|| look(root, &["stash", "list"]));
         let trees = worktrees(root);
         (st_h.join().unwrap(), br_h.join().unwrap(), rem_h.join().unwrap(), stash_h.join().unwrap(), trees)
     });
@@ -196,17 +281,23 @@ fn status(root: &Path) -> Result<Value> {
     let log = if branches.is_empty() {
         String::new()
     } else {
-        git(root, &["log", "-30", "--format=%h%x09%an%x09%ar%x09%s"])?
+        look(root, &["log", "-30", "--format=%h%x09%an%x09%ar%x09%s"])?
     };
     let remotes = remotes?;
     let stashes = stashes?;
-    Ok(json!({"root":root,"branch":st.branch,
+    let push_to = if st.upstream.is_empty() { None } else { push_target(root, &st.branch) };
+    let push_to = push_to.map(|(remote, branch)| format!("{remote}/{branch}")).unwrap_or_default();
+    Ok(json!({"push_to":push_to,"root":root,"branch":st.branch,
         "branches":branches.lines().collect::<Vec<_>>(),"log":log,"files":st.files,
         "upstream":st.upstream,"ahead":st.ahead,"behind":st.behind,"worktrees":trees?,
         "remotes":remotes.lines().collect::<Vec<_>>(),"stashes":stashes.lines().collect::<Vec<_>>()}))
 }
 
 pub(super) fn read(cwd: &Path, action: &str, d: &Value) -> Result<Value> {
+    // A folder outside any repository is an ordinary place to talk, not something broken to try again.
+    if action == "git" && crate::util::which("git").is_some() && session::git_root(cwd).is_none() {
+        return Ok(json!({"repo":false}));
+    }
     let root = &root(cwd)?;
     let mut result = json!({});
     let patch = match action {
@@ -216,12 +307,14 @@ pub(super) fn read(cwd: &Path, action: &str, d: &Value) -> Result<Value> {
             if !(4..=64).contains(&rev.len()) || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(problem(400, "Invalid commit ID."));
             }
-            git(root, &["show", "--no-ext-diff", "--no-textconv", "--no-color", rev, "--"])?
+            read_git(root, &filters(root), &["show", "--no-ext-diff", "--no-textconv", "--no-color", rev, "--"])?
         }
         _ => {
             let path = relative(root, s(d, "path"))?;
             result["path"] = json!(path);
-            if d["untracked"] == "1" {
+            if d["untracked"] == "1" && root.join(&path).is_symlink() {
+                format!("+{}", root.join(&path).read_link()?.to_string_lossy())
+            } else if d["untracked"] == "1" {
                 let file = folders::inside(root, &path)?;
                 let bytes = crate::web::files::read(&file, 1_000_000, "This file is too large to show as a diff.")
                     .map_err(|_| problem(400, "This file is too large to show as a diff."))?;
@@ -230,12 +323,13 @@ pub(super) fn read(cwd: &Path, action: &str, d: &Value) -> Result<Value> {
                     Err(_) => "Binary file. Open the file preview instead.".into(),
                 }
             } else {
-                let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+                let mut args =
+                    vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty"];
                 if d["staged"] == "1" {
                     args.push("--cached");
                 }
                 args.extend(["--", path.as_str()]);
-                git(root, &args)?
+                read_git(root, &filters(root), &args)?
             }
         }
     };
@@ -338,16 +432,9 @@ impl Hub {
             "remote-add" | "remote-remove" => remote(root, d, op == "remote-add")?,
             "fetch" | "pull" | "push" => {
                 confirm(d, "Confirm the remote operation.")?;
-                let upstream = s(d, "upstream");
-                if op == "push" && !upstream.is_empty() {
-                    if !mcp::valid_name(upstream) || !git(root, &["remote"])?.lines().any(|v| v == upstream) {
-                        return Err(problem(400, "Choose a configured remote."));
-                    }
-                    let branch = query(root, &["branch", "--show-current"]);
-                    if branch.is_empty() {
-                        return Err(problem(400, "Switch to a branch before setting its upstream."));
-                    }
-                    long(root, &["push", "--set-upstream", upstream, &branch])?
+                if op == "push" {
+                    let upstream = Some(s(d, "upstream")).filter(|u| !u.is_empty());
+                    flow::push(root, upstream, d["expect"].as_str())?
                 } else if op == "pull" {
                     long(root, &["pull", "--ff-only"])?
                 } else {

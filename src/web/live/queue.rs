@@ -7,11 +7,20 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{thread, time::Instant};
 
+/// What starts a turn: a message, or a failed model call to send again.
+enum Input {
+    Message(String, Images),
+    Resume(i64),
+}
+
 pub(super) struct FollowUp {
     pub entry: Value,
     pub text: String,
     images: Images,
 }
+
+const ELSEWHERE: &str = "The model is working on this session in another Freehand window or terminal. \
+    Your message stays in the input: send it once that turn is done.";
 
 fn parts(images: &Images) -> Vec<Value> {
     images.iter().filter_map(|(_, b)| image_part(b)).collect()
@@ -59,6 +68,11 @@ impl Conversation {
             }
         }
         let kind = s(&event, "type").to_owned();
+        if kind == "model_call" {
+            v.said.clear();
+            v.said_turn = event["turn"].clone();
+            v.reply_start = journal_size(&self.dir);
+        }
         let Inner { context, cfg, .. } = &mut *v;
         if kind == "usage" {
             context.observe(cfg, &kind, &event["meta"]);
@@ -116,10 +130,7 @@ impl Conversation {
             return Ok(("queued", before));
         };
         if locked(&self.dir) {
-            return Err(Error::refused(
-                "The model is working on this session in another \
-            Freehand window or terminal. Your message stays in the input: send it once that turn is done.",
-            ));
+            return Err(Error::refused(ELSEWHERE));
         }
         if native {
             // A native picker changes the session files between turns, not this cached controller.
@@ -131,19 +142,47 @@ impl Conversation {
         if let Some(e) = session::credentials_problem(&session.agent.cfg) {
             return Err(Error::refused(e));
         }
-        let session = v.session.take().unwrap();
-        session.agent.reset_cancel();
-        self.invalidate_suggestion(&mut v, true);
-        v.since = util::now();
-        v.stopping = false;
+        let session = self.begin(&mut v);
         let n = self.asked_count(&mut v);
         if n == 0 {
             v.first = session::clip_title(text.lines().next().unwrap_or(""), 80)
         }
         self.emit(&mut v, json!({"type":"user","text":text,"images":images.len(),"n":n}));
         let c = self.clone();
-        *self.worker.lock().unwrap() = Some(thread::spawn(move || c.work(session, text, images)));
+        *self.worker.lock().unwrap() = Some(thread::spawn(move || c.work(session, Input::Message(text, images))));
         Ok(("started", before))
+    }
+
+    fn begin(&self, v: &mut Inner) -> Session {
+        let session = v.session.take().unwrap();
+        session.agent.reset_cancel();
+        self.invalidate_suggestion(v, true);
+        v.since = util::now();
+        v.stopping = false;
+        session
+    }
+
+    /// Send the failed model call of `turn` again. A second click must never become a message.
+    pub fn resume(self: &Arc<Self>, turn: i64) -> Result<&'static str> {
+        let mut v = self.inner.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::missing());
+        }
+        if v.session.is_some() && locked(&self.dir) {
+            return Err(Error::refused(ELSEWHERE));
+        }
+        let session = v.session.as_mut().ok_or_else(|| Error::refused("This waits until the model is done."))?;
+        session.agent.sync();
+        if !session.agent.can_resume(turn) {
+            return Err(Error::refused("This failed request is no longer current."));
+        }
+        if let Some(e) = session::credentials_problem(&session.agent.cfg) {
+            return Err(Error::refused(e));
+        }
+        let session = self.begin(&mut v);
+        let c = self.clone();
+        *self.worker.lock().unwrap() = Some(thread::spawn(move || c.work(session, Input::Resume(turn))));
+        Ok("started")
     }
 
     pub fn unqueue(&self, text: &str, id: &str) -> Result<Value> {
@@ -168,61 +207,73 @@ impl Conversation {
             }
         }
         let entry = v.queue.remove(i);
+        self.questions.reopen(&entry.text); // an answer goes back to its question, not to the input
         let state = self.state_of(&v);
         self.emit(&mut v, json!({"type":"unqueued","text":entry.text,"queue_id":entry.entry["id"],"state":state}));
         Ok(state)
     }
 
-    fn work(self: Arc<Self>, mut session: Session, mut text: String, mut images: Images) {
+    fn work(self: Arc<Self>, mut session: Session, mut input: Input) {
         loop {
             let streamed = Arc::downgrade(&self);
             let begin = Instant::now();
             let mut suggestion = Value::Null;
-            let result = session.turn(
-                &text,
-                images,
-                Arc::new(move |e| {
-                    if let Some(conversation) = streamed.upgrade() {
-                        conversation.receive(e);
-                    }
-                }),
-                |dir, result| suggestion = control::record_outcome(dir, result),
-            );
+            let emit = Arc::new(move |e| {
+                if let Some(conversation) = streamed.upgrade() {
+                    conversation.receive(e);
+                }
+            });
+            let end = |dir: &Path, result: &control::Outcome| suggestion = control::record_outcome(dir, result);
+            let (text, result) = match input {
+                Input::Message(text, images) => {
+                    let result = session.turn(&text, images, emit, end);
+                    (Some(text), result)
+                }
+                Input::Resume(turn) => (None, session.resume(turn, emit, end)),
+            };
+            let replied = result.as_ref().is_ok_and(|(status, _)| matches!(status.as_str(), "replied" | "done"));
+            self.questions.finish_turn(replied);
             let elapsed = util::float(util::round(begin.elapsed().as_secs_f64(), 1));
             let mut v = self.inner.lock().unwrap();
             v.refresh(&session);
-            if session.agent.submitted {
+            if session.agent.submitted && text.is_some() {
                 if let Some(n) = &mut v.asked {
                     *n += 1;
                 }
             }
             let mut event = match result {
                 Ok((status, summary)) => json!({"type":"turn_end","status":status,
-                    "summary":if status=="replied"{""}else{&summary},"elapsed_s":elapsed}),
+                    "summary":if status=="replied"{""}else{&summary},"elapsed_s":elapsed,
+                    "turn":session.agent.meta["turn"],"snapshot_warning":session.snapshot_warning}),
                 Err(TurnError::Cancelled) => {
                     let last = control::history(&self.dir);
                     let kept = last.iter().rev().nth(1).is_some_and(|e| e["cut"] == true);
                     let mut unsent = v.queue.iter().map(|q| q.text.clone()).collect::<Vec<_>>();
                     if !session.agent.submitted {
-                        unsent.insert(0, text.clone());
+                        unsent.splice(0..0, text);
                     }
                     let imgs = v.queue.iter().flat_map(|q| returned(&q.images)).collect::<Vec<_>>();
                     json!({"type":"turn_end","status":"interrupted","summary":"","give_back":unsent,
                         "not_sent":unsent,"returned_images":imgs,"kept":kept})
                 }
-                Err(TurnError::SessionBusy(_)) => json!({"type":"turn_end","status":"error","not_sent":[text],
-                    "give_back":[text],"summary":"The model is working on this session in another Freehand window \
+                Err(TurnError::SessionBusy(_)) => json!({"type":"turn_end","status":"error","not_sent":text.as_slice(),
+                    "give_back":text.as_slice(),"summary":"The model is working on this session in another Freehand window \
                     or terminal; your message was not sent."}),
                 Err(TurnError::Io(message)) => json!({"type":"turn_end","status":"error","summary":message}),
             };
-            let ok = matches!(s(&event, "status"), "replied" | "done");
             v.suggestion = suggestion;
-            if ok && !v.stopping {
-                if let Some(next) = v.next(&self.shared) {
+            let mut problem = None;
+            if replied && !v.stopping {
+                // Before taking a follow-up, so that a failed switch returns it unsent.
+                if !v.pending.is_empty() {
+                    problem = self.apply_pending(&mut v, &mut session);
+                    v.refresh(&session);
+                }
+                let next = if problem.is_none() { v.next(&self.shared) } else { None };
+                if let Some(next) = next {
                     self.emit(&mut v, event);
                     self.invalidate_suggestion(&mut v, true);
-                    text = next.text;
-                    images = next.images;
+                    let (text, images) = (next.text, next.images);
                     let pics = parts(&images).into_iter().map(|p| p["image_url"].clone()).collect::<Vec<_>>();
                     let n = self.asked_count(&mut v);
                     self.emit(
@@ -230,6 +281,7 @@ impl Conversation {
                         json!({"type":"user","text":text,"images":images.len(),"n":n,
                         "pics":pics,"queue_id":next.entry["id"]}),
                     );
+                    input = Input::Message(text, images);
                     continue;
                 }
             }
@@ -242,8 +294,11 @@ impl Conversation {
             }
             self.shared.take_pending();
             v.queue.clear();
+            if v.stopping {
+                self.questions.clear();
+            }
             v.stopping = false;
-            let problem = self.apply_pending(&mut v, &mut session);
+            let problem = problem.or_else(|| self.apply_pending(&mut v, &mut session));
             v.refresh(&session);
             v.session = Some(session);
             let state = self.state_of(&v);

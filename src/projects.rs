@@ -7,7 +7,7 @@
 
 use crate::session::{self, Info};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The Python window's theme when none is set.
@@ -21,6 +21,8 @@ pub const MAX_LISTED: usize = 60;
 pub struct WebProjects {
     pub added: Vec<String>,
     pub hidden: Vec<String>,
+    /// The names the person gave their folders. Only shown: a project is still its folder.
+    pub names: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +56,13 @@ impl Settings {
             projects: WebProjects {
                 added: strings(wp.and_then(|w| w.get("added"))),
                 hidden: strings(wp.and_then(|w| w.get("hidden"))),
+                names: wp
+                    .and_then(|w| w.get("names"))
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(p, n)| Some((p.clone(), n.as_str().filter(|n| !n.is_empty())?.to_string())))
+                    .collect(),
             },
         }
     }
@@ -90,9 +99,54 @@ pub(crate) fn list_projects(paths: &[&str], on: bool) -> Result<(), String> {
     let _lock = session::settings_lock().map_err(|e| e.to_string())?;
     let mut data = session::read_settings()?;
     let projects = Settings::from_map(&data).projects;
-    data.insert("web_projects".into(), listed_many(&projects, paths, on));
+    let mut saved = data.get("web_projects").and_then(Value::as_object).cloned().unwrap_or_default();
+    saved.extend(listed_many(&projects, paths, on).as_object().cloned().unwrap_or_default());
+    data.insert("web_projects".into(), Value::Object(saved));
     session::sync_connection(&mut data);
     session::write_settings(&data).map_err(|e| e.to_string())
+}
+
+/// Name a project in the sidebar, or with an empty name go back to its folder's.
+pub(crate) fn rename_project(path: &Path, name: &str) -> Result<(), String> {
+    let _lock = session::settings_lock().map_err(|e| e.to_string())?;
+    let mut data = session::read_settings()?;
+    let mut saved = data.get("web_projects").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut names = saved.get("names").and_then(Value::as_object).cloned().unwrap_or_default();
+    let key = path.to_string_lossy().into_owned();
+    match name.trim() {
+        "" => names.shift_remove(&key),
+        name => names.insert(key, json!(name)),
+    };
+    saved.insert("names".into(), Value::Object(names));
+    data.insert("web_projects".into(), Value::Object(saved));
+    session::write_settings(&data).map_err(|e| e.to_string())
+}
+
+/// The saved name of each folder, otherwise just enough parent folders to tell the projects apart.
+fn names(paths: &[String], saved: &HashMap<String, String>) -> Vec<String> {
+    let parts: Vec<Vec<_>> = paths.iter().map(|p| Path::new(p).components().collect()).collect();
+    let mut counts: HashMap<&[std::path::Component], usize> = HashMap::new();
+    // Renamed folders count too, so editing one label does not change the others.
+    for folders in &parts {
+        for i in 0..folders.len() {
+            *counts.entry(&folders[i..]).or_default() += 1;
+        }
+    }
+    let name = |(path, folders): (&String, &Vec<std::path::Component>)| {
+        if let Some(name) = saved.get(path) {
+            return name.clone();
+        }
+        let n = folders.len();
+        let size = (1..=n).find(|k| *k == n || counts[&folders[n - k..]] == 1).unwrap_or(0);
+        folders[n - size..].iter().collect::<PathBuf>().to_string_lossy().into_owned()
+    };
+    paths.iter().zip(&parts).map(name).collect()
+}
+
+/// Whether a project is found under its shown name or its folder's.
+pub(crate) fn matches(name: &str, path: Option<&Path>, needle: &str) -> bool {
+    let folder = path.and_then(Path::file_name).map(|f| f.to_string_lossy().to_lowercase());
+    name.to_lowercase().contains(needle) || folder.is_some_and(|f| f.contains(needle))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,10 +173,6 @@ fn flag(s: &Info, key: &str) -> bool {
 
 fn row(s: &Info) -> Row {
     Row { dir: s.path.clone(), title: s.title.clone(), asked: s.asked, pinned: flag(s, "pinned") }
-}
-
-fn folder_name(p: &str) -> String {
-    Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())
 }
 
 /// The sidebar's projects (Python `projects`): folders with interactive sessions, the one written to last first,
@@ -157,22 +207,11 @@ pub fn projects(sessions: &[Info], saved: &WebProjects, cwd: Option<&Path>) -> V
     let fresh_known: std::collections::HashSet<String> = fresh.iter().cloned().collect();
     let shown: Vec<String> =
         order.into_iter().chain(fresh).filter(|p| Some(p) == cwd.as_ref() || !hidden.contains(p.as_str())).collect();
-    let names: Vec<String> = shown.iter().map(|p| folder_name(p)).collect();
-    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(names.len());
-    for n in &names {
-        *counts.entry(n.as_str()).or_insert(0) += 1;
-    }
+    let names = names(&shown, &saved.names);
     shown
         .iter()
-        .zip(&names)
-        .map(|(p, n)| {
-            // two folders of one name (~/a/proj, ~/b/proj): the folder above tells them apart
-            let twice = counts.get(n.as_str()).copied().unwrap_or(0) > 1;
-            let parent = Path::new(p).parent().and_then(|x| x.file_name()).map(|x| x.to_string_lossy().into_owned());
-            let name = match parent {
-                Some(par) if twice && !par.is_empty() => format!("{par}/{n}"),
-                _ => n.clone(),
-            };
+        .zip(names)
+        .map(|(p, name)| {
             let missing = !fresh_known.contains(p) && !Path::new(p).is_dir();
             Project { path: Some(PathBuf::from(p)), name, sessions: rows.remove(p).unwrap_or_default(), missing }
         })
@@ -190,6 +229,11 @@ pub fn loose(sessions: &[Info]) -> Vec<Row> {
     out
 }
 
+/// A session's project under the name the person gave it.
+pub(crate) fn project_name(info: &Info, names: &HashMap<String, String>) -> String {
+    info.project().and_then(|p| names.get(&p).cloned()).unwrap_or_else(|| session_project(info))
+}
+
 pub(crate) fn session_project(info: &Info) -> String {
     info.project()
         .map(|p| Path::new(&p).file_name().unwrap_or_default().to_string_lossy().into_owned())
@@ -200,6 +244,7 @@ pub(crate) fn session_project(info: &Info) -> String {
 /// The palette shows title matches immediately and asks a worker to search journals after typing pauses.
 pub(crate) fn search<'a>(
     sessions: &'a [Info],
+    names: &HashMap<String, String>,
     needle: &str,
     full: bool,
     cancelled: impl Fn() -> bool,
@@ -209,7 +254,8 @@ pub(crate) fn search<'a>(
         .take_while(|_| !cancelled())
         .filter(|i| i.interactive() && i.cwd().is_some() && (full || !flag(i, "archived")))
         .filter_map(|i| {
-            if i.title.to_lowercase().contains(needle) || session_project(i).to_lowercase().contains(needle) {
+            let folder = i.project().map(PathBuf::from);
+            if i.title.to_lowercase().contains(needle) || matches(&project_name(i, names), folder.as_deref(), needle) {
                 Some((i, String::new()))
             } else if full {
                 line_match(&i.path, needle).map(|line| (i, line))
@@ -302,7 +348,7 @@ pub fn filter(projects: Vec<Project>, query: &str) -> Vec<Project> {
     projects
         .into_iter()
         .filter_map(|mut p| {
-            if !p.name.to_lowercase().contains(&q)
+            if !matches(&p.name, p.path.as_deref(), &q)
                 && !p.path.as_ref().is_some_and(|d| d.to_string_lossy().to_lowercase().contains(&q))
             {
                 p.sessions.retain(|r| r.title.to_lowercase().contains(&q));
@@ -390,7 +436,11 @@ mod tests {
         }
         let s = |p: &Path| p.to_string_lossy().into_owned();
         let sessions = [info("/s/1", Some(&s(&a)), "t", 1.0, json!({}))];
-        let saved = WebProjects { added: vec![s(&b), s(&c), "/no/such/folder".into()], hidden: vec![s(&a), s(&c)] };
+        let saved = WebProjects {
+            added: vec![s(&b), s(&c), "/no/such/folder".into()],
+            hidden: vec![s(&a), s(&c)],
+            ..Default::default()
+        };
         assert_eq!(names(&projects(&sessions, &saved, None)), ["b"]);
         assert_eq!(names(&projects(&sessions, &saved, Some(&c))), ["c", "b"], "the folder in use is listed");
     }
@@ -404,14 +454,18 @@ mod tests {
 
     #[test]
     fn listing_and_hiding_a_folder_writes_what_the_python_server_writes() {
-        let p = WebProjects { added: vec!["/a".into(), "/b".into()], hidden: vec!["/c".into()] };
+        let p = WebProjects { added: vec!["/a".into(), "/b".into()], hidden: vec!["/c".into()], ..Default::default() };
         assert_eq!(listed(&p, "/c", true), json!({"added": ["/a", "/b", "/c"], "hidden": []}));
         assert_eq!(listed(&p, "/a", false), json!({"added": ["/b"], "hidden": ["/c", "/a"]}));
     }
 
     #[test]
     fn batch_listing_deduplicates_and_only_restores_selected_hidden_projects() {
-        let p = WebProjects { added: vec!["/a".into(), "/b".into()], hidden: vec!["/c".into(), "/d".into()] };
+        let p = WebProjects {
+            added: vec!["/a".into(), "/b".into()],
+            hidden: vec!["/c".into(), "/d".into()],
+            ..Default::default()
+        };
         let saved = listed_many(&p, &["/b", "/c", "/c", "/e"], true);
         assert_eq!(saved, json!({"added": ["/a", "/b", "/c", "/e"], "hidden": ["/d"]}));
     }

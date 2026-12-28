@@ -60,16 +60,28 @@ fn active<T>(dir: &Path, mut map: impl FnMut(Value) -> T) -> Vec<T> {
 
 /// Single-pass journal read returning both active events and per-user-message stored picture lists.
 pub(crate) fn active_events_and_pictures(dir: &Path) -> (Vec<Value>, Vec<Vec<PathBuf>>) {
-    let stored = stored_images(dir);
-    let has_images = !stored.is_empty();
-    let mut files = stored.into_iter();
+    active_page(dir, journal(dir), 0, 0)
+}
+
+/// The same for a part of the journal that `first` turns and `images` attached images come before.
+pub(crate) fn active_page(
+    dir: &Path,
+    journal: Vec<Value>,
+    first: usize,
+    images: usize,
+) -> (Vec<Value>, Vec<Vec<PathBuf>>) {
+    // By number, before any rewind: a missing file must not put another message's attachment in its place.
+    let number = |p: PathBuf| Some((p.file_stem()?.to_str()?.parse::<usize>().ok()?, p));
+    let mut files: HashMap<usize, PathBuf> = stored_images(dir).into_iter().filter_map(number).collect();
+    let has_images = !files.is_empty();
+    let mut next = images + 1;
     let mut events = Vec::new();
     let mut pics: Vec<Option<Vec<PathBuf>>> = Vec::new();
     let mut starts = Vec::new();
-    for ev in journal(dir) {
+    for ev in journal {
         match s(&ev, "kind") {
             "rewind" => {
-                let users = ev["users"].as_u64().unwrap_or(0) as usize;
+                let users = (ev["users"].as_u64().unwrap_or(0) as usize).saturating_sub(first);
                 if let Some(&index) = starts.get(users) {
                     events.truncate(index);
                     if has_images {
@@ -82,12 +94,10 @@ pub(crate) fn active_events_and_pictures(dir: &Path) -> (Vec<Value>, Vec<Vec<Pat
             _ => {}
         }
         if has_images {
-            let p = if ev["kind"] == "user" && !truthy(ev.get("context_only")) {
-                let n = ev["images"].as_u64().unwrap_or_default() as usize;
-                Some(files.by_ref().take(n).collect())
-            } else {
-                None
-            };
+            let n = if ev["kind"] == "user" { ev["images"].as_u64().unwrap_or_default() as usize } else { 0 };
+            let own = ev["kind"] == "user" && !truthy(ev.get("context_only"));
+            let p = own.then(|| (next..next + n).filter_map(|i| files.remove(&i)).collect());
+            next += n;
             pics.push(p);
         }
         events.push(ev);
@@ -226,7 +236,8 @@ pub(crate) fn timeline_from(dir: &Path, events: Vec<Value>) -> Vec<Value> {
                     .then(|| known.get_or_insert_with(|| known_calls(dir)).get(&format!("text:{text}")))
                     .flatten()
                     .and_then(Value::as_str);
-                json!({"kind":kind,"text":whole.unwrap_or(text),"partial":cut && whole.is_none(),"ts":ts})
+                json!({"kind":kind,"text":whole.unwrap_or(text),"partial":cut && whole.is_none(),"ts":ts,
+                    "turn":ev["turn"]})
             }
             "tool_call" => {
                 let raw = s(&ev, "args");
@@ -234,7 +245,7 @@ pub(crate) fn timeline_from(dir: &Path, events: Vec<Value>) -> Vec<Value> {
                 if ev["tool"] == "finish" {
                     json!({"kind":"finish","summary":s(&args,"summary"),"partial":truthy(args.get("_partial")),"ts":ts})
                 } else {
-                    pending = Some(json!({"kind":ev["tool"],"args":args,"result":null}));
+                    pending = Some(json!({"kind":ev["tool"],"args":args,"result":null,"called":ts}));
                     continue;
                 }
             }
@@ -248,12 +259,13 @@ pub(crate) fn timeline_from(dir: &Path, events: Vec<Value>) -> Vec<Value> {
                 "images_before":ev["images_before"],"images_after":ev["images_after"],"viewed":ev["viewed"]}),
             "compaction" | "compaction_failed" => json!({"kind":kind,"tokens_before":ev["tokens_before"],
                 "estimated_tokens_after":ev["estimated_tokens_after"],"error":ev["error"],"archive":ev["archive"]}),
-            "interrupt" => json!({"kind":kind,"ts":ts}),
+            "interrupt" | "turn_resume" => json!({"kind":kind,"ts":ts}),
             "reasoning" => json!({"kind":kind,"text":text,"ts":ts}),
             "changes" => json!({"kind":kind,"files":ev["files"].as_array().cloned().unwrap_or_default(),
                 "commit":ev["commit"],"to":ev["to"]}),
             "refusal" => json!({"kind":kind,"details":ev["details"]}),
-            "turn_end" => json!({"kind":kind,"status":ev["status"],"summary":s(&ev,"summary"),"ts":ts}),
+            "turn_end" => json!({"kind":kind,"status":ev["status"],"summary":s(&ev,"summary"),"ts":ts,
+                "turn":ev["turn"]}),
             "model_call" => json!({"kind":"step","model":ev["model"],"input_tokens":ev["input_tokens"],
                 "cached_tokens":ev["cached_tokens"],"output_tokens":ev["output_tokens"]}),
             _ => continue,

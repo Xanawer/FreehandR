@@ -353,12 +353,21 @@ function highlight(code, lang, useCache = true) {
   return html;
 }
 
-function codeBlock(code, lang) {
-  return `<div class="code"><div class="code-bar"><span>${esc(lang || "")}</span>`
-    + `<span class="code-tools"><button type="button" data-wrap title="Wrap lines" aria-label="Wrap lines"`
-    + ` aria-pressed="false">${glyph("wrap")}</button><button type="button" data-copy title="Copy code"`
-    + ` aria-label="Copy code">${glyph("copy")}</button></span></div>`
-    + `<pre><code>${highlight(code, lang)}</code></pre></div>`;
+function codeBlock(code, lang, previewFences = false) {
+  const preview = previewFences && /^(md|markdown)$/i.test(lang);
+  const modes = preview
+    ? '<button type="button" data-md-view="preview" aria-pressed="true">Preview</button>'
+      + '<button type="button" data-md-view="source" aria-pressed="false">Source</button>'
+    : "";
+  const wrap = preview ? "Unwrap lines" : "Wrap lines";
+  const copy = preview ? "Copy Markdown" : "Copy code";
+  // A Markdown example inside the document is literal code, not another preview inside this one.
+  const rendered = preview ? `<div class="md-preview">${markdown(code, false)}</div>` : "";
+  return `<div class="code${preview ? " wrap" : ""}"><div class="code-bar"><span>${esc(lang || "")}</span>`
+    + `<span class="code-tools">${modes}<button type="button" data-wrap title="${wrap}" aria-label="${wrap}"`
+    + ` aria-pressed="${preview}"${preview ? " hidden" : ""}>${glyph("wrap")}</button>`
+    + `<button type="button" data-copy title="${copy}" aria-label="${copy}">${glyph("copy")}</button></span></div>`
+    + `<pre${preview ? " hidden" : ""}><code>${highlight(code, lang)}</code></pre>${rendered}</div>`;
 }
 
 // ---- math -----------------------------------------------------------------------------------------------------------
@@ -891,7 +900,7 @@ function inline(source) {
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
 }
 
-function markdown(source) {
+function markdown(source, previewFences = true) {
   const lines = String(source).replace(/\r\n?/g, "\n").split("\n");
   const out = [];
   let para = [];
@@ -937,7 +946,7 @@ function markdown(source) {
       flush();
       const body = [];
       for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) body.push(lines[i]);
-      out.push(codeBlock(body.join("\n"), fence[2]));
+      out.push(codeBlock(body.join("\n"), fence[2], previewFences));
     } else if (display && display.html) {
       flush();
       out.push(display.html);
@@ -981,7 +990,7 @@ function markdown(source) {
             for (i++; i < lines.length && !lines[i].trim().startsWith(inner[2]); i++) {
               body.push(lines[i].startsWith(inner[1]) ? lines[i].slice(inner[1].length) : lines[i].trimStart());
             }
-            html += codeBlock(body.join("\n"), inner[3]);
+            html += codeBlock(body.join("\n"), inner[3], previewFences);
             continue;
           }
           const shown = displayMath(i);               // display math in an item, indented with it
@@ -1010,7 +1019,7 @@ function markdown(source) {
       const quote = [];
       for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quote.push(lines[i].replace(/^\s*>\s?/, ""));
       i--;
-      out.push(`<blockquote>${markdown(quote.join("\n"))}</blockquote>`);
+      out.push(`<blockquote>${markdown(quote.join("\n"), previewFences)}</blockquote>`);
     } else if (!line.trim()) {
       flush();
     } else {
@@ -1168,7 +1177,9 @@ function diffHtml(patch, split = false) {
       if (n > longest) longest = n;
     }
     const width = longest + 10;
-    return `<details class="d-file" data-path="${esc(f.path)}" open><summary>${fileIcon(f.path)}${esc(f.path)}`
+    // a path that needs two lines breaks after a folder, not in the middle of a name
+    const path = esc(f.path).replace(/\//g, "/<wbr>");
+    return `<details class="d-file" data-path="${esc(f.path)}" open><summary>${fileIcon(f.path)}<span>${path}</span>`
       + `</summary><div class="d-body${split ? " split" : ""}" style="--split-width:${width}ch">`
       + `${rows.join("")}</div></details>`;
   }).join("");

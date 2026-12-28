@@ -19,6 +19,8 @@ fn files(changes: &Changes) -> Vec<Value> {
 
 impl Conversation {
     fn idle<T>(&self, change: bool, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        // A text reply can end before its checkpoint is saved. Wait for it before, not under, the lock.
+        snapshots::settle(&self.dir.join("snapshots.json"));
         let mut inner = self.inner.lock().unwrap();
         if inner.shell.is_some() || self.closed.load(Ordering::Acquire) {
             return Err(Error::refused(BUSY));
@@ -76,24 +78,45 @@ impl Conversation {
         Ok(diff)
     }
 
-    pub fn undo(&self, paths: Option<Vec<String>>) -> Result<Value> {
+    /// Unlike undo, put back the selected files entirely, with any edits made after the turn. `commit` and `to` are
+    /// the checkpoints the page showed: a changed file is not overwritten without another look.
+    pub fn revert(&self, paths: &[String], commit: Option<&str>, to: Option<&str>) -> Result<Value> {
         self.idle(true, |session| {
             if let Some(msg) = self.snaps.disabled() {
                 return Err(Error::refused(msg));
             }
-            let (entry, done) = if let Some(paths) = paths {
-                let last = self
-                    .snaps
-                    .last()
-                    .ok_or_else(|| Error::refused("There is no checkpoint to put these files back to."))?;
-                let done = self.snaps.restore_paths(s(&last, "commit"), &paths).map_err(restored)?;
-                (last, done)
-            } else {
-                self.snaps
-                    .undo(true, false)
-                    .map_err(restored)?
-                    .ok_or_else(|| Error::refused("Nothing to undo in this session."))?
-            };
+            let last = self
+                .snaps
+                .last()
+                .ok_or_else(|| Error::refused("There is no checkpoint to put these files back to."))?;
+            let start = s(&last, "commit");
+            if commit.is_some_and(|c| c != start) {
+                return Err(Error::refused("The checkpoint changed. Review the latest changes and try again."));
+            }
+            let (before, done) = self.snaps.restore_checked(start, paths, to).map_err(restored)?;
+            let label = s(&last, "label");
+            if !done.is_empty() {
+                let mut reverts = self.reverts.lock().unwrap();
+                reverts.push((before.clone(), start.into(), done.iter().map(|(_, p)| p.clone()).collect()));
+                if reverts.len() > 16 {
+                    reverts.remove(0);
+                }
+                session.agent.notes.push(control::undo_note(label, &done));
+            }
+            Ok(json!({"label":label,"files":files(&done),"recovery":(!done.is_empty()).then_some(before)}))
+        })
+    }
+
+    pub fn undo(&self) -> Result<Value> {
+        self.idle(true, |session| {
+            if let Some(msg) = self.snaps.disabled() {
+                return Err(Error::refused(msg));
+            }
+            let (entry, done) = self
+                .snaps
+                .undo(true, false)
+                .map_err(restored)?
+                .ok_or_else(|| Error::refused("Nothing to undo in this session."))?;
             let label = s(&entry, "label");
             if !done.is_empty() {
                 session.agent.notes.push(control::undo_note(label, &done));
@@ -102,13 +125,24 @@ impl Conversation {
         })
     }
 
-    pub fn put_back(&self) -> Result<Value> {
+    /// Put back what a forced rewind replaced, or with `recovery` what one `revert` did.
+    pub fn put_back(&self, recovery: Option<&str>) -> Result<Value> {
         self.idle(true, |session| {
-            let (before, paths) = self
-                .snaps
-                .overwritten()
-                .ok_or_else(|| Error::refused("There are no overwritten changes to put back."))?;
-            let done = self.snaps.restore_paths(&before, &paths).map_err(restored)?;
+            let mut reverts = self.reverts.lock().unwrap();
+            let done = if let Some(id) = recovery {
+                let at = reverts.iter().position(|r| r.0 == id);
+                let at = at.ok_or_else(|| Error::refused("This file recovery is no longer available."))?;
+                let (before, shown, paths) = &reverts[at];
+                let (_, done) = self.snaps.restore_checked(before, paths, Some(shown)).map_err(restored)?;
+                reverts.remove(at);
+                done
+            } else {
+                let (before, paths) = self
+                    .snaps
+                    .overwritten()
+                    .ok_or_else(|| Error::refused("There are no overwritten changes to put back."))?;
+                self.snaps.restore_paths(&before, &paths).map_err(restored)?
+            };
             if !done.is_empty() {
                 session
                     .agent
@@ -168,6 +202,9 @@ impl Conversation {
             }
             let agent = &mut session.agent;
             t.rewind(agent, n, talk.then_some(cut), code, &changes)?;
+            if talk {
+                self.questions.clear();
+            }
             Ok(json!({"text":if talk {s(user,"text")}else{""},"conversation":talk,
                 "files":if code{changes.len()}else{0},"overwritten":overwritten,
                 "pictures":if talk{user["pictures"].clone()}else{json!([])},"history":control::history(&self.dir)}))

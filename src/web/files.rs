@@ -14,6 +14,9 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// For one image of a message, and for file previews.
+pub(super) const IMAGE_MAX: usize = 4_000_000;
+
 pub(super) fn encoded(s: &str) -> String {
     let mut value = String::new();
     for b in s.bytes() {
@@ -117,7 +120,7 @@ pub(super) fn attached(c: &Conversation, data: &Value) -> Result<Images> {
         let invalid = || Error::bad("An image could not be read.");
         let raw = STANDARD.decode(img["data"].as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
         let name = img["name"].as_str().filter(|v| !v.is_empty()).unwrap_or("image");
-        if raw.len() > 4_000_000 {
+        if raw.len() > IMAGE_MAX {
             return Err(Error::new(413, &format!("{name} is larger than 4 MB.")));
         }
         if image_mime(&raw).is_empty() {
@@ -210,7 +213,36 @@ pub(crate) fn local_image(work: &Path, dir: &Path, raw: &str) -> Option<Vec<u8>>
     (!image_mime(&bytes).is_empty()).then_some(bytes)
 }
 
-pub(super) fn image(c: &Conversation, raw: &str) -> Result<Reply> {
-    let path = resolve(c, raw.strip_prefix("file://").unwrap_or(raw))?;
-    image_reply(read(&path, 20_000_000, "The image is too large to show.")?)
+/// An image a reply shows. With the turn that wrote it, the first one read is kept: a later chart can use the same
+/// temporary file name, and the file can go away.
+pub(super) fn image(c: &Conversation, raw: &str, turn: &str) -> Result<Reply> {
+    const LIMIT: (u64, &str) = (20_000_000, "The image is too large to show.");
+    let named = (1..=16).contains(&turn.len()) && turn.bytes().all(|b| b.is_ascii_digit());
+    // With the blobs a branch copies, never among the numbered attachments.
+    let folder = c.dir.join(crate::runtime::imagefiles::DIRECTORY);
+    let saved = folder.join(format!("reply-{turn}-{}", util::sha_hex(raw.as_bytes())));
+    if named && !folder.is_symlink() {
+        // A damaged copy can be replaced while the original is still there.
+        if let Ok(reply) = read(&saved, LIMIT.0, LIMIT.1).and_then(image_reply) {
+            return Ok(reply);
+        }
+    }
+    let bytes = read(&resolve(c, raw.strip_prefix("file://").unwrap_or(raw))?, LIMIT.0, LIMIT.1)?;
+    if named && !image_mime(&bytes).is_empty() {
+        // A session that cannot be written to still shows the original.
+        let _ = keep(&folder, &saved, &bytes);
+    }
+    image_reply(bytes)
+}
+
+fn keep(folder: &Path, saved: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let _ = fs::DirBuilder::new().mode(0o700).create(folder);
+    if folder.is_symlink() {
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.persist(saved)?;
+    Ok(())
 }
