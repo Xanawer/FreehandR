@@ -23,12 +23,12 @@ use super::auth::{
 use super::calltrace::{trace_dir, Trace};
 use super::compaction;
 use super::http::NetError;
-use super::images;
 use super::persistent;
 use super::pricing::{self, base_model, LONG_CONTEXT_ABOVE};
 use super::progress;
 use super::providers::{self, Call, CallError, Hooks, Provider, Request};
 use super::shellenv;
+use super::{imagefiles, images};
 use crate::pyjson;
 use crate::util::{self, float, round, sha_hex, truthy, FileLock};
 use rand::Rng;
@@ -44,14 +44,14 @@ use std::time::{Duration, Instant};
 
 /// The upstream (Python) version this port follows. It goes where Python writes its version: `meta.json`, the
 /// User-Agent, the JSON events.
-pub const VERSION: &str = "0.1.5";
+pub const VERSION: &str = "0.2.1";
 /// The release of this port: `VERSION`, or `VERSION-r<N>` for a later release on the same upstream version.
 pub const RUST_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RETRY_DELAY_S: f64 = 0.2;
 pub const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
 pub const LOCAL_REFUSED_TRIES: u32 = 3;
 pub const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
-/// Error codes that retrying cannot fix (Sign in with ChatGPT errors-and-recovery, plus API quota exhaustion).
+/// Error codes retrying cannot fix (Sign in with ChatGPT, API quota/auth, and rejected requests).
 pub const NON_RETRYABLE_CODES: &[&str] = &[
     "subscription_sharing_usage_limit_exceeded",
     "subscription_sharing_user_not_eligible",
@@ -71,7 +71,10 @@ pub const NON_RETRYABLE_CODES: &[&str] = &[
     "context_length_exceeded",
     "model_not_found",
     "content_policy_violation",
+    "invalid_prompt",
+    "reasoning_deadline_exceeded",
 ];
+pub const DEADLINE_EXPIRED: &str = "The Persistent reasoning deadline expired.";
 pub const NO_RESULT: &str = "[harness] this tool call has no result: the agent process stopped before it returned";
 
 fn regex(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -119,6 +122,8 @@ fn build_default_config() -> Map<String, Value> {
         "compaction": compaction::defaults(),
         "workdir": "/app",
         "bash_timeout_s": 120,
+        "cache_keepalive_s": 240,
+        "cache_keepalive_max": null,
         "tool_output_max_chars": 40000,
         "image_max_bytes": 4000000,
         "status_line": true,
@@ -146,7 +151,7 @@ fn build_default_config() -> Map<String, Value> {
             "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
             "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider \
                 routes every turn of the session to the same prompt cache",
-            "reasoning_effort": "low | medium | high: reasoning effort of every model call",
+            "reasoning_effort": "reasoning effort or persistent on supported Responses models",
             "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = \
                 none",
             "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
@@ -158,6 +163,11 @@ fn build_default_config() -> Map<String, Value> {
                 turns)",
             "workdir": "cwd of bash and the base for relative paths",
             "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+            "cache_keepalive_s": "anthropic: while a command runs, refresh the prompt cache this many seconds after \
+                the last request began, so that a wait longer than the cache's five-minute lifetime does not make the \
+                next call write the whole context again; null or 0 = never",
+            "cache_keepalive_max": "most refreshes during one command; null = as many as cost less than writing the \
+                context again at the model's prices",
             "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; the \
                 full text is saved under log/outputs/",
             "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -187,8 +197,19 @@ fn build_default_config() -> Map<String, Value> {
     v.as_object().cloned().unwrap()
 }
 
-/// The one tool, bash. Its description names the account commands run as (root in most task containers).
-pub fn tool_specs(user: &str) -> Vec<Value> {
+/// The one tool, bash. Its description names the account commands run as (root in most task containers). Nobody reads
+/// the calls of a headless run, so only an interactive one asks for a description of each command.
+pub fn tool_specs(user: &str, interactive: bool) -> Vec<Value> {
+    let mut specs = described_specs(user);
+    if !interactive {
+        let params = &mut specs[0]["parameters"];
+        params["properties"].as_object_mut().expect("bash has properties").shift_remove("description");
+        params["required"] = json!(["command"]);
+    }
+    specs
+}
+
+fn described_specs(user: &str) -> Vec<Value> {
     vec![json!({
         "type": "function",
         "name": "bash",
@@ -363,6 +384,13 @@ fn innermost(message: &str) -> String {
 /// Some gateways report image validation as an HTTP 200 stream with an unknown error code.
 pub fn image_input_error(body: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
+    static REJECTED: OnceLock<Regex> = OnceLock::new();
+    // A generic processing failure can also be transient. Only treat an explicit input rejection as permanent.
+    if auth::error_code(body).as_deref() == Some("invalid_request_error")
+        && regex(&REJECTED, r"(?i)^could not process (?:the )?image[.!]?$").is_match(&error_detail(body))
+    {
+        return true;
+    }
     regex(
         &R,
         concat!(
@@ -553,16 +581,18 @@ impl Shared {
 
     /// Take back the latest matching message.
     pub fn unqueue(&self, text: &str) -> bool {
+        self.withdraw(text).is_some()
+    }
+
+    /// Take back the latest matching message with its image parts; None when it was not withdrawn.
+    pub fn withdraw(&self, text: &str) -> Option<Vec<Value>> {
         let mut inbox = self.inbox.lock().unwrap();
-        if let Some(i) = inbox.iter().rposition(|(t, _)| t == text) {
-            if inbox[i].1.is_empty() && self.live.lock().unwrap().is_some() {
-                return false;
-            }
-            inbox.remove(i);
-            true
-        } else {
-            false
+        let i = inbox.iter().rposition(|(t, _)| t == text)?;
+        // The live transport may already have it.
+        if inbox[i].1.is_empty() && self.live.lock().unwrap().is_some() {
+            return None;
         }
+        Some(inbox.remove(i).1)
     }
 
     /// Start only the first follow-up, leaving the others available for the next model step.
@@ -577,6 +607,67 @@ impl Shared {
 
     pub fn take_pending(&self) -> Vec<(String, Vec<Value>)> {
         std::mem::take(&mut *self.inbox.lock().unwrap())
+    }
+}
+
+/// A message for a turn, or a failed model call to retry from the saved conversation.
+#[derive(Debug, Clone)]
+pub struct Prompt {
+    pub text: String,
+    /// The failed turn to go on with; the text and images are then not used.
+    pub resume: Option<i64>,
+    pub interactive: bool,
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self {
+        Prompt { text: text.into(), resume: None, interactive: true }
+    }
+}
+
+impl From<&String> for Prompt {
+    fn from(text: &String) -> Self {
+        text.as_str().into()
+    }
+}
+
+impl Prompt {
+    pub fn resume(turn: i64) -> Self {
+        Prompt { text: String::new(), resume: Some(turn), interactive: true }
+    }
+}
+
+/// The tool that asks the person. Only interfaces that can collect answers install it.
+pub trait UserInput: Send + Sync {
+    fn spec(&self) -> Value;
+    /// The result for the model. `stopped` says that the person stopped the turn: return at once.
+    fn call(&self, args: &Value, stopped: &dyn Fn() -> bool) -> Result<String, String>;
+}
+
+/// The exact cached prefix of the last request, kept only while its tools run.
+pub struct CacheWire {
+    pub url: String,
+    pub body: Map<String, Value>,
+    pub kind: String,
+    pub started: Instant,
+    pub tokens: i64,
+}
+
+/// The prompt-cache refreshes during one command.
+struct KeepAlive {
+    interval: Duration,
+    read: f64,
+    stop_at: f64,
+    budget: Option<f64>,
+    left: u64,
+    running: Option<(std::sync::mpsc::Receiver<Result<Value, Option<u16>>>, Arc<AtomicBool>)>,
+}
+
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        if let Some((_, stop)) = &self.running {
+            stop.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -614,6 +705,8 @@ pub struct Agent {
     pub saved_bytes: usize,
     /// An edited transcript has not yet been accepted by the API.
     pub edited_pending: bool,
+    /// The current turn's items outside the provisional edit: what a rejected edit keeps.
+    edit_tail: Vec<Value>,
     /// The estimated context after an edit, until a request reports usage.
     pub context_est: Option<i64>,
     /// Harness notes queued for the next turn.
@@ -650,6 +743,13 @@ pub struct Agent {
     retry_waited: f64,
     no_stream_options: bool,
     tools_cache: Vec<Value>,
+    user_input: Option<Arc<dyn UserInput>>,
+    interactive: bool,
+    /// The history a compaction replaced and whether an edit was pending then, until the API accepts the summary.
+    rollback: Option<(Vec<Value>, bool)>,
+    summary_key: String,
+    last_wire: Option<CacheWire>,
+    keepalive_off: bool,
 }
 
 fn ival(m: &Map<String, Value>, k: &str) -> i64 {
@@ -685,6 +785,28 @@ pub fn plan_signs(cfg: &Map<String, Value>) -> bool {
         }
     }
     auth::Store::default().has_login()
+}
+
+/// The items of a transcript file: `{"items": [...]}` or, as the model may write it, the bare list.
+fn transcript_items(raw: &[u8]) -> Result<Vec<Value>, String> {
+    let items = match serde_json::from_slice(raw).map_err(|e| e.to_string())? {
+        Value::Object(mut m) => m.shift_remove("items").ok_or("'items'")?,
+        other => other,
+    };
+    match items {
+        Value::Array(a) if a.iter().all(Value::is_object) => Ok(a),
+        _ => Err("expected {\"items\": [ {...}, ... ]}".into()),
+    }
+}
+
+fn reasoning_ids(items: &[Value]) -> Vec<String> {
+    let ids = items.iter().filter(|it| it["type"] == "reasoning");
+    ids.filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_string)).collect()
+}
+
+/// The deadline item of the last Persistent turn.
+fn latest_deadline(items: &[Value]) -> Option<&Value> {
+    items.iter().rev().find(|it| it["type"] == "reasoning_deadline" && truthy(it.get("deadline")))
 }
 
 struct CallHooks<'a> {
@@ -771,7 +893,7 @@ impl Agent {
         }
         let user =
             std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "the current user".into());
-        let tools_cache = tool_specs(&user);
+        let tools_cache = tool_specs(&user, true);
         let meta = obj(json!({
             "turn": 0, "t0": float(util::now()), "status": "running", "finish_summary": null, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
@@ -795,6 +917,7 @@ impl Agent {
             saved_len: 0,
             saved_bytes: 0,
             edited_pending: false,
+            edit_tail: vec![],
             context_est: None,
             notes: vec![],
             state_loaded: false,
@@ -823,11 +946,40 @@ impl Agent {
             retry_waited: 0.0,
             no_stream_options: false,
             tools_cache,
+            user_input: None,
+            interactive: true,
+            rollback: None,
+            summary_key: String::new(),
+            last_wire: None,
+            keepalive_off: false,
         })
     }
 
     pub fn tools(&self) -> Vec<Value> {
         self.tools_cache.clone()
+    }
+
+    fn user_input_enabled(&self) -> bool {
+        self.interactive
+            && self.user_input.is_some()
+            && self.cfg.get("request_user_input").is_none_or(|v| v == &Value::Bool(true))
+    }
+
+    /// The tools depend on the interface, the kind of run and one setting; requests and fingerprints share this list.
+    fn refresh_tools(&mut self) {
+        self.tools_cache = tool_specs(&self.user, self.interactive);
+        if self.user_input_enabled() {
+            self.tools_cache.extend(self.user_input.as_ref().map(|u| u.spec()));
+        }
+    }
+
+    /// Install the tool that asks the person, before `start` or between turns.
+    pub fn set_user_input(&mut self, tool: Arc<dyn UserInput>) {
+        self.user_input = Some(tool);
+        self.refresh_tools();
+        if self.state_loaded {
+            self.load_prompt();
+        }
     }
 
     pub fn model(&self) -> String {
@@ -921,9 +1073,9 @@ impl Agent {
             let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
             let data = data.as_object().cloned().ok_or("config.json must be a JSON object")?;
             compaction::validate(data.get("compaction"))?;
-            if let Some(p) = data.get("progress_updates") {
-                if !p.is_boolean() {
-                    return Err("progress_updates must be true or false".into());
+            for key in ["progress_updates", "request_user_input"] {
+                if data.get(key).is_some_and(|v| !v.is_boolean()) {
+                    return Err(format!("{key} must be true or false"));
                 }
             }
             Ok(data)
@@ -938,6 +1090,7 @@ impl Agent {
                     cfg.insert("api_key_env".into(), Value::Null);
                 }
                 self.cfg = cfg;
+                self.refresh_tools();
             }
             Err(e) => self
                 .notes
@@ -956,6 +1109,9 @@ impl Agent {
         self.prompt = raw
             .replace("{transcript_path}", &self.h.join("transcript.json").to_string_lossy())
             .replace("{image_part}", self.provider.image_part());
+        if self.user_input_enabled() {
+            self.prompt = self.prompt.replacen("Tool: bash.", "Tools: bash, request_user_input.", 1);
+        }
         if self.cfg.get("progress_updates") == Some(&json!(true)) {
             self.prompt.push_str(progress::PROMPT);
         }
@@ -966,6 +1122,7 @@ impl Agent {
     pub fn switch_api(&mut self, model: &str, provider: &str, settings: Map<String, Value>) -> Result<(), String> {
         self.load_transcript_if_edited("between turns");
         let old = self.provider.name();
+        imagefiles::capture(&mut self.items, old, &self.h, &self.cfg);
         let mut items = providers::convert::convert(&self.items, old, provider)
             .ok_or_else(|| format!("a session cannot move from {old} to {provider}; start a new one with /new"))?;
         let new_provider = providers::get(Some(provider))?;
@@ -976,9 +1133,11 @@ impl Agent {
         if changed && before > 0 {
             let previous_items = std::mem::replace(&mut self.items, items);
             let pending = std::mem::replace(&mut self.edited_pending, false);
+            let tail = std::mem::take(&mut self.edit_tail);
             if let Err(e) = self.save_transcript(true) {
                 self.items = previous_items;
                 self.edited_pending = pending;
+                self.edit_tail = tail;
                 self.save_transcript(true).map_err(|err| format!("{e}. Could not restore transcript: {err}"))?;
                 return Err(e.to_string());
             }
@@ -989,6 +1148,8 @@ impl Agent {
         self.provider = new_provider;
         self.load_prompt();
         self.request_ends.clear();
+        self.last_wire = None;
+        self.keepalive_off = false;
         self.no_stream_options = false;
         if changed && before > 0 {
             self.notes.push(format!(
@@ -1070,7 +1231,13 @@ each got an error result. Re-run them if still needed."
     }
 
     pub fn save_transcript(&mut self, good: bool) -> std::io::Result<()> {
+        imagefiles::capture(&mut self.items, self.provider.name(), &self.h, &self.cfg);
         self.meta.insert("transcript_edit_pending".into(), json!(self.edited_pending));
+        if self.edited_pending && !self.edit_tail.is_empty() {
+            self.meta.insert("transcript_edit_tail".into(), json!(self.edit_tail));
+        } else {
+            self.meta.shift_remove("transcript_edit_tail");
+        }
         let path = self.h.join("transcript.json");
         let raw = pyjson::to_string_items_file(&self.items).into_bytes();
         util::write_atomic(&path, &raw)?;
@@ -1086,8 +1253,8 @@ each got an error result. Re-run them if still needed."
         Ok(())
     }
 
-    /// Adopt an edited transcript.json. Items appended since the file was written (this turn's output and tool
-    /// results, when the edit happened mid-turn through bash) are kept after the edited items.
+    /// Adopt an edited transcript.json and keep the current turn's unsaved output. An append-only image edit follows
+    /// that output, so it preserves the conversation prefix of reasoning already generated.
     pub fn load_transcript_if_edited(&mut self, when: &str) {
         let path = self.h.join("transcript.json");
         let cur_stamp = util::FileStamp::path(&path);
@@ -1107,18 +1274,7 @@ each got an error result. Re-run them if still needed."
         }
         self.saved_stamp = cur_stamp;
         let tail: Vec<Value> = self.items.get(self.saved_len..).map(<[Value]>::to_vec).unwrap_or_default();
-        let parsed: Result<Vec<Value>, String> = (|| {
-            let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-            let items = match data {
-                Value::Object(m) => m.get("items").cloned().ok_or("'items'")?,
-                other => other,
-            };
-            match items {
-                Value::Array(a) if a.iter().all(Value::is_object) => Ok(a),
-                _ => Err("expected {\"items\": [ {...}, ... ]}".into()),
-            }
-        })();
-        let items = match parsed {
+        let items = match transcript_items(&raw) {
             Ok(i) => i,
             Err(e) => {
                 self.notes.push(format!(
@@ -1130,17 +1286,32 @@ each got an error result. Re-run them if still needed."
             }
         };
         let before = self.saved_len.min(self.items.len());
+        let bytes_before = self.saved_bytes;
         let old: Vec<Value> = self.items[..before].to_vec();
         let turn = ival(&self.meta, "turn");
+        let append_view = when == "mid-turn"
+            && items.len() > before
+            && items[..before] == old[..]
+            && items[before..].iter().all(images::image_message);
         self.trace.edit(turn, when, &old, &items);
         let n_items = items.len();
-        self.items = items.clone();
-        self.items.extend(tail.iter().cloned());
+        if !self.edited_pending {
+            self.edit_tail = tail.clone();
+        }
+        if append_view {
+            self.items.extend_from_slice(&items[before..]);
+        } else {
+            self.items = items.clone();
+            self.items.extend(tail.iter().cloned());
+            // What the file now holds, so that a second edit before the next save takes only the items added after it.
+            self.saved_len = n_items;
+            self.saved_bytes = raw.len();
+        }
         self.transcript_sha = digest;
         self.edited_pending = true;
         let edits = ival(&self.meta, "transcript_edits") + 1;
         self.meta.insert("transcript_edits".into(), json!(edits));
-        let kept = if tail.is_empty() {
+        let kept = if tail.is_empty() || append_view {
             String::new()
         } else {
             format!("; the {} items of the current turn were appended after them", tail.len())
@@ -1156,13 +1327,13 @@ each got an error result. Re-run them if still needed."
         self.journal(
             "transcript_edit",
             json!({"when": when, "items_before": before, "items_after": n_items, "tail": tail.len(),
-            "bytes_before": self.saved_bytes, "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1,
+            "bytes_before": bytes_before, "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1,
             "images_before": i0, "images_after": i1, "viewed": viewed}),
         );
         self.observe(
             "transcript_edit",
             json!({"when": when, "before": before, "after": n_items,
-            "bytes_before": self.saved_bytes,
+            "bytes_before": bytes_before,
             "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1, "images_before": i0,
                 "images_after": i1,
             "viewed": viewed}),
@@ -1195,47 +1366,74 @@ each got an error result. Re-run them if still needed."
         let _ = util::write_atomic(&self.state_dir.join("meta.json"), raw.as_bytes());
     }
 
+    /// A crash can leave an output on disk before the corresponding journal entry or counter update.
+    fn recover_turn(&self) -> i64 {
+        static NAME: OnceLock<Regex> = OnceLock::new();
+        let name = regex(&NAME, r"^t([0-9]+)_c[0-9]+\.txt$");
+        let outputs = std::fs::read_dir(&self.out_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| name.captures(&e.file_name().to_string_lossy()).and_then(|c| c[1].parse::<i64>().ok()));
+        // The last write may have been interrupted: a line that does not parse is skipped.
+        let journal = std::fs::read(self.log_dir.join("journal.jsonl")).unwrap_or_default();
+        let recorded = journal
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .filter_map(|record| record.get("turn").and_then(Value::as_i64));
+        outputs.chain(recorded).max().unwrap_or(0).max(0)
+    }
+
     /// Resume after a restart. Returns true when a previous state existed. Metadata that cannot be read, or a broken
     /// transcript without a good copy, is an error: starting afresh would write over the session.
     pub fn load_state(&mut self) -> Result<bool, String> {
         let path = self.state_dir.join("meta.json");
         let meta = match util::read_json(&path) {
-            Ok(Value::Object(m)) if !m.is_empty() => m,
+            Ok(Value::Object(m)) => m,
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(format!("cannot read {}: {e}", path.display()));
             }
-            _ => return Ok(false),
+            _ => Map::new(),
         };
-        self.meta.extend(meta);
-        self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
-        let p = self.h.join("transcript.json");
-        if let Ok(raw) = std::fs::read(&p) {
-            let items = serde_json::from_slice::<Value>(&raw)
-                .ok()
-                .and_then(|d| d.get("items").and_then(Value::as_array).cloned());
-            match items {
-                Some(items) => {
-                    self.items = items;
-                    self.transcript_sha = sha_hex(&raw);
-                    self.saved_stamp = util::FileStamp::path(&p);
-                    self.saved_bytes = raw.len();
-                }
-                None => {
-                    let path = self.state_dir.join("transcript.last_good.json");
-                    let good = util::read_json(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-                    self.items = good
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .ok_or_else(|| format!("transcript.json and {} hold no transcript", path.display()))?;
-                    self.transcript_sha = String::new();
-                    self.saved_stamp = None;
-                    self.saved_bytes = 0;
-                }
-            }
-            self.saved_len = self.items.len();
+        self.meta.extend(meta.clone());
+        if meta.get("turn").and_then(Value::as_i64).is_none_or(|t| t < 0) {
+            let turn = self.recover_turn();
+            self.meta.insert("turn".into(), json!(turn));
         }
-        Ok(true)
+        self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
+        self.edit_tail = match meta.get("transcript_edit_tail").and_then(Value::as_array) {
+            Some(tail) if self.edited_pending => tail.clone(),
+            _ => vec![],
+        };
+        let p = self.h.join("transcript.json");
+        let raw = match std::fs::read(&p) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(!meta.is_empty()),
+            Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
+        };
+        match transcript_items(&raw) {
+            Ok(items) => {
+                self.items = items;
+                self.transcript_sha = sha_hex(&raw);
+                self.saved_stamp = util::FileStamp::path(&p);
+                self.saved_bytes = raw.len();
+            }
+            Err(_) => {
+                let path = self.state_dir.join("transcript.last_good.json");
+                let good = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                self.items = transcript_items(&good)
+                    .map_err(|_| format!("transcript.json and {} hold no transcript", path.display()))?;
+                self.transcript_sha = String::new();
+                self.saved_stamp = None;
+                self.saved_bytes = 0;
+            }
+        }
+        self.saved_len = self.items.len();
+        // A crash can leave the conversation on disk before its counters. Missing spend isn't zero spend.
+        if !self.items.is_empty() && !meta.contains_key("cost_usd") {
+            self.meta.insert("cost_known".into(), json!(false));
+        }
+        Ok(!meta.is_empty() || !self.items.is_empty())
     }
 
     // ---- model ------------------------------------------------------------------------------------------------- //
@@ -1349,10 +1547,15 @@ each got an error result. Re-run them if still needed."
                 compacting,
                 shared,
                 tools_cache,
+                last_wire,
+                keepalive_off,
+                h,
                 ..
             } = self;
+            let sent = imagefiles::outgoing(items, provider.name(), h);
+            let mut wire = None;
             let mut hooks = CallHooks {
-                session: &self.h,
+                session: h,
                 trace,
                 observer,
                 partial,
@@ -1374,18 +1577,22 @@ each got an error result. Re-run them if still needed."
                     session_id: &session_id,
                     request_ends: &mut summary_ends,
                     no_stream_options,
+                    summary: true,
+                    cache_wire: &mut wire,
                 },
                 None => Request {
                     cfg,
                     prompt,
-                    items,
+                    items: sent.as_deref().unwrap_or(items),
                     tools: tools_cache,
                     session_id: &session_id,
                     request_ends,
                     no_stream_options,
+                    summary: false,
+                    cache_wire: &mut wire,
                 },
             };
-            if self.last_websocket {
+            let out = if self.last_websocket {
                 match providers::responses::send_ws(&request, token, kind, &mut hooks, shared) {
                     Ok(out) => out,
                     Err(detail) => {
@@ -1396,7 +1603,9 @@ each got an error result. Re-run them if still needed."
                 }
             } else {
                 provider.send(&mut request, token, kind, &mut hooks)
-            }
+            };
+            *last_wire = wire.filter(|_| !*keepalive_off);
+            out
         };
         let latency = round(t1.elapsed().as_secs_f64(), 3);
         match result {
@@ -1760,7 +1969,25 @@ because waiting does not start a server"),
         Err(CallFail::Model(self.gave_up(last, false)))
     }
 
+    /// The prices for a request with `inp` input tokens, or None for an unknown model.
+    fn rates(&self, inp: i64) -> Option<Value> {
+        let model = self.model();
+        let pr = self
+            .cfg
+            .get("pricing_per_token")
+            .filter(|p| truthy(Some(p)))
+            .cloned()
+            .or_else(|| pricing::lookup(&base_model(&model)).cloned())
+            .or_else(|| pricing::cached_pricing(&model))?;
+        let above = pr.get("long_above").and_then(Value::as_i64).filter(|a| *a != 0).unwrap_or(LONG_CONTEXT_ABOVE);
+        Some(if truthy(pr.get("long")) && inp > above { pr["long"].clone() } else { pr })
+    }
+
     pub fn account(&mut self, resp: &Value) {
+        self.account_with(resp, false);
+    }
+
+    fn account_with(&mut self, resp: &Value, keepalive: bool) {
         let u = resp.get("usage").cloned().unwrap_or(json!({}));
         let int = |v: Option<&Value>| v.and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64))).unwrap_or(0);
         let inp = int(u.get("input_tokens"));
@@ -1769,16 +1996,7 @@ because waiting does not start a server"),
         let out = int(u.get("output_tokens"));
         let reasoning = int(u.get("output_tokens_details").and_then(|d| d.get("reasoning_tokens")));
         let priced = self.model();
-        let pr: Option<Value> = self
-            .cfg
-            .get("pricing_per_token")
-            .filter(|p| truthy(Some(p)))
-            .cloned()
-            .or_else(|| pricing::lookup(&base_model(&priced)).cloned())
-            .or_else(|| pricing::cached_pricing(&priced));
-        let (cost, has_cost) = if let Some(pr) = pr {
-            let above = pr.get("long_above").and_then(Value::as_i64).filter(|a| *a != 0).unwrap_or(LONG_CONTEXT_ABOVE);
-            let rate = if truthy(pr.get("long")) && inp > above { pr["long"].clone() } else { pr.clone() };
+        let (cost, has_cost) = if let Some(rate) = self.rates(inp) {
             let r = |k: &str| rate.get(k).and_then(Value::as_f64).unwrap_or(0.0);
             let plain = (inp - cached - written).max(0); // input tokens neither read from nor written to the cache
             let write_rate = rate.get("cache_write").and_then(Value::as_f64).unwrap_or_else(|| r("input"));
@@ -1800,7 +2018,6 @@ because waiting does not start a server"),
             let v = ival(m, k) + n;
             m.insert(k.into(), json!(v));
         };
-        add(m, "model_calls", 1);
         add(m, "input_tokens", inp);
         add(m, "cached_tokens", cached);
         add(m, "cache_write_tokens", written);
@@ -1808,7 +2025,31 @@ because waiting does not start a server"),
         add(m, "reasoning_tokens", reasoning);
         let total = round(fval(m, "cost_usd") + cost, 6);
         m.insert("cost_usd".into(), float(total));
-        m.insert("last_context_tokens".into(), json!(inp));
+        if keepalive {
+            add(m, "cache_keepalives", 1);
+            let spent = round(fval(m, "cache_keepalive_cost_usd") + cost, 6);
+            m.insert("cache_keepalive_cost_usd".into(), float(spent));
+            // Even a partial rewrite can cost more than many reads. Don't pay for another one.
+            let before = self.last_wire.as_ref().map_or(i64::MAX, |w| w.tokens);
+            let hit = cached >= before && written == 0 && out == 0;
+            if !hit {
+                self.last_wire = None;
+            }
+            self.journal(
+                "cache_keepalive",
+                json!({"ok": true, "hit": hit, "input_tokens": inp, "cached_tokens": cached,
+                    "cache_write_tokens": written, "output_tokens": out,
+                    "cost_usd": if has_cost { float(round(cost, 6)) } else { Value::Null }}),
+            );
+            return;
+        }
+        add(m, "model_calls", 1);
+        // The Copilot SDK measures the imported conversation; its billed input can describe a shorter one.
+        let context = resp
+            .get("_provider_context_tokens")
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0 && self.provider.name() == providers::COPILOT);
+        m.insert("last_context_tokens".into(), json!(context.unwrap_or(inp)));
         let latency = resp.get("_latency_s").and_then(Value::as_f64).unwrap_or(0.0);
         let lat = round(fval(m, "model_latency_s") + latency, 1);
         m.insert("model_latency_s".into(), float(lat));
@@ -1828,6 +2069,18 @@ because waiting does not start a server"),
         if self.observer.is_some() {
             self.observe("usage", Value::Object(self.meta.clone()));
         }
+    }
+
+    fn budget_stop(&self) -> Option<String> {
+        let limit = self.cfg.get("max_cost_usd").filter(|v| !v.is_null())?;
+        let shown = pyjson::dumps(limit);
+        if !self.meta.get("cost_known").is_none_or(|v| truthy(Some(v))) {
+            return Some(format!(
+                "Cannot enforce max_cost_usd={shown}: past spending is unknown. Start a new session with known pricing \
+                 (pricing_per_token) and a remaining budget. Setting prices now cannot recover past costs."
+            ));
+        }
+        (fval(&self.meta, "cost_usd") >= limit.as_f64()?).then(|| format!("max_cost_usd={shown} reached"))
     }
 
     fn compaction_event(&mut self, kind: &str, fields: Value) {
@@ -1899,6 +2152,18 @@ because waiting does not start a server"),
         enabled: bool,
     ) -> Result<bool, Cancelled> {
         self.check_cancel()?;
+        // A follow-up may change the retained tail without changing the paid summary request at all.
+        let summary_key = compaction::fingerprint(&json!([
+            self.provider.name(),
+            self.cfg.get("model"),
+            self.cfg.get("api_base"),
+            prepared.previous,
+            prepared.history,
+            prepared.prefix
+        ]));
+        if self.meta.get("rejected_compaction").and_then(Value::as_str) == Some(&summary_key) {
+            return Ok(false);
+        }
         let original = self.items.clone();
         let original_cfg = self.cfg.clone();
         let (last_context, context_est) = (self.meta.get("last_context_tokens").cloned(), self.context_est);
@@ -1919,6 +2184,10 @@ because waiting does not start a server"),
             for (messages, previous, split) in tasks {
                 if messages.is_empty() && previous.is_empty() {
                     continue;
+                }
+                // A split summary can have spent the budget on its first part.
+                if let Some(stop) = self.budget_stop() {
+                    return Err(stop);
                 }
                 let content = compaction::prompt(&messages, self.provider.name(), &previous, split);
                 let items = vec![self.provider.user(&[json!({"type": "input_text", "text": content})])];
@@ -2015,7 +2284,15 @@ because waiting does not start a server"),
         self.check_cancel()?;
         let mut replacement = vec![self.provider.user(&[json!({"type": "input_text",
             "text": format!("{}{summary}{}", compaction::PREFIX, compaction::SUFFIX)})])];
-        replacement.extend(prepared.kept.iter().cloned());
+        let mut kept = prepared.kept.clone();
+        if matches!(self.provider.name(), providers::ANTHROPIC | providers::RESPONSES) {
+            // Signed thinking and encrypted reasoning belong to the prefix the summary replaced.
+            self.provider.strip_reasoning(&mut kept);
+        }
+        if persistent::native(&original_cfg) {
+            replacement.extend(latest_deadline(&original).filter(|d| !kept.contains(d)).cloned());
+        }
+        replacement.extend(kept);
         if summary.is_empty()
             || compaction::estimate(&Value::Array(replacement.clone()))
                 >= compaction::estimate(&Value::Array(original.clone()))
@@ -2038,6 +2315,8 @@ because waiting does not start a server"),
         let _ = util::write_json(&archive, &json!({"items": original}));
         self.trace.edit(turn, "compaction", &original, &replacement);
         let new_items = replacement.len();
+        self.summary_key = summary_key;
+        self.rollback = Some((original.clone(), self.edited_pending));
         self.items = replacement;
         self.request_ends.clear();
         self.meta.remove("compaction_usage");
@@ -2058,6 +2337,80 @@ because waiting does not start a server"),
 
     pub fn out_path(&self, k: usize) -> PathBuf {
         self.out_dir.join(format!("t{:03}_c{k}.txt", ival(&self.meta, "turn")))
+    }
+
+    /// Whether and how often to refresh the prompt cache while the next command runs. A refresh is only useful while
+    /// all of them together cost less than the cache write they can save.
+    fn keepalive(&self) -> Option<KeepAlive> {
+        let wire = self.last_wire.as_ref()?;
+        let interval = self.cfg.get("cache_keepalive_s").and_then(Value::as_f64).filter(|s| *s > 0.0 && *s < 300.0)?;
+        let rates = self.rates(ival(&self.meta, "last_context_tokens"))?;
+        let rate = |k: &str| rates.get(k).and_then(Value::as_f64);
+        let read = rate("cached_input").unwrap_or(0.0);
+        let write = rate("cache_write").or_else(|| rate("input")).unwrap_or(0.0);
+        (0.0 < read && read < write).then(|| KeepAlive {
+            interval: Duration::from_secs_f64(interval),
+            read,
+            stop_at: fval(&self.meta, "cost_usd") + wire.tokens as f64 * (write - read),
+            budget: self.cfg.get("max_cost_usd").and_then(Value::as_f64).filter(|b| *b != 0.0),
+            left: self.cfg.get("cache_keepalive_max").and_then(Value::as_u64).unwrap_or(200),
+            running: None,
+        })
+    }
+
+    /// Start a refresh that is due, or take up the answer of the one under way, without waiting for either: a slow
+    /// request must never delay killing the command. Returns whether to go on with refreshes.
+    fn refresh_cache(&mut self, k: &mut KeepAlive, deadline: Instant) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        if let Some((rx, _)) = &k.running {
+            let answer = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err(None),
+                Ok(answer) => answer,
+            };
+            k.running = None;
+            match answer {
+                Ok(usage) => self.account_with(&json!({"usage": usage}), true),
+                Err(status) => {
+                    self.last_wire = None;
+                    self.keepalive_off = matches!(status, Some(400 | 404 | 422));
+                    self.journal("cache_keepalive", json!({"ok": false, "status": status}));
+                }
+            }
+        }
+        let Some(wire) = &self.last_wire else { return false };
+        let age = wire.started.elapsed();
+        if age < k.interval {
+            return wire.started + k.interval < deadline;
+        }
+        let after = fval(&self.meta, "cost_usd") + wire.tokens as f64 * k.read;
+        // Once it expired, a refresh would buy the very write it is there to save.
+        let expired = age >= Duration::from_secs(300);
+        if k.left == 0 || expired || after >= k.stop_at || k.budget.is_some_and(|b| after > b) {
+            return false;
+        }
+        k.left -= 1;
+        let (provider, cfg) = (self.provider.clone(), self.cfg.clone());
+        let (url, body, kind) = (wire.url.clone(), wire.body.clone(), wire.kind.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let idle = self.cfg.get("stream_idle_timeout_ms").and_then(Value::as_f64).unwrap_or(300000.0) / 1000.0;
+        let timeout = Duration::from_secs_f64(idle.clamp(0.001, 30.0));
+        k.running = Some((rx, stop.clone()));
+        if let Some(wire) = &mut self.last_wire {
+            wire.started = Instant::now();
+        }
+        std::thread::spawn(move || {
+            // Provider error bodies are neither logged nor allowed to fail the command.
+            let answer = match Method::of(&cfg).and_then(|m| m.credential(&cfg, false)) {
+                Ok((Some(token), now)) if now == kind => {
+                    provider.keepalive(&cfg, &token, &kind, &url, body, timeout, stop)
+                }
+                _ => Err(None),
+            };
+            let _ = tx.send(answer);
+        });
+        true
     }
 
     fn tool_bash(&mut self, args: &Value, k: usize) -> Result<String, TurnError> {
@@ -2142,6 +2495,7 @@ because waiting does not start a server"),
         let wake_on_input = self.cfg.get("reasoning_effort").and_then(Value::as_str)
             == Some(crate::modelmetadata::PERSISTENT)
             && persistent::is_wait(&cmd);
+        let mut keepalive = self.keepalive();
         let mut killed = false;
         let mut poll_step = Duration::from_micros(500);
         let status = loop {
@@ -2164,9 +2518,17 @@ because waiting does not start a server"),
                 crate::platform::signal_group(&child, rustix::process::Signal::KILL);
                 break child.wait()?;
             }
+            if let Some(k) = keepalive.as_mut() {
+                if !self.refresh_cache(k, deadline) {
+                    keepalive = None;
+                }
+            }
             std::thread::sleep(poll_step);
             poll_step = (poll_step * 2).min(Duration::from_millis(20));
         };
+        if keepalive.is_some_and(|k| k.running.is_some()) {
+            self.last_wire = None; // cut off: the cache may or may not have been refreshed
+        }
         use std::os::unix::process::ExitStatusExt;
         let rc: i64 = status.code().map(i64::from).or_else(|| status.signal().map(|s| -(s as i64))).unwrap_or(-1);
         let dur = t1.elapsed().as_secs_f64();
@@ -2240,10 +2602,15 @@ because waiting does not start a server"),
             .filter(|w| *w != 0)
             .map(|w| format!(" / {}", thousands(w)))
             .unwrap_or_default();
+        // The Copilot SDK imports the whole conversation again, so its next size is known only as an estimate.
+        let used = match self.context_est {
+            Some(est) if self.provider.name() == providers::COPILOT => est,
+            _ => ival(m, "last_context_tokens"),
+        };
         format!(
             "[harness] turn {} | context {}{window} tokens | total in {} (cached {}) out {}{cost} | {:.1} min elapsed",
             ival(m, "turn"),
-            thousands(ival(m, "last_context_tokens")),
+            thousands(used),
             thousands(ival(m, "input_tokens")),
             thousands(ival(m, "cached_tokens")),
             thousands(ival(m, "output_tokens")),
@@ -2279,6 +2646,9 @@ because waiting does not start a server"),
         self.load_config();
         let name = self.cfg.get("provider").and_then(Value::as_str).map(str::to_string);
         self.provider = providers::get(name.as_deref())?;
+        if let Some(window) = self.provider.window(&self.cfg, &self.meta) {
+            self.cfg.insert("context_window".into(), json!(window));
+        }
         self.load_prompt();
         self.meta.insert("src_hash".into(), json!(sha_hex(format!("freehand-rs {RUST_VERSION}").as_bytes())));
         if resumed && repair {
@@ -2318,58 +2688,94 @@ because waiting does not start a server"),
         let _lock = self.session_lock()?;
         self.sync();
         self.load_transcript_if_edited("between turns");
-        self.items.push(self.provider.user(&[json!({"type": "input_text", "text": text})]));
+        self.append_user(text, vec![]);
         self.journal("user", json!({"text": text, "context_only": true}));
         self.save_transcript(true)?;
+        if self.edited_pending {
+            self.save_meta();
+        }
         Ok(())
+    }
+
+    fn append_user(&mut self, text: &str, images: Vec<Value>) -> Value {
+        let attached = !images.is_empty();
+        let mut parts = vec![json!({"type": "input_text", "text": text})];
+        parts.extend(images);
+        let mut item = self.provider.user(&parts);
+        if self.edited_pending {
+            if attached {
+                // The recovery tail and the transcript must share the snapshot, not the inline attachment.
+                item = imagefiles::capture_pending(item, self.provider.name(), &self.h, &self.cfg);
+            }
+            self.edit_tail.push(item.clone());
+        }
+        self.items.push(item.clone());
+        item
+    }
+
+    /// Drop the items from `cut` on, also from what a rejected edit would put back.
+    pub fn cut_items(&mut self, cut: usize) {
+        for item in self.items.drain(cut.min(self.items.len())..).rev() {
+            if self.edit_tail.last() == Some(&item) {
+                self.edit_tail.pop();
+            }
+        }
+    }
+
+    /// Whether the failed model call of `turn` can be sent again from the saved conversation.
+    pub fn can_resume(&self, turn: i64) -> bool {
+        !self.items.is_empty()
+            && self.meta.get("status").and_then(Value::as_str) == Some("error")
+            && ival(&self.meta, "turn") == turn
     }
 
     /// Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply).
     /// A turn the person stops is tidied here, by `interrupted`, before the Cancelled goes on to the caller.
     pub fn submit(
         &mut self,
-        text: &str,
+        prompt: impl Into<Prompt>,
         images: Vec<Value>,
         clear_cancel: bool,
     ) -> Result<(String, String), TurnError> {
-        self.submit_with(text, images, clear_cancel, Agent::interrupted)
+        self.submit_with(prompt, images, clear_cancel, Agent::interrupted)
     }
 
     /// `submit` with a cleanup of the caller's own for a stopped turn.
     pub fn submit_with(
         &mut self,
-        text: &str,
+        prompt: impl Into<Prompt>,
         images: Vec<Value>,
         clear_cancel: bool,
         on_cancel: impl FnOnce(&mut Agent),
     ) -> Result<(String, String), TurnError> {
-        self.submit_guarded(text, images, clear_cancel, on_cancel, |_| Ok(()), |_, _| {})
+        self.submit_guarded(prompt, images, clear_cancel, on_cancel, |_| Ok(()), |_, _| {})
     }
 
     /// Pair a caller's preparation and cleanup with one accepted turn. The lock protects side files as well
     /// as the transcript, so a busy session cannot record an extra message, image or file checkpoint.
     pub fn submit_guarded<T>(
         &mut self,
-        text: &str,
+        prompt: impl Into<Prompt>,
         images: Vec<Value>,
         clear_cancel: bool,
         on_cancel: impl FnOnce(&mut Agent),
         begin: impl FnOnce(&mut Agent) -> Result<T, TurnError>,
         end: impl FnOnce(T, &mut Agent),
     ) -> Result<(String, String), TurnError> {
-        self.submit_recorded(text, images, clear_cancel, on_cancel, begin, |guard, agent, _| end(guard, agent))
+        self.submit_recorded(prompt, images, clear_cancel, on_cancel, begin, |guard, agent, _| end(guard, agent))
     }
 
     /// Record the outcome inside the same session lock as the accepted user message.
     pub(crate) fn submit_recorded<T>(
         &mut self,
-        text: &str,
+        prompt: impl Into<Prompt>,
         images: Vec<Value>,
         clear_cancel: bool,
         on_cancel: impl FnOnce(&mut Agent),
         begin: impl FnOnce(&mut Agent) -> Result<T, TurnError>,
         end: impl FnOnce(T, &mut Agent, &Result<(String, String), TurnError>),
     ) -> Result<(String, String), TurnError> {
+        let prompt = prompt.into();
         self.submitted = false;
         self.partial = None;
         let _lock = self.session_lock()?;
@@ -2381,8 +2787,13 @@ because waiting does not start a server"),
         let result = if self.shared.is_cancelled() {
             Err(TurnError::Cancelled)
         } else {
+            self.load_transcript_if_edited("between turns");
+            // Another process may have advanced the session since the button was clicked.
+            if prompt.resume.is_some_and(|turn| !self.can_resume(turn)) {
+                return Err(TurnError::Io("This failed request is no longer current.".into()));
+            }
             guard = Some(begin(self)?);
-            self.submitted_turn(text, images)
+            self.submitted_turn(prompt, images)
         };
         if matches!(result, Err(TurnError::Cancelled)) {
             on_cancel(self);
@@ -2394,19 +2805,35 @@ because waiting does not start a server"),
         result
     }
 
-    fn submitted_turn(&mut self, text: &str, images: Vec<Value>) -> Result<(String, String), TurnError> {
-        self.load_transcript_if_edited("between turns");
+    fn submitted_turn(&mut self, prompt: Prompt, images: Vec<Value>) -> Result<(String, String), TurnError> {
         self.flush_notes();
-        let n_images = images.len();
-        let mut parts = vec![json!({"type": "input_text", "text": text})];
-        parts.extend(images);
-        self.items.push(self.provider.user(&parts));
-        self.submitted = true;
-        self.journal("user", json!({"text": text, "images": n_images}));
+        if prompt.resume.is_some() {
+            self.submitted = true;
+            self.journal("turn_resume", json!({}));
+            self.observe("turn_resume", json!({}));
+        } else {
+            let n_images = images.len();
+            self.append_user(&prompt.text, images);
+            self.submitted = true;
+            self.journal("user", json!({"text": prompt.text, "images": n_images}));
+        }
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true)?;
-        let (status, summary) = self.run_turn(true)?;
-        let ok = status == "replied" || status == "done";
+        if self.edited_pending {
+            self.save_meta();
+        }
+        let (mut status, summary) = match self.run_turn(prompt.interactive) {
+            // A live error alone disappears on reload. The details can hold paths, so only its kind goes in history.
+            Err(TurnError::Io(e)) => {
+                self.log(&format!("the turn failed: {e}"));
+                ("error".into(), "The turn failed unexpectedly (input or output error).".into())
+            }
+            other => other?,
+        };
+        if status == "done" {
+            status = "replied".into(); // a headless follow-up still replies within a resumable session
+        }
+        let ok = status == "replied";
         self.meta.insert("status".into(), json!(if ok { "idle".to_string() } else { status.clone() }));
         self.meta.insert("finish_summary".into(), if ok { Value::Null } else { json!(summary) });
         if status == "error" {
@@ -2475,6 +2902,7 @@ because waiting does not start a server"),
             Ok(v) => match v.get("items").and_then(Value::as_array) {
                 Some(items) => {
                     self.items = items.clone();
+                    self.items.append(&mut self.edit_tail);
                     true
                 }
                 None => false,
@@ -2499,6 +2927,16 @@ because waiting does not start a server"),
     /// replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
     /// condition is reached.
     pub fn run_turn(&mut self, interactive: bool) -> Result<(String, String), TurnError> {
+        // A session can move between an interactive interface and a headless script.
+        if self.interactive != interactive {
+            self.interactive = interactive;
+            self.refresh_tools();
+            if self.user_input.is_some() {
+                self.load_prompt();
+            }
+        }
+        let native = persistent::native(&self.cfg);
+        let mut deadline = if native && !interactive { latest_deadline(&self.items).cloned() } else { None };
         let mut persistent = match persistent::Turn::start(&self.cfg) {
             Ok(turn) => turn,
             Err(message) => return Ok(("error".into(), message)),
@@ -2510,7 +2948,7 @@ because waiting does not start a server"),
         } else {
             None
         };
-        let mut overflow_compacted = false;
+        self.rollback = None;
         loop {
             let max_turns =
                 self.cfg.get("max_turns").and_then(Value::as_i64).filter(|n| *n != 0).unwrap_or(1_000_000_000);
@@ -2520,41 +2958,50 @@ because waiting does not start a server"),
                     format!("max_turns={} reached", pyjson::dumps(self.cfg.get("max_turns").unwrap_or(&Value::Null))),
                 ));
             }
-            let max_cost = self.cfg.get("max_cost_usd").and_then(Value::as_f64).filter(|c| *c != 0.0);
-            if let Some(mc) = max_cost {
-                if fval(&self.meta, "cost_usd") >= mc {
-                    return Ok((
-                        "stopped_max_cost".into(),
-                        format!("max_cost_usd={} reached", pyjson::dumps(&self.cfg["max_cost_usd"])),
-                    ));
-                }
+            if let Some(reason) = self.budget_stop() {
+                return Ok(("stopped_max_cost".into(), reason));
             }
             self.check_cancel()?;
             self.load_transcript_if_edited("before the call");
+            if deadline.is_some() && latest_deadline(&self.items) != deadline.as_ref() {
+                return Ok((
+                    "error".into(),
+                    "The edited transcript changed the Persistent deadline. Restore it to continue.".into(),
+                ));
+            }
+            // Older histories and offline edits may still refer to local files. Freeze them before the first send.
+            if imagefiles::capture(&mut self.items, self.provider.name(), &self.h, &self.cfg) {
+                self.save_transcript(true)?;
+            }
             self.flush_notes();
-            for (text, images) in self.shared.take_pending() {
-                let mut parts = vec![json!({"type": "input_text", "text": text})];
-                parts.extend(images.iter().cloned());
-                self.items.push(self.provider.user(&parts));
+            let pending = self.shared.take_pending();
+            for (text, images) in &pending {
+                let message = self.append_user(text, images.clone());
+                // A message arrived while the forced summary was running.
+                if let Some((items, _)) = &mut self.rollback {
+                    items.push(message);
+                }
+            }
+            // Once a message is shown as delivered, a failed request must be resumable even after a restart.
+            if !pending.is_empty() {
+                self.save_transcript(true)?;
+                self.save_meta();
+            }
+            for (text, images) in pending {
                 self.journal("user", json!({"text": text, "queued": true, "images": images.len()}));
                 self.observe("delivered", json!({"text": text, "images": images}));
             }
             let turn = ival(&self.meta, "turn") + 1;
             self.meta.insert("turn".into(), json!(turn));
             let compaction_on = compaction::enabled(&self.cfg);
-            let req_fp = if compaction_on || !overflow_compacted { Some(self.request_fingerprint()) } else { None };
+            let req_fp = if compaction_on || self.rollback.is_none() { Some(self.request_fingerprint()) } else { None };
             let mut cached_full = None;
-            if !overflow_compacted {
+            if self.rollback.is_none() {
                 let (_, full) = self.compact_context_with(false, req_fp.as_deref().map(|s| (s, compaction_on)))?;
                 cached_full = full;
             }
-            if let Some(mc) = max_cost {
-                if fval(&self.meta, "cost_usd") >= mc {
-                    return Ok((
-                        "stopped_max_cost".into(),
-                        format!("max_cost_usd={} reached", pyjson::dumps(&self.cfg["max_cost_usd"])),
-                    ));
-                }
+            if let Some(reason) = self.budget_stop() {
+                return Ok(("stopped_max_cost".into(), reason));
             }
             if let Some(p) = progress.as_mut() {
                 if let Some(note) = p.note() {
@@ -2583,18 +3030,31 @@ because waiting does not start a server"),
                     static IMG: OnceLock<Regex> = OnceLock::new();
                     static REASONING: OnceLock<Regex> = OnceLock::new();
                     static CONTEXT: OnceLock<Regex> = OnceLock::new();
+                    static PERSIST: OnceLock<Regex> = OnceLock::new();
+                    if native && exc.code.as_deref() == Some("reasoning_deadline_exceeded") {
+                        return Ok(("error".into(), DEADLINE_EXPIRED.into()));
+                    }
+                    if native
+                        && matches!(exc.status, 200 | 400 | 422)
+                        && regex(&PERSIST, r"(?i)persistent|clock|reasoning_deadline").is_match(&exc.body)
+                    {
+                        let why = self.failure_text(&exc);
+                        return Ok(("error".into(), format!("Persistent reasoning was rejected: {why}")));
+                    }
                     // An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                     if exc.status == 400 && regex(&EFFORT, r"(?i)\beffort\b|\breasoning_effort\b").is_match(&exc.body) {
                         return Ok(("error".into(), self.failure_text(&exc)));
                     }
                     if exc.overflow() {
-                        if !overflow_compacted && self.compact_context(true)? {
-                            overflow_compacted = true;
+                        if self.rollback.is_none() && self.compact_context(true)? {
                             continue;
                         }
                         return Ok(("context_full".into(), self.context_full()));
                     }
-                    if self.edited_pending
+                    // Only a manual edit should revert immediately. A compacted tail may just need the same image,
+                    // tool-pair or reasoning repair as an ordinary request, without paying for a new summary.
+                    if self.rollback.is_none()
+                        && self.edited_pending
                         && exc.rejects_transcript_edit()
                         && self.state_dir.join("transcript.last_good.json").is_file()
                         && self.restore_last_good()
@@ -2653,6 +3113,30 @@ because waiting does not start a server"),
                         self.save_meta();
                         continue;
                     }
+                    if exc.rejects_transcript_edit() {
+                        if let Some((items, pending)) = self.rollback.take() {
+                            // Retrying the restored, over-threshold history would pay for the same summary again.
+                            self.meta.insert("rejected_compaction".into(), json!(self.summary_key));
+                            self.items = items;
+                            self.edited_pending = pending;
+                            if !pending {
+                                self.edit_tail.clear();
+                            }
+                            self.context_est = Some(self.context_tokens());
+                            let body = util::clip(&exc.body, 1500);
+                            self.journal("transcript_revert", json!({"reason": "compaction", "error": body}));
+                            self.save_transcript(true)?;
+                            self.save_meta();
+                            let why = self.failure_text(&exc);
+                            return Ok((
+                                "error".into(),
+                                format!(
+                                    "The service rejected the compacted conversation. Restored the original and \
+                                     stopped to avoid repeated summary charges. {why}"
+                                ),
+                            ));
+                        }
+                    }
                     if exc.code.as_deref() == Some(USAGE_LIMIT_CODE) {
                         return Ok((
                             "stopped_usage_limit".into(),
@@ -2677,14 +3161,16 @@ because waiting does not start a server"),
                     return Ok(("error".into(), self.failure_text(&exc)));
                 }
             };
+            self.meta.shift_remove("rejected_compaction");
             self.edited_pending = false; // the API accepted what we sent
+            self.edit_tail.clear();
             for text in resp["_steered"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 self.shared.consume(text);
                 self.journal("user", json!({"text":text,"queued":true,"steered":true}));
                 self.observe("delivered", json!({"text":text,"steered":true}));
             }
             self.account(&resp);
-            overflow_compacted = false;
+            self.rollback = None;
             if let Some(mut cp) = checkpoint {
                 cp["tokens"] = json!(ival(&self.meta, "last_context_tokens"));
                 self.meta.insert("compaction_usage".into(), cp);
@@ -2694,14 +3180,38 @@ because waiting does not start a server"),
                 self.save_meta();
                 return Ok(("stopped_refusal".into(), refused));
             }
-            let keep = self.cfg.get("keep_reasoning_items").map(|v| truthy(Some(v))).unwrap_or(true);
+            if native && resp["incomplete_details"]["reason"] == "reasoning_deadline_exceeded" {
+                return Ok(("error".into(), DEADLINE_EXPIRED.into()));
+            }
+            let keep = native || self.cfg.get("keep_reasoning_items").map(|v| truthy(Some(v))).unwrap_or(true);
             let (new_items, calls, reply) = self.provider.digest(&resp, keep);
             let incomplete = resp.get("status").and_then(Value::as_str) == Some("incomplete");
+            // Reasoning or thinking blocks the API dropped, e.g. after edits.
+            let transformations = resp.get("input_transformations").filter(|v| truthy(Some(v))).cloned();
+            if let Some(entries) = &transformations {
+                self.journal("input_transformations", json!({"entries": entries}));
+            }
+            let removed = transformations.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
+            if native {
+                deadline = latest_deadline(&new_items).cloned().or(deadline);
+                if deadline.is_none() {
+                    return Ok((
+                        "error".into(),
+                        "No Persistent deadline returned. Check whether this connection supports it.".into(),
+                    ));
+                }
+            }
             if calls.is_empty() && reply.trim().is_empty() && !incomplete {
                 // A completed request can still contain no answer. Retry without adding empty assistant turns.
                 empty_replies += 1;
-                self.items
-                    .extend(new_items.into_iter().filter(|it| it.get("role").and_then(Value::as_str) == Some("user")));
+                let kept: Vec<Value> = new_items
+                    .into_iter()
+                    .filter(|it| native || it.get("role").and_then(Value::as_str) == Some("user"))
+                    .collect();
+                // The retry must honor input removals, but not drop what this response added.
+                let added = reasoning_ids(&kept);
+                self.items.extend(kept);
+                self.provider.prune_transformations(&mut self.items, &removed, &added);
                 self.save_transcript(true)?;
                 self.save_meta();
                 if empty_replies >= 3 {
@@ -2728,6 +3238,8 @@ because waiting does not start a server"),
             if let Some(p) = progress.as_mut() {
                 p.observe(&reply);
             }
+            let response_start = self.items.len();
+            let added = reasoning_ids(&new_items);
             self.items.extend(new_items);
             if incomplete {
                 self.notes.push(format!(
@@ -2737,9 +3249,6 @@ because waiting does not start a server"),
             }
             if !reply.is_empty() {
                 self.journal("assistant", json!({"text": reply}));
-            }
-            if truthy(resp.get("input_transformations")) {
-                self.journal("input_transformations", json!({"entries": resp["input_transformations"]}));
             }
             let n_calls = calls.len();
             for (k, call) in calls.into_iter().enumerate() {
@@ -2779,6 +3288,22 @@ because waiting does not start a server"),
                                 r
                             }
                         }
+                    } else if name == "request_user_input" && self.user_input_enabled() {
+                        let ask = self.user_input.clone().expect("an enabled tool is installed");
+                        let shared = self.shared.clone();
+                        let answer = ask.call(&args, &|| shared.is_cancelled());
+                        self.check_cancel()?;
+                        match answer {
+                            Ok(result) => {
+                                self.journal("tool_result", json!({"tool": name, "result": result}));
+                                result
+                            }
+                            Err(e) => {
+                                let r = format!("{name}: the tool call failed (ValueError: {e})");
+                                self.journal("tool_error", json!({"tool": name, "error": util::clip(&r, 3000)}));
+                                r
+                            }
+                        }
                     } else {
                         format!("unknown tool {name}")
                     });
@@ -2788,7 +3313,13 @@ because waiting does not start a server"),
                 self.items.push(item);
                 self.observe_with("tool_end", || json!({"name": &name, "args": &args, "result": &result}));
             }
+            // The next disposable session imports the new tool output too. Keep this estimate out of billing.
+            if n_calls > 0 && self.provider.name() == providers::COPILOT {
+                let grown = compaction::estimate_slice(&self.items[response_start.min(self.items.len())..]);
+                self.context_est = Some(ival(&self.meta, "last_context_tokens") + grown);
+            }
             self.load_transcript_if_edited("mid-turn"); // edited through bash during this turn: keep the edit
+            self.provider.prune_transformations(&mut self.items, &removed, &added);
             self.flush_notes(); // so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line").map(|v| truthy(Some(v))).unwrap_or(true) {
                 let line = self.status_line();
@@ -2965,10 +3496,13 @@ mod tests {
 
     #[test]
     fn tool_spec_shape() {
-        let t = &tool_specs("root")[0];
+        let t = &tool_specs("root", true)[0];
         assert_eq!(t["parameters"]["required"], json!(["command", "description"]));
         let keys: Vec<&String> = t["parameters"]["properties"].as_object().unwrap().keys().collect();
         assert_eq!(keys, vec!["command", "timeout_s", "description"]);
         assert!(t["description"].as_str().unwrap().contains("as root in the workdir"));
+        let headless = &tool_specs("root", false)[0]["parameters"];
+        assert_eq!(headless["required"], json!(["command"]));
+        assert!(headless["properties"].get("description").is_none());
     }
 }

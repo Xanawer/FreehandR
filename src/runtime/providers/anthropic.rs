@@ -9,14 +9,18 @@ use super::{
     data_url, deployment, post, with_header_retry, Answer, Call, CallError, Hooks, Provider, Request, Sse,
     IMAGE_REMOVED,
 };
+use crate::runtime::agent::CacheWire;
 use crate::runtime::auth::oauth::OAuth;
+use crate::runtime::imagefiles;
 use crate::runtime::images::image_mime;
 use crate::util::truthy;
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 pub(crate) mod claude_code;
 
@@ -238,29 +242,11 @@ impl Anthropic {
                 Some(r) if !r.is_empty() => r.to_string(),
                 _ => return unavailable("missing or invalid source and no local image path.".into()),
             };
-            if raw.contains('\0') {
-                return unavailable("local image path contains a NUL byte.".into());
-            }
-            let mut path = if let Some(rest) = raw.strip_prefix("~/") {
-                crate::util::home_dir().join(rest)
-            } else {
-                std::path::PathBuf::from(&raw)
-            };
-            if !path.is_absolute() {
-                path = std::path::Path::new(workdir).join(path);
-            }
-            // Pipes and devices can block a model call indefinitely; only regular files are attachments.
-            if !path.is_file() {
-                return unavailable(format!("'{raw}' does not exist or is not a regular file."));
-            }
-            let data = match std::fs::read(&path) {
+            let data = match imagefiles::local_data(&raw, std::path::Path::new(workdir), None, imagefiles::MAX_BYTES) {
                 Ok(d) => d,
-                Err(e) => return unavailable(format!("could not read '{raw}': {e}")),
+                Err(reason) => return unavailable(reason),
             };
             let mime = image_mime(&data);
-            if mime.is_empty() {
-                return unavailable(format!("'{raw}' is not a supported PNG, JPEG, GIF or WEBP image."));
-            }
             let mut m = Map::new();
             m.insert("type".into(), json!("image"));
             m.insert(
@@ -780,6 +766,7 @@ impl Provider for Anthropic {
         }
         wire.insert("stream".into(), json!(true));
         let (url, headers) = self.destination(req.cfg, token, kind, &mut wire)?;
+        let started = std::time::Instant::now(); // generation time counts against the cache lifetime
         let data = match post(hooks, &url, &headers, &wire)? {
             Answer::Stream(mut s) => {
                 let ra = s.retry_after;
@@ -798,8 +785,48 @@ impl Provider for Anthropic {
         req.request_ends.push(msg_count);
         let excess = req.request_ends.len().saturating_sub(3);
         req.request_ends.drain(..excess);
+        let cache = &response["usage"]["input_tokens_details"];
+        let tokens = ["cached_tokens", "cache_write_tokens"].iter().filter_map(|k| cache[*k].as_i64()).sum();
+        if response["stop_reason"] == "tool_use" && truthy(req.cfg.get("cache_keepalive_s")) && tokens > 0 {
+            // The transcript can change after the call. A different prefix would pay for a new write.
+            *req.cache_wire =
+                Some(CacheWire { url, body: std::mem::take(&mut wire), kind: kind.into(), started, tokens });
+        }
         Ok(response)
     }
+
+    /// The zero-output request is not streamed. Never fall back to generating a reply.
+    fn keepalive(
+        &self,
+        cfg: &Map<String, Value>,
+        token: &str,
+        kind: &str,
+        url: &str,
+        mut body: Map<String, Value>,
+        timeout: Duration,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Value, Option<u16>> {
+        let mut model = Map::from_iter([("model".to_string(), json!(""))]);
+        let (_, headers) = self.destination(cfg, token, kind, &mut model).map_err(|_| None)?;
+        body.shift_remove("stream");
+        body.insert("max_tokens".into(), json!(0));
+        let url = url.replace(":streamRawPredict", ":rawPredict");
+        let mut hooks = super::OneShot { cancel: stop, idle: timeout };
+        match post(&mut hooks, &url, &headers, &body) {
+            Ok(Answer::Json(v)) if v.get("usage").is_some_and(Value::is_object) => Ok(usage(&v)),
+            Err(CallError::Http { status, .. }) => Err(Some(status)),
+            _ => Err(None),
+        }
+    }
+}
+
+/// The usage of a Messages API reply in the Responses shape: input tokens include the cached ones.
+fn usage(data: &Value) -> Value {
+    let int = |k: &str| data["usage"].get(k).and_then(Value::as_i64).unwrap_or(0);
+    let (read, written) = (int("cache_read_input_tokens"), int("cache_creation_input_tokens"));
+    json!({"input_tokens": int("input_tokens") + read + written,
+        "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+        "output_tokens": int("output_tokens"), "output_tokens_details": {"reasoning_tokens": 0}})
 }
 
 fn normalize(data: Value) -> Result<Value, CallError> {
@@ -809,9 +836,6 @@ fn normalize(data: Value) -> Result<Value, CallError> {
         // block without its signature. It is not a reply; retry rather than keep it.
         return Err(CallError::StreamInterrupted("the stream ended before message_stop (no stop_reason)".into()));
     }
-    let u = data.get("usage").cloned().unwrap_or(json!({}));
-    let int = |k: &str| u.get(k).and_then(Value::as_i64).unwrap_or(0);
-    let (read, written) = (int("cache_read_input_tokens"), int("cache_creation_input_tokens"));
     let mut details = json!({"reason": stop});
     if truthy(data.get("stop_details")) {
         details["stop_details"] = data["stop_details"].clone();
@@ -828,10 +852,7 @@ fn normalize(data: Value) -> Result<Value, CallError> {
             data.get("stop_details").filter(|v| truthy(Some(v))).cloned().unwrap_or(json!({"type": "refusal"}))
         } else { Value::Null },
         "input_transformations": data.get("input_transformations").cloned().unwrap_or(Value::Null),
-        "usage": {"input_tokens": int("input_tokens") + read + written,
-                  "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-                  "output_tokens": int("output_tokens"),
-                  "output_tokens_details": {"reasoning_tokens": 0}},
+        "usage": usage(&data),
     }))
 }
 
@@ -929,6 +950,8 @@ mod tests {
             session_id: "s",
             request_ends: &mut ends,
             no_stream_options: &mut nso,
+            summary: false,
+            cache_wire: &mut None,
         };
         let sent = Anthropic::params(&req)["messages"].as_array().unwrap().clone();
         let sizes: Vec<usize> = sent.iter().map(|m| m["content"].as_array().unwrap().len()).collect();
@@ -968,6 +991,8 @@ mod tests {
             session_id: "s",
             request_ends: &mut ends,
             no_stream_options: &mut nso,
+            summary: false,
+            cache_wire: &mut None,
         };
         let p = Anthropic::params(&req);
         assert_eq!(p["messages"][1]["role"], "user");

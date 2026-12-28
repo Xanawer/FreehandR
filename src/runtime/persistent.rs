@@ -1,8 +1,9 @@
 //! Codex 0.177.3 Persistent effort, adapted to Freehand's single Bash tool.
 //! A budget belongs to a user turn, which can span many requests, retries and transcript edits.
 
+use super::{agent::plan_signs, providers};
 use crate::modelmetadata::{self, PERSISTENT};
-use crate::util::Obj;
+use crate::util::{truthy, Obj};
 use chrono::{DateTime, TimeDelta, Utc};
 
 pub(super) const INSTRUCTIONS: &str = r#"<persistent_mode>
@@ -24,6 +25,30 @@ tool call ends the turn. Finish when the active goals are satisfied and verified
 genuinely needs the user's input or authorization. Explain any remaining blocker clearly.
 </persistent_mode>"#;
 
+/// Models whose persistence and clock the API itself runs. The model name alone does not establish that on a gateway
+/// or a ChatGPT plan: those use this module's guidance and clock instead.
+const HOSTED: &[&str] = &["gpt-6.3-astra"];
+
+/// Whether the Responses API's own Persistent reasoning answers this config (Python's `supports_persistent`).
+pub(crate) fn native(cfg: &Obj) -> bool {
+    selected(cfg) && supports_native(cfg)
+}
+
+pub(crate) fn supports_native(cfg: &Obj) -> bool {
+    let text = |k: &str| cfg.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let (base, _) = providers::defaults(providers::RESPONSES);
+    text("provider").unwrap_or(providers::RESPONSES) == providers::RESPONSES
+        && text("model").is_some_and(|m| HOSTED.contains(&m))
+        && !truthy(cfg.get("gateway"))
+        && text("api_base").unwrap_or(base).trim_end_matches('/') == base
+        && matches!(text("auth").unwrap_or("auto"), "auto" | "api_key")
+        && !plan_signs(cfg)
+}
+
+fn selected(cfg: &Obj) -> bool {
+    cfg.get("reasoning_effort").and_then(|v| v.as_str()) == Some(PERSISTENT)
+}
+
 const BUDGET: TimeDelta = TimeDelta::hours(24);
 const RENEW_AFTER: TimeDelta = TimeDelta::hours(12);
 const UTC_FORMAT: &str = "%Y-%m-%d %H:%M:%S UTC";
@@ -42,7 +67,7 @@ pub(super) struct Turn {
 
 impl Turn {
     pub(super) fn start(cfg: &Obj) -> Result<Option<Self>, String> {
-        if cfg.get("reasoning_effort").and_then(|v| v.as_str()) != Some(PERSISTENT) {
+        if !selected(cfg) || supports_native(cfg) {
             return Ok(None);
         }
         // Clients can have their own model catalog. Enforce the transport constraint here for every client.

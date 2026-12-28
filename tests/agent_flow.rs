@@ -318,7 +318,8 @@ fn anthropic_messages_stream_with_a_tool_call() {
     assert_eq!(reqs[0].header("anthropic-version"), Some("2023-06-01"));
     assert_eq!(reqs[0].body["stream"], true);
     assert_eq!(reqs[0].body["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(reqs[0].body["tools"][0]["input_schema"]["required"], json!(["command", "description"]));
+    // a headless run: nobody reads a description of each command
+    assert_eq!(reqs[0].body["tools"][0]["input_schema"]["required"], json!(["command"]));
     let items = transcript(&root);
     assert_eq!(items[1]["content"][0], json!({"type": "thinking", "thinking": "**Plan** list", "signature": "sig"}));
     assert_eq!(items[1]["content"][1]["input"], json!({"command": "echo claude", "description": "Say"}));

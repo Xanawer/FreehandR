@@ -257,6 +257,8 @@ pub fn models() -> Result<Vec<(String, String, Option<i64>)>, String> {
 #[derive(Default)]
 pub(super) struct Copilot {
     live: Arc<Mutex<Option<Adapter>>>,
+    /// The context window taken from a measurement, unlike one the config names.
+    applied: Mutex<Option<i64>>,
 }
 
 impl Copilot {
@@ -314,6 +316,18 @@ impl Provider for Copilot {
     }
     fn strip_reasoning(&self, items: &mut Vec<Value>) -> usize {
         Chat.strip_reasoning(items)
+    }
+
+    /// The service's own limit for the model, within a smaller window the config sets.
+    fn window(&self, cfg: &Obj, meta: &Obj) -> Option<i64> {
+        let sample = meta.get("copilot_window").filter(|s| s.get("model") == cfg.get("model"))?;
+        let limit = sample["limit"].as_i64().filter(|n| *n > 0)?;
+        let set = cfg.get("context_window").and_then(Value::as_i64).filter(|n| *n > 0);
+        // The window a measurement filled in must not stay a ceiling once the service allows more.
+        let set = set.filter(|n| Some(*n) != *self.applied.lock().unwrap());
+        let window = set.map_or(limit, |n| n.min(limit));
+        *self.applied.lock().unwrap() = set.is_none().then_some(window);
+        Some(window)
     }
 
     fn send(&self, req: &mut Request, _: Option<&str>, _: &str, hooks: &mut dyn Hooks) -> Result<Value, CallError> {

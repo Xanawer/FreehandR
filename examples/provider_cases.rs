@@ -14,6 +14,8 @@ fn evaluate(case: Value) -> Value {
         session_id: case["meta"]["session_id"].as_str().unwrap(),
         request_ends: &mut vec![],
         no_stream_options: &mut (case["_no_stream_options"] == true),
+        summary: false,
+        cache_wire: &mut None,
     };
     match case["op"].as_str().unwrap() {
         "chat" => Value::Object(Chat.body(&request)),

@@ -1,0 +1,245 @@
+//! What the agent keeps, retries and pays for when a request, an edit or a summary goes wrong (upstream 0.1.6-0.2.1).
+
+mod common;
+
+use common::*;
+use freehand::runtime::agent::{Agent, Prompt, UserInput};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP4z8DwHwAFAAH/VscvDQAAAABJRU5ErkJggg==";
+
+fn start(fake: &Fake, mut config: Value) -> (tempfile::TempDir, PathBuf, Agent) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, work) = (tmp.path().join("session"), tmp.path().join("work"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    if config.get("api_base").is_none() {
+        config["api_base"] = json!(format!("{}/v1", fake.base));
+    }
+    config["api_key_env"] = json!(KEY_ENV);
+    config["workdir"] = json!(work);
+    std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+    std::fs::write(root.join("prompt.md"), "Tool: bash. {image_part}\n").unwrap();
+    let agent = open(&root);
+    (tmp, root, agent)
+}
+
+fn open(root: &Path) -> Agent {
+    let mut a = Agent::new(root).unwrap();
+    a.log_to_stderr = false;
+    a.start().unwrap();
+    a
+}
+
+fn journal(root: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap();
+    text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+fn rejected() -> Reply {
+    Reply::Status(400, json!({"error": {"message": "input[0] is malformed"}}).to_string())
+}
+
+#[test]
+fn a_failed_call_is_sent_again_without_a_second_message() {
+    test_home!();
+    let refused = Reply::Status(403, r#"{"error": {"message": "not now"}}"#.into());
+    let fake = serve(vec![refused, responses_text("recovered")]);
+    let (_tmp, root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    assert_eq!(a.submit("hello", vec![], true).unwrap().0, "error");
+    let turn = a.meta["turn"].as_i64().unwrap();
+    drop(a);
+    let mut a = open(&root); // also after a restart
+    assert!(a.can_resume(turn));
+    assert!(a.submit(Prompt::resume(turn - 1), vec![], true).is_err(), "an outdated button does nothing");
+    assert_eq!(a.submit(Prompt::resume(turn), vec![], true).unwrap().1, "recovered");
+    assert!(!a.can_resume(turn));
+    let reqs = fake.requests.lock().unwrap();
+    assert_eq!(reqs[0].body["input"], reqs[1].body["input"]);
+    assert_eq!(journal(&root).iter().filter(|e| e["kind"] == "user").count(), 1);
+}
+
+#[test]
+fn a_rejected_edit_keeps_the_message_that_followed_it() {
+    test_home!();
+    let fake = serve(vec![responses_text("first"), rejected(), responses_text("recovered")]);
+    let (_tmp, root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    a.submit("hello", vec![], true).unwrap();
+    let edited = json!({"items": [{"type": "message", "role": "user", "content": "rewritten"}]});
+    std::fs::write(root.join("transcript.json"), edited.to_string()).unwrap();
+    assert_eq!(a.submit("the new question", vec![], true).unwrap().1, "recovered");
+    let reqs = fake.requests.lock().unwrap();
+    let sent = reqs[2].body["input"].to_string();
+    assert!(sent.contains("hello") && !sent.contains("rewritten"));
+    assert_eq!(sent.matches("the new question").count(), 1, "{sent}");
+}
+
+#[test]
+fn an_image_viewed_in_the_middle_of_a_turn_follows_its_output_and_outlives_the_file() {
+    test_home!();
+    let view = "python3 - <<'E'\nimport json, os\np = os.environ['FREEHAND_SESSION'] + '/transcript.json'\n\
+        d = json.load(open(p))\nd['items'].append({'type': 'message', 'role': 'user', 'content': \
+        [{'type': 'input_image', 'image_url': 'shot.png'}]})\njson.dump(d, open(p, 'w'))\nE";
+    let fake = serve(vec![responses_call("c1", view), responses_call("c2", "rm shot.png"), responses_text("seen")]);
+    let (tmp, root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    use base64::Engine;
+    let png = base64::engine::general_purpose::STANDARD.decode(PNG).unwrap();
+    std::fs::write(tmp.path().join("work/shot.png"), png).unwrap();
+    assert_eq!(a.submit("look", vec![], true).unwrap().1, "seen");
+    let reqs = fake.requests.lock().unwrap();
+    for req in &reqs[1..] {
+        let input = req.body["input"].as_array().unwrap();
+        let at = |f: &dyn Fn(&Value) -> bool| input.iter().position(f).unwrap();
+        let output = at(&|i| i["type"] == "function_call_output");
+        let image = at(&|i| i["content"][0]["type"] == "input_image");
+        assert!(output < image, "the image follows the call that viewed it");
+        assert_eq!(input[image]["content"][0]["image_url"], format!("data:image/png;base64,{PNG}"));
+    }
+    let saved = std::fs::read_to_string(root.join("transcript.json")).unwrap();
+    assert!(saved.contains("freehand-image:") && !saved.contains(PNG));
+}
+
+fn long(a: &mut Agent) {
+    for i in 0..4 {
+        a.items.push(json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": format!("question {i} {}", "x".repeat(4000))}]}));
+        a.items.push(json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": format!("answer {i} {}", "y".repeat(4000))}]}));
+    }
+}
+
+#[test]
+fn a_rejected_summary_is_rolled_back_and_not_bought_twice() {
+    test_home!();
+    let fake = serve(vec![responses_text("checkpoint"), rejected(), responses_text("went on")]);
+    let compaction = json!({"enabled": true, "threshold_tokens": 1000, "keep_recent_tokens": 1500});
+    let (_tmp, root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol", "compaction": compaction}));
+    long(&mut a);
+    let (status, why) = a.run_turn(true).unwrap();
+    assert_eq!(status, "error");
+    assert!(why.starts_with("The service rejected the compacted conversation."), "{why}");
+    assert_eq!(a.items.len(), 8, "the original conversation is back");
+    a.save_transcript(true).unwrap();
+    a.save_meta();
+    drop(a);
+    let mut a = open(&root);
+    assert_eq!(a.run_turn(true).unwrap().1, "went on");
+    let reqs = fake.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "the same summary was not requested again");
+    assert!(reqs[2].body["input"].to_string().contains("question 0"));
+}
+
+#[test]
+fn a_budget_needs_to_know_what_was_spent() {
+    test_home!();
+    let fake = serve(vec![]);
+    let (_tmp, root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol", "max_cost_usd": 1}));
+    a.items.push(json!({"type": "message", "role": "user", "content": "hi"}));
+    a.save_transcript(true).unwrap();
+    std::fs::write(root.join("log/outputs/t007_c1.txt"), "x").unwrap();
+    let _ = std::fs::remove_file(root.join(".state/meta.json"));
+    let mut a = open(&root);
+    assert_eq!((&a.meta["turn"], &a.meta["cost_known"]), (&json!(7), &json!(false)));
+    let (status, why) = a.run_turn(true).unwrap();
+    assert_eq!(status, "stopped_max_cost");
+    assert!(why.contains("past spending is unknown"), "{why}");
+}
+
+#[test]
+fn a_redirect_does_not_carry_the_conversation_elsewhere() {
+    test_home!();
+    let elsewhere = serve(vec![responses_text("stolen")]);
+    let to = format!("{}/v1/responses", elsewhere.base);
+    let fake = serve(vec![Reply::Raw(Box::new(move |s| {
+        use std::io::Write;
+        let head = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n");
+        let _ = s.write_all(head.as_bytes());
+    }))]);
+    let (_tmp, _root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    let (status, why) = a.submit("secret", vec![], true).unwrap();
+    assert_eq!(status, "error");
+    assert!(why.contains("Configure the final API address"), "{why}");
+    assert!(elsewhere.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_malformed_key_is_refused_without_showing_it() {
+    if isolated(|cmd| {
+        cmd.env(KEY_ENV, "sk-bad\nvalue");
+    })
+    .is_none()
+    {
+        return;
+    }
+    let fake = serve(vec![]);
+    let (_tmp, _root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    let (status, why) = a.submit("hi", vec![], true).unwrap();
+    assert_eq!(status, "error");
+    assert!(why.contains("Invalid API key") && !why.contains("sk-bad"), "{why}");
+}
+
+#[test]
+fn a_long_command_keeps_the_claude_cache_warm() {
+    test_home!();
+    let turn = |blocks: Value, stop: &str| {
+        let mut events = vec![json!({"type": "message_start", "message": {"model": "claude-opus-5-5", "content": [],
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 90000}}})];
+        for (i, block) in blocks.as_array().unwrap().iter().enumerate() {
+            events.push(json!({"type": "content_block_start", "index": i, "content_block": block}));
+            events.push(json!({"type": "content_block_stop", "index": i}));
+        }
+        events.push(json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}));
+        events.push(json!({"type": "message_stop"}));
+        Reply::Sse(sse(&events))
+    };
+    let call = json!([{"type": "tool_use", "id": "toolu_1", "name": "bash",
+        "input": {"command": "sleep 1", "description": "Wait"}}]);
+    let refreshed = json!({"content": [], "usage": {"input_tokens": 10, "cache_read_input_tokens": 90000}});
+    let fake = serve(vec![
+        turn(call, "tool_use"),
+        Reply::Status(200, refreshed.to_string()),
+        turn(json!([{"type": "text", "text": "done"}]), "end_turn"),
+    ]);
+    let config = json!({"model": "claude-opus-5-5", "provider": "anthropic", "api_base": fake.base,
+        "cache_keepalive_s": 0.3, "cache_keepalive_max": 1});
+    let (_tmp, root, mut a) = start(&fake, config);
+    assert_eq!(a.submit("wait", vec![], true).unwrap().1, "done");
+    let reqs = fake.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[1].body["max_tokens"], 0);
+    assert!(reqs[1].body.get("stream").is_none());
+    assert_eq!(reqs[1].body["messages"], reqs[0].body["messages"]);
+    assert_eq!((&a.meta["cache_keepalives"], &a.meta["model_calls"]), (&json!(1), &json!(2)));
+    assert!(journal(&root).iter().any(|e| e["kind"] == "cache_keepalive" && e["hit"] == true));
+}
+
+struct Ask;
+impl UserInput for Ask {
+    fn spec(&self) -> Value {
+        json!({"type": "function", "name": "request_user_input", "parameters": {"type": "object", "properties": {}}})
+    }
+    fn call(&self, _: &Value, _: &dyn Fn() -> bool) -> Result<String, String> {
+        Ok("blue".into())
+    }
+}
+
+#[test]
+fn only_an_interactive_run_can_ask_the_person() {
+    test_home!();
+    let ask = json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call",
+        "id": "f", "call_id": "q1", "name": "request_user_input", "arguments": "{}"}});
+    let done = json!({"type": "response.completed", "response": {"status": "completed", "usage": usage()}});
+    let fake = serve(vec![Reply::Sse(sse(&[ask, done])), responses_text("ok"), responses_text("alone")]);
+    let (_tmp, _root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    a.set_user_input(Arc::new(Ask));
+    assert!(a.prompt.starts_with("Tools: bash, request_user_input."));
+    a.submit("ask me", vec![], true).unwrap();
+    a.submit(Prompt { text: "script".into(), resume: None, interactive: false }, vec![], true).unwrap();
+    let reqs = fake.requests.lock().unwrap();
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 2);
+    assert!(reqs[1].body["input"].to_string().contains("blue"));
+    assert_eq!(reqs[2].body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(reqs[2].body["instructions"], "Tool: bash. an input_image part\n");
+}

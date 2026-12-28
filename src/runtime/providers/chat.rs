@@ -1032,6 +1032,8 @@ mod tests {
             session_id: "s",
             request_ends: &mut ends,
             no_stream_options: &mut no_stream_options,
+            summary: false,
+            cache_wire: &mut None,
         };
         let body = Chat.body(&req);
         let want = json!({"role": "user", "content": [

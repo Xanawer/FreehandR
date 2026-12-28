@@ -473,7 +473,7 @@ impl Chat {
                 std::borrow::Cow::Borrowed(&asked)
             };
             let result = agent.submit_recorded(
-                &body,
+                &*body,
                 parts,
                 false,
                 Agent::interrupted_with_reply,

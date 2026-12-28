@@ -108,7 +108,7 @@ struct Chain {
     accepted: Vec<String>,
     consumed: Vec<String>,
     output: Vec<Value>,
-    items: Vec<(u64, Value)>,
+    items: super::providers::responses::ResponseItems,
     previous: Vec<Value>,
     last: Option<Value>,
     ended: bool,
@@ -158,18 +158,10 @@ impl Chain {
                 hooks.on_stream(&kind, &d)?;
                 match kind.as_str() {
                     "response.output_item.done" if d["item"].is_object() => {
-                        let index = d["output_index"].as_u64().unwrap_or(self.items.len() as u64);
-                        self.items.push((index, d["item"].take()));
+                        self.items.add(&mut d);
                     }
                     "response.completed" | "response.incomplete" => {
-                        let mut last = match d.get_mut("response").map(Value::take) {
-                            Some(Value::Object(m)) => Value::Object(m),
-                            _ => Value::Object(Obj::new()),
-                        };
-                        if !self.items.is_empty() {
-                            self.items.sort_by_key(|p| p.0);
-                            last["output"] = Value::Array(self.items.drain(..).map(|p| p.1).collect());
-                        }
+                        let last = self.items.finish(&mut d);
                         if let Some(Value::Array(items)) = last.get("output") {
                             self.output.extend(items.iter().cloned());
                         }
