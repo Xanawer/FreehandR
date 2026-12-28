@@ -423,7 +423,6 @@ pub fn export_html(dir: &Path) -> String {
     folded(&mut turn, took(began, ended), &mut entries);
     let stats = info.map(|s| stats(&Value::Object(s.meta))).unwrap_or_default();
     let place = cwd.to_string_lossy();
-    let started = if started.is_empty() { started } else { format!("started {started}") };
     let about = [s(&cfg, "model"), s(&cfg, "reasoning_effort"), &place, &started];
     let about = about.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
     let facts: String = [about, stats]

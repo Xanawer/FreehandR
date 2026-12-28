@@ -243,3 +243,18 @@ fn only_an_interactive_run_can_ask_the_person() {
     assert_eq!(reqs[2].body["tools"].as_array().unwrap().len(), 1);
     assert_eq!(reqs[2].body["instructions"], "Tool: bash. an input_image part\n");
 }
+
+#[test]
+fn a_script_gets_a_result_line_when_its_run_cannot_start() {
+    let Some(home) = isolated(|_| {}) else { return };
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"));
+        cmd.args(args).current_dir(&home).env("FREEHAND_HOME", &home).env_remove("OPENAI_API_KEY");
+        let out = cmd.output().unwrap();
+        let last = String::from_utf8(out.stdout).unwrap().lines().last().unwrap_or("").to_string();
+        (out.status.code(), serde_json::from_str::<Value>(&last).unwrap_or_default()["error_code"].clone())
+    };
+    assert_eq!(run(&["-p", " ", "--json"]), (Some(2), json!("empty_task")));
+    assert_eq!(run(&["-p", "x", "--json", "--resume", "nothing"]), (Some(2), json!("session_not_found")));
+    assert_eq!(run(&["-p", "x", "--json"]), (Some(2), json!("credentials")));
+}

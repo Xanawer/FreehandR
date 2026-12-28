@@ -31,7 +31,7 @@ fn prepare(root: &Path, request: &Value) -> Output {
 }
 
 #[test]
-fn benchmark_is_nonstreaming_uses_the_tagged_proxy_and_records_flat_prices() {
+fn benchmark_is_nonstreaming_uses_the_tagged_proxy_and_leaves_an_unknown_cost_open() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let reply = json!({"status":"completed","model":"test","usage":usage(),"output":[
@@ -56,7 +56,8 @@ fn benchmark_is_nonstreaming_uses_the_tagged_proxy_and_records_flat_prices() {
     assert_eq!(cfg["max_turns"], 3);
     assert_eq!(cfg["max_cost_usd"], 2.5);
     assert_eq!(cfg["context_window"], Value::Null);
-    assert_eq!(cfg["pricing_per_token"], json!({"input":1e-5,"cached_input":1e-6,"output":5e-5}));
+    // The model's own rates apply, unless the run names others.
+    assert!(cfg.get("pricing_per_token").is_none_or(serde_json::Value::is_null));
     let finish = container(root).output().unwrap();
     assert!(finish.status.success(), "{}", String::from_utf8_lossy(&finish.stderr));
     let requests = server.requests.lock().unwrap();
@@ -71,7 +72,7 @@ fn benchmark_is_nonstreaming_uses_the_tagged_proxy_and_records_flat_prices() {
     assert_eq!(meta["input_tokens"], 1000);
     assert_eq!(meta["cached_tokens"], 200);
     assert_eq!(meta["output_tokens"], 50);
-    assert!((meta["cost_usd"].as_f64().unwrap() - 0.0107).abs() < 1e-9);
+    assert_eq!(meta["cost_known"], false, "a model without a known price");
     assert!(std::fs::read_to_string(root.join("log/result.md")).unwrap().contains("result"));
 }
 

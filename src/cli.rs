@@ -713,7 +713,7 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             if let Some(problem) = error {
                 if let Some(ev) = &events {
                     ev.lock().unwrap().emit(&json!({"type": "result", "status": "error", "summary": problem,
-                        "session": d.to_string_lossy()}));
+                        "session": d.to_string_lossy(), "error_code": "credentials"}));
                     return (2, String::new());
                 }
                 return (2, problem);
@@ -746,9 +746,20 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             if message.is_none() {
                 stopped(&mut agent);
             }
-            return (130, String::new());
+            if events.is_none() {
+                return (130, String::new());
+            }
+            // A script reading the events still gets its result line.
+            ("interrupted".into(), "interrupted by the user".into(), 130)
         }
-        Err(e) => return (1, e.to_string()),
+        Err(e) => {
+            let busy = matches!(e, TurnError::SessionBusy(_));
+            if let Some(ev) = &events {
+                ev.lock().unwrap().emit(&json!({"type": "result", "status": "error", "summary": e.to_string(),
+                    "session": d.to_string_lossy(), "error_code": if busy { "session_busy" } else { "run_failed" }}));
+            }
+            return (if busy { 2 } else { 1 }, e.to_string());
+        }
     };
     if let Some(ev) = &events {
         let m = &agent.meta;
