@@ -86,10 +86,7 @@ fn enabled(dir: &Path) -> bool {
     !FileLock::held(&dir.join(".state/session.lock"))
         && crate::session::conversation_settings()
             .and_then(|all| all.into_iter().find(|(key, _)| *key == "next_question"))
-            .map_or_else(
-                || util::read_json(&dir.join("config.json")).is_ok_and(|v| v["next_question"] == true),
-                |(_, on)| on,
-            )
+            .is_some_and(|(_, on)| on) // it costs money: not while the settings cannot be read
 }
 
 pub(crate) fn launch(

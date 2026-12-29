@@ -1270,6 +1270,12 @@ each got an error result. Re-run them if still needed."
         }
         let path = self.h.join("transcript.json");
         let raw = pyjson::to_string_items_file(&self.items).into_bytes();
+        if self.edited_pending {
+            // First what tells the edit from the messages after it. Stopped in between, the next process would take
+            // all of it for an edit made meanwhile, and drop the messages with it if the API refuses it.
+            self.meta.insert("transcript_sha".into(), json!(sha_hex(&raw)));
+            self.save_meta();
+        }
         util::write_atomic(&path, &raw)?;
         self.saved_stamp = util::FileStamp::path(&path);
         self.saved_bytes = raw.len();
@@ -2822,8 +2828,51 @@ because waiting does not start a server"),
         item
     }
 
+    /// The transcript that the next turn starts from: the file, if it was edited while no process had it open.
+    pub(crate) fn file_sha(&self) -> String {
+        let edited = || std::fs::read(self.h.join("transcript.json")).ok().map(|raw| sha_hex(&raw));
+        self.offline_edit.then(edited).flatten().unwrap_or_else(|| self.transcript_sha.clone())
+    }
+
+    /// What a rejected edit would put back: the last accepted conversation and what followed it. None when no edit
+    /// waits for the API's answer.
+    pub(crate) fn accepted_items(&self) -> Option<Vec<Value>> {
+        let mut items = self.last_good().filter(|_| self.edited_pending)?;
+        items.extend(self.edit_tail.iter().cloned());
+        Some(items)
+    }
+
+    fn last_good(&self) -> Option<Vec<Value>> {
+        transcript_items(&std::fs::read(self.state_dir.join("transcript.last_good.json")).ok()?).ok()
+    }
+
+    /// Go back to the first `cut` items. `accepted` is the same place in `accepted_items`: what the person took away
+    /// must not return with a rejected edit.
+    pub(crate) fn rewind_to(&mut self, cut: usize, accepted: Option<usize>) -> std::io::Result<()> {
+        let path = self.state_dir.join("transcript.last_good.json");
+        let (items, tail, mut old) = (self.items.clone(), self.edit_tail.clone(), None);
+        match accepted.zip(self.last_good()) {
+            Some((at, mut good)) => {
+                self.items.truncate(cut);
+                self.edit_tail.truncate(at.saturating_sub(good.len()));
+                if at < good.len() {
+                    old = std::fs::read(&path).ok();
+                    good.truncate(at);
+                    util::write_atomic(&path, pyjson::to_string_items_file(&good).as_bytes())?;
+                }
+            }
+            None => self.cut_items(cut),
+        }
+        self.save_transcript(true).inspect_err(|_| {
+            (self.items, self.edit_tail) = (items, tail);
+            if let Some(old) = old {
+                let _ = util::write_atomic(&path, &old);
+            }
+        })
+    }
+
     /// Drop the items from `cut` on, also from what a rejected edit would put back.
-    pub fn cut_items(&mut self, cut: usize) {
+    fn cut_items(&mut self, cut: usize) {
         for item in self.items.drain(cut.min(self.items.len())..).rev() {
             if self.edit_tail.last() == Some(&item) {
                 self.edit_tail.pop();
@@ -3524,6 +3573,23 @@ pub fn run_session(root: &Path, log_to_stderr: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edit_is_marked_on_disk_before_the_conversation_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = Agent::new(tmp.path()).unwrap();
+        a.log_to_stderr = false;
+        a.start().unwrap();
+        let said = |text: &str| json!({"role": "user", "content": text});
+        (a.items, a.edit_tail, a.edited_pending) =
+            (vec![said("edited"), said("sent since")], vec![said("sent since")], true);
+        // Nothing can take the transcript's place, as if the process ended just before.
+        std::fs::create_dir_all(tmp.path().join("transcript.json/x")).unwrap();
+        assert!(a.save_transcript(true).is_err());
+        let meta = util::read_json(&tmp.path().join(".state/meta.json")).unwrap();
+        assert_eq!(meta["transcript_edit_pending"], true);
+        assert_eq!(meta["transcript_edit_tail"], json!([said("sent since")]));
+    }
 
     #[test]
     fn error_details() {

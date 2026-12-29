@@ -2483,3 +2483,29 @@ fn language_packs_are_served_as_scripts() {
         assert!(reply.into_string().unwrap().starts_with("export default {"));
     }
 }
+
+#[test]
+fn a_page_goes_back_in_an_edited_conversation_and_a_refused_edit_does_not_undo_that() {
+    let body = r#"{"error": {"message": "invalid transcript item"}}"#;
+    let script = vec![responses_text("reply one"), responses_text("reply two"), Reply::Status(400, body.into())];
+    let fake = serve(script.into_iter().chain([responses_text("after")]).collect());
+    let app = App::start(Some(&fake));
+    let id = new_session(&app);
+    let path = format!("/api/sessions/{id}");
+    let say = |text: &str| {
+        app.ok(&format!("{path}/message"), json!({"text":text}));
+        app.wait_idle(&path);
+    };
+    say("first message");
+    say("second message");
+    let file = app.home.join("sessions").join(&id).join("transcript.json");
+    let edited = std::fs::read_to_string(&file).unwrap().replace("reply one", "reply one, edited");
+    std::fs::write(&file, edited).unwrap();
+    app.ok(&format!("{path}/rewind"), json!({"n":1,"what":"conversation"}));
+    say("another");
+    let sent = fake.requests.lock().unwrap();
+    let input = |n: usize| sent[n].body["input"].to_string();
+    assert!(input(2).contains("reply one, edited") && !input(2).contains("second message"));
+    assert!(input(3).contains("reply one") && !input(3).contains("reply one, edited"));
+    assert!(!input(3).contains("second message") && input(3).contains("another"), "{}", input(3));
+}

@@ -195,6 +195,9 @@ impl Conversation {
             } else {
                 None
             };
+            if talk {
+                t.accepted_cut(&session.agent, n).map_err(Error::refused)?;
+            }
             let commit =
                 t.commit(n).filter(|id| code && self.snaps.disabled().is_none() && self.snaps.has_checkpoint(id));
             let (mut changes, mut overwritten) = (vec![], vec![]);

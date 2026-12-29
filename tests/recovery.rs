@@ -437,3 +437,44 @@ fn closing_an_interrupted_call_does_not_write_over_an_offline_edit() {
     let sent = fake.requests.lock().unwrap()[1].body["input"].to_string();
     assert!(sent.contains("offline") && sent.contains("function_call_output") && sent.contains("second"), "{sent}");
 }
+
+#[test]
+fn a_refused_edit_does_not_bring_back_what_a_rewind_took_away() {
+    test_home!();
+    freehand::session::save_setting("session_titles", json!("off")).unwrap();
+    let body = r#"{"error": {"message": "invalid transcript item"}}"#;
+    let mut script: Vec<_> = ["one", "two", "three"].iter().map(|t| responses_text(&format!("reply {t}"))).collect();
+    script.extend([Reply::Status(400, body.into()), responses_text("after")]);
+    let fake = serve(script);
+    let (_tmp, root, first) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    drop(first);
+    let work = root.parent().unwrap().join("work");
+    util::write_json(&root.join("session.json"), &json!({"id": "session", "cwd": work, "interactive": true})).unwrap();
+    let wait = |chat: &mut freehand::chat::Chat| {
+        while chat.busy() {
+            chat.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let mut chat = freehand::chat::Chat::open(&root).unwrap();
+    for text in ["first message", "second message", "third message"] {
+        chat.send(text, Arc::new(|| {})).unwrap();
+        wait(&mut chat);
+    }
+    drop(chat);
+    let path = root.join("transcript.json");
+    let text = std::fs::read_to_string(&path).unwrap().replace("first message", "first message, edited");
+    std::fs::write(&path, text).unwrap();
+    let mut chat = freehand::chat::Chat::open(&root).unwrap();
+    let review = chat.rewind_request(2).unwrap().prepare().unwrap();
+    chat.accept_rewind(review, freehand::chat::Rewind::Conversation).unwrap();
+    chat.send("another", Arc::new(|| {})).unwrap();
+    wait(&mut chat);
+    let sent = fake.requests.lock().unwrap();
+    assert_eq!(sent.len(), 5);
+    let (edited, restored) = (sent[3].body["input"].to_string(), sent[4].body["input"].to_string());
+    assert!(edited.contains("first message, edited") && !edited.contains("third message"), "{edited}");
+    assert!(restored.contains("second message") && restored.contains("another"), "{restored}");
+    assert!(!restored.contains("edited\"") && !restored.contains("third message"), "{restored}");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("third message"));
+}

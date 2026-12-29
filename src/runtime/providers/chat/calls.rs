@@ -3,7 +3,7 @@
 use super::super::CallError;
 use crate::util::truthy;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Tool-call IDs already in the transcript, so that a made-up ID never repeats one.
 pub(super) fn used_ids(items: &[Value]) -> HashSet<String> {
@@ -51,6 +51,8 @@ impl Slot {
 pub(super) struct Assembler {
     slots: Vec<Slot>,
     by_index: HashMap<i64, usize>,
+    /// Every call that a piece with this index went to. A service can move a call to another index.
+    seen_at: HashMap<i64, BTreeSet<usize>>,
     by_id: HashMap<String, usize>,
     reused: HashSet<i64>,
     last: Option<usize>,
@@ -75,8 +77,8 @@ impl Assembler {
     fn pick(&mut self, index: Option<i64>, id: Option<&str>, name: &str) -> Result<usize, CallError> {
         // A continuation without an ID must not complete a different parallel command by accident.
         if id.is_none() && self.slots.len() > 1 && index.is_none_or(|i| self.reused.contains(&i)) {
-            let open = |s: &Slot| index.is_none_or(|i| s.index == i) && !s.complete();
-            let mut pending = (0..self.slots.len()).filter(|n| open(&self.slots[*n]));
+            let here = |n: &usize| index.is_none_or(|i| self.seen_at.get(&i).is_some_and(|seen| seen.contains(n)));
+            let mut pending = (0..self.slots.len()).filter(|n| here(n) && !self.slots[*n].complete());
             match (pending.next(), pending.next()) {
                 (Some(_), Some(_)) => {
                     let problem = "ambiguous tool-call continuation without a unique index or ID";
@@ -133,6 +135,9 @@ impl Assembler {
         let id = id_of(piece);
         let name = piece["function"]["name"].as_str().unwrap_or_default();
         let slot = self.pick(index, id.as_deref(), name)?;
+        if let Some(index) = index {
+            self.seen_at.entry(index).or_default().insert(slot);
+        }
         self.last = Some(slot);
         let call = &mut self.slots[slot].call;
         if let Some(id) = id {
@@ -217,6 +222,14 @@ mod tests {
 
     #[test]
     fn a_piece_that_could_complete_two_commands_is_refused() {
+        // The second call began at an index of its own and then moved to the first one's.
+        let moved = [
+            piece(json!(0), json!("a"), "bash", "{\"command\":\"touch A"),
+            piece(json!(1), json!("b"), "bash", ""),
+            piece(json!(0), json!("b"), "", "{\"command\":\"touch B"),
+            piece(json!(0), Value::Null, "", "_end\"}"),
+        ];
+        assert!(matches!(run(&moved), Err(CallError::StreamInterrupted(_))));
         for index in [Value::Null, json!(0)] {
             let open = [
                 piece(index.clone(), json!("a"), "bash", "{\"command\":\"rm "),

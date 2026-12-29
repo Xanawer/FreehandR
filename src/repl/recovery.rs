@@ -260,15 +260,20 @@ impl Repl {
             (false, true) => "the conversation; the files stay as they are".to_string(),
             _ => return None,
         };
+        let mut accepted = None;
+        if let Some(items) = self.agent.accepted_items().filter(|_| conversation) {
+            accepted = export::accepted_cut(&items, record, text, nth);
+            if accepted.is_none() {
+                self.report(export::EDIT_WAITS, "err");
+                return None;
+            }
+        }
         if code {
             self.recover_files(plan?)?;
         }
         if conversation {
             let cut = cut?;
-            let before = self.agent.items.clone();
-            self.agent.cut_items(cut);
-            if let Err(e) = self.agent.save_transcript(true) {
-                self.agent.items = before;
+            if let Err(e) = self.agent.rewind_to(cut, accepted) {
                 self.report(&format!("The conversation could not be restored: {e}"), "err");
                 return None;
             }

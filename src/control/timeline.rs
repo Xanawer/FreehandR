@@ -45,6 +45,14 @@ impl Timeline {
         export::cut_point(items, self.record(n), s(user, "text"), nth)
     }
 
+    /// Where `cut` is in what a refused edit would bring back, if one waits. Ask before anything is restored.
+    pub fn accepted_cut(&self, agent: &Agent, n: usize) -> Result<Option<usize>, String> {
+        let Some(items) = agent.accepted_items() else { return Ok(None) };
+        let user = self.shown.get(n).ok_or(export::EDIT_WAITS)?;
+        let nth = self.shown[..n].iter().filter(|v| first(v) == first(user)).count();
+        export::accepted_cut(&items, self.record(n), s(user, "text"), nth).map(Some).ok_or(export::EDIT_WAITS.into())
+    }
+
     pub fn branch(&self, dir: &Path, items: &[Value], n: usize) -> Result<PathBuf, String> {
         if n >= self.shown.len() {
             return Err("There is no such reply to branch from.".into());
@@ -70,12 +78,8 @@ impl Timeline {
         changes: &snapshots::Changes,
     ) -> std::io::Result<()> {
         if let Some(cut) = cut {
-            let before = agent.items.clone();
-            agent.cut_items(cut);
-            if let Err(e) = agent.save_transcript(true) {
-                agent.items = before;
-                return Err(e);
-            }
+            let accepted = self.accepted_cut(agent, n).map_err(std::io::Error::other)?;
+            agent.rewind_to(cut, accepted)?;
             // What failed is taken back with the rest: there is nothing to try again.
             agent.meta.insert("status".into(), json!("idle"));
             agent.meta.insert("finish_summary".into(), Value::Null);
