@@ -215,7 +215,12 @@ impl RewindRequest {
 impl Chat {
     pub fn rewind_request(&self, n: usize) -> Result<RewindRequest, String> {
         let agent = self.agent.as_ref().ok_or("Wait for this turn to finish.")?;
-        Ok(RewindRequest { dir: agent.h.clone(), work: self.workdir().to_owned(), sha: agent.file_sha(), n })
+        Ok(RewindRequest {
+            dir: agent.h.clone(),
+            work: self.workdir().to_owned(),
+            sha: agent.transcript_sha.clone(),
+            n,
+        })
     }
 
     pub fn accept_rewind(&mut self, mut review: RewindReview, scope: Rewind) -> Result<usize, String> {
@@ -235,9 +240,6 @@ impl Chat {
         }
         let talk = scope != Rewind::Files;
         let code = scope != Rewind::Conversation;
-        if talk {
-            t.accepted_cut(agent, req.n)?;
-        }
         let changes = if code {
             can_restore(&agent.h, &work, &review.folder)?;
             review.folder.apply(review.plan.take().ok_or(CHANGED)?, false).map_err(|e| e.to_string())?

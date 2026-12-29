@@ -724,9 +724,6 @@ pub struct Agent {
     /// Commands this process has started, for a turn to know whether it can have changed files. A stopped one counts,
     /// a question to the person does not.
     pub(crate) commands_started: u64,
-    /// transcript.json was edited while no process had the session open. The edit is taken up by the next turn, like
-    /// one made between turns; until then `items` is the last accepted conversation.
-    offline_edit: bool,
     /// The estimated context after an edit, until a request reports usage.
     pub context_est: Option<i64>,
     /// Harness notes queued for the next turn.
@@ -940,7 +937,6 @@ impl Agent {
             saved_bytes: 0,
             edited_pending: false,
             edit_tail: vec![],
-            offline_edit: false,
             commands_started: 0,
             context_est: None,
             notes: vec![],
@@ -1208,12 +1204,13 @@ earlier reasoning could not be carried over.",
         }
     }
 
-    /// Give tool calls left without a result (a crash mid-turn) an error result, so the next request is valid.
+    /// After a setting that the model is told about has changed.
     pub(crate) fn refresh_prompt(&mut self) {
         self.refresh_tools();
         self.load_prompt();
     }
 
+    /// Give tool calls left without a result (a crash mid-turn) an error result, so the next request is valid.
     pub fn repair_tool_pairs(&mut self) -> usize {
         let added = self.provider.pair_calls(&mut self.items, NO_RESULT);
         if added > 0 {
@@ -1270,12 +1267,6 @@ each got an error result. Re-run them if still needed."
         }
         let path = self.h.join("transcript.json");
         let raw = pyjson::to_string_items_file(&self.items).into_bytes();
-        if self.edited_pending {
-            // First what tells the edit from the messages after it. Stopped in between, the next process would take
-            // all of it for an edit made meanwhile, and drop the messages with it if the API refuses it.
-            self.meta.insert("transcript_sha".into(), json!(sha_hex(&raw)));
-            self.save_meta();
-        }
         util::write_atomic(&path, &raw)?;
         self.saved_stamp = util::FileStamp::path(&path);
         self.saved_bytes = raw.len();
@@ -1366,9 +1357,6 @@ each got an error result. Re-run them if still needed."
             "bytes_before": bytes_before, "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1,
             "images_before": i0, "images_after": i1, "viewed": viewed}),
         );
-        if std::mem::take(&mut self.offline_edit) {
-            self.repair_tool_pairs();
-        }
         self.observe(
             "transcript_edit",
             json!({"when": when, "before": before, "after": n_items,
@@ -1442,22 +1430,6 @@ each got an error result. Re-run them if still needed."
         outputs.chain(recorded).max().unwrap_or(0).max(0)
     }
 
-    /// The last accepted transcript, if the one in the file is a later edit that no process has taken up yet. An edit
-    /// that still waits for the API's answer has marks of its own.
-    fn before_offline_edit(&self, meta: &Map<String, Value>, raw: &[u8]) -> Option<(Vec<u8>, Vec<Value>)> {
-        let saved = meta.get("transcript_sha").and_then(Value::as_str).filter(|sha| !sha.is_empty())?;
-        if self.edited_pending || sha_hex(raw) == saved || transcript_items(raw).is_err() {
-            return None;
-        }
-        let good = std::fs::read(self.state_dir.join("transcript.last_good.json")).ok()?;
-        // Stopped between saving the transcript and the counters: this is no edit.
-        if good == raw {
-            return None;
-        }
-        let items = transcript_items(&good).ok()?;
-        Some((good, items))
-    }
-
     /// Resume after a restart. Returns true when a previous state existed. Metadata that cannot be read, or a broken
     /// transcript without a good copy, is an error: starting afresh would write over the session.
     pub fn load_state(&mut self) -> Result<bool, String> {
@@ -1478,23 +1450,13 @@ each got an error result. Re-run them if still needed."
             self.meta.shift_remove("transcript_edit_tail");
         }
         self.take_pending_edit();
-        self.offline_edit = false;
         let p = self.h.join("transcript.json");
         let raw = match std::fs::read(&p) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(!meta.is_empty()),
             Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
         };
-        let accepted = self.before_offline_edit(&meta, &raw);
-        self.offline_edit = accepted.is_some();
         match transcript_items(&raw) {
-            Ok(_) if self.offline_edit => {
-                let (good, items) = accepted.unwrap();
-                self.items = items;
-                self.transcript_sha = sha_hex(&good);
-                self.saved_stamp = None; // so that the next turn looks at the file
-                self.saved_bytes = good.len();
-            }
             Ok(items) => {
                 // Stopped between saving the transcript and its marks: a transcript that is the good copy has no edit.
                 let good = || std::fs::read(self.state_dir.join("transcript.last_good.json"));
@@ -2749,8 +2711,7 @@ because waiting does not start a server"),
         }
         self.load_prompt();
         self.meta.insert("src_hash".into(), json!(sha_hex(format!("freehand-rs {RUST_VERSION}").as_bytes())));
-        // A repair saves the transcript, which would write over an edit that has not been taken up.
-        if resumed && repair && !self.offline_edit {
+        if resumed && repair {
             self.repair_tool_pairs();
         }
         Ok(resumed)
@@ -2828,51 +2789,8 @@ because waiting does not start a server"),
         item
     }
 
-    /// The transcript that the next turn starts from: the file, if it was edited while no process had it open.
-    pub(crate) fn file_sha(&self) -> String {
-        let edited = || std::fs::read(self.h.join("transcript.json")).ok().map(|raw| sha_hex(&raw));
-        self.offline_edit.then(edited).flatten().unwrap_or_else(|| self.transcript_sha.clone())
-    }
-
-    /// What a rejected edit would put back: the last accepted conversation and what followed it. None when no edit
-    /// waits for the API's answer.
-    pub(crate) fn accepted_items(&self) -> Option<Vec<Value>> {
-        let mut items = self.last_good().filter(|_| self.edited_pending)?;
-        items.extend(self.edit_tail.iter().cloned());
-        Some(items)
-    }
-
-    fn last_good(&self) -> Option<Vec<Value>> {
-        transcript_items(&std::fs::read(self.state_dir.join("transcript.last_good.json")).ok()?).ok()
-    }
-
-    /// Go back to the first `cut` items. `accepted` is the same place in `accepted_items`: what the person took away
-    /// must not return with a rejected edit.
-    pub(crate) fn rewind_to(&mut self, cut: usize, accepted: Option<usize>) -> std::io::Result<()> {
-        let path = self.state_dir.join("transcript.last_good.json");
-        let (items, tail, mut old) = (self.items.clone(), self.edit_tail.clone(), None);
-        match accepted.zip(self.last_good()) {
-            Some((at, mut good)) => {
-                self.items.truncate(cut);
-                self.edit_tail.truncate(at.saturating_sub(good.len()));
-                if at < good.len() {
-                    old = std::fs::read(&path).ok();
-                    good.truncate(at);
-                    util::write_atomic(&path, pyjson::to_string_items_file(&good).as_bytes())?;
-                }
-            }
-            None => self.cut_items(cut),
-        }
-        self.save_transcript(true).inspect_err(|_| {
-            (self.items, self.edit_tail) = (items, tail);
-            if let Some(old) = old {
-                let _ = util::write_atomic(&path, &old);
-            }
-        })
-    }
-
     /// Drop the items from `cut` on, also from what a rejected edit would put back.
-    fn cut_items(&mut self, cut: usize) {
+    pub fn cut_items(&mut self, cut: usize) {
         for item in self.items.drain(cut.min(self.items.len())..).rev() {
             if self.edit_tail.last() == Some(&item) {
                 self.edit_tail.pop();
@@ -3573,23 +3491,6 @@ pub fn run_session(root: &Path, log_to_stderr: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_edit_is_marked_on_disk_before_the_conversation_with_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut a = Agent::new(tmp.path()).unwrap();
-        a.log_to_stderr = false;
-        a.start().unwrap();
-        let said = |text: &str| json!({"role": "user", "content": text});
-        (a.items, a.edit_tail, a.edited_pending) =
-            (vec![said("edited"), said("sent since")], vec![said("sent since")], true);
-        // Nothing can take the transcript's place, as if the process ended just before.
-        std::fs::create_dir_all(tmp.path().join("transcript.json/x")).unwrap();
-        assert!(a.save_transcript(true).is_err());
-        let meta = util::read_json(&tmp.path().join(".state/meta.json")).unwrap();
-        assert_eq!(meta["transcript_edit_pending"], true);
-        assert_eq!(meta["transcript_edit_tail"], json!([said("sent since")]));
-    }
 
     #[test]
     fn error_details() {

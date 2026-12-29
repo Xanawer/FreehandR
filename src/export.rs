@@ -384,17 +384,6 @@ pub fn cut_point(items: &[Value], record: Option<&Value>, text: &str, nth: usize
     found.get(nth).or_else(|| found.last()).copied()
 }
 
-/// The same place in the conversation that a refused edit would bring back. None unless the message's position and its
-/// order among equal ones agree: a wrong place would bring back what the person took away.
-pub fn accepted_cut(items: &[Value], record: Option<&Value>, text: &str, nth: usize) -> Option<usize> {
-    let place = cut_point(items, record, text, nth)?;
-    let order = cut_point(items, None, text, nth)?;
-    (place..=place.saturating_add(2)).contains(&order).then_some(place)
-}
-
-pub const EDIT_WAITS: &str = "An edit of the context still waits for the API's answer, and this message is not in the \
-    conversation from before it. Send a message first, then go back.";
-
 pub fn replies(dir: &Path) -> Vec<String> {
     timeline(dir)
         .iter()

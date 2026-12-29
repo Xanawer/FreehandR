@@ -4,7 +4,6 @@ mod common;
 
 use common::*;
 use freehand::runtime::agent::{Agent, Prompt, UserInput};
-use freehand::util;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -377,104 +376,4 @@ fn a_token_limit_answered_with_413_is_still_summarized() {
         start(&fake, json!({"model": "gpt-6.1-sol", "compaction": {"keep_recent_tokens": 1500}}));
     long(&mut a);
     assert_eq!(a.run_turn(true).unwrap().1, "went on");
-}
-
-fn with_offline(root: &Path, item: Value) {
-    let path = root.join("transcript.json");
-    let mut saved = util::read_json(&path).unwrap();
-    saved["items"].as_array_mut().unwrap().push(item);
-    std::fs::write(&path, saved.to_string()).unwrap();
-}
-
-#[test]
-fn an_edit_made_while_the_session_was_closed_stays_provisional() {
-    test_home!();
-    let orphan = json!({"type": "function_call_output", "call_id": "orphan", "output": "invalid"});
-    let said = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "offline"}]});
-    for (item, refused) in [(orphan, true), (said, false)] {
-        let body = r#"{"error": {"message": "No tool call found for function call output with call_id orphan."}}"#;
-        let mut script = vec![responses_text("ok"), responses_text("after")];
-        if refused {
-            script.insert(1, Reply::Status(400, body.into()));
-        }
-        let fake = serve(script);
-        let (_tmp, root, mut first) = start(&fake, json!({"model": "gpt-6.1-sol"}));
-        first.submit("first", vec![], true).unwrap();
-        drop(first);
-        let mark = if refused { "function_call_output" } else { "offline" };
-        with_offline(&root, item);
-        let mut a = open(&root);
-        assert!(!json!(a.items).to_string().contains(mark), "not before the next turn");
-        let file = || std::fs::read_to_string(root.join("transcript.json")).unwrap();
-        assert!(file().contains(mark));
-        assert_eq!(a.submit("second", vec![], true).unwrap().1, "after");
-        let good = std::fs::read_to_string(root.join(".state/transcript.last_good.json")).unwrap();
-        let sent = fake.requests.lock().unwrap().last().unwrap().body["input"].to_string();
-        for text in [&good, &sent, &file()] {
-            assert_eq!(text.contains(mark), !refused, "{text}");
-            assert!(text.contains("second"));
-        }
-        assert_eq!((&a.meta["transcript_edits"], &a.meta["transcript_edit_pending"]), (&json!(1), &json!(false)));
-    }
-}
-
-#[test]
-fn closing_an_interrupted_call_does_not_write_over_an_offline_edit() {
-    test_home!();
-    let fake = serve(vec![responses_text("ok"), responses_text("after")]);
-    let (_tmp, root, mut first) = start(&fake, json!({"model": "gpt-6.1-sol"}));
-    first.submit("first", vec![], true).unwrap();
-    // The process ended while a command ran, and then the person edited the file.
-    first.items.push(json!({"type": "function_call", "call_id": "c", "name": "bash", "arguments": "{}"}));
-    first.save_transcript(true).unwrap();
-    first.save_meta();
-    drop(first);
-    let said = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "offline"}]});
-    with_offline(&root, said);
-    let mut a = open(&root);
-    assert!(std::fs::read_to_string(root.join("transcript.json")).unwrap().contains("offline"));
-    a.submit("second", vec![], true).unwrap();
-    let sent = fake.requests.lock().unwrap()[1].body["input"].to_string();
-    assert!(sent.contains("offline") && sent.contains("function_call_output") && sent.contains("second"), "{sent}");
-}
-
-#[test]
-fn a_refused_edit_does_not_bring_back_what_a_rewind_took_away() {
-    test_home!();
-    freehand::session::save_setting("session_titles", json!("off")).unwrap();
-    let body = r#"{"error": {"message": "invalid transcript item"}}"#;
-    let mut script: Vec<_> = ["one", "two", "three"].iter().map(|t| responses_text(&format!("reply {t}"))).collect();
-    script.extend([Reply::Status(400, body.into()), responses_text("after")]);
-    let fake = serve(script);
-    let (_tmp, root, first) = start(&fake, json!({"model": "gpt-6.1-sol"}));
-    drop(first);
-    let work = root.parent().unwrap().join("work");
-    util::write_json(&root.join("session.json"), &json!({"id": "session", "cwd": work, "interactive": true})).unwrap();
-    let wait = |chat: &mut freehand::chat::Chat| {
-        while chat.busy() {
-            chat.poll();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    };
-    let mut chat = freehand::chat::Chat::open(&root).unwrap();
-    for text in ["first message", "second message", "third message"] {
-        chat.send(text, Arc::new(|| {})).unwrap();
-        wait(&mut chat);
-    }
-    drop(chat);
-    let path = root.join("transcript.json");
-    let text = std::fs::read_to_string(&path).unwrap().replace("first message", "first message, edited");
-    std::fs::write(&path, text).unwrap();
-    let mut chat = freehand::chat::Chat::open(&root).unwrap();
-    let review = chat.rewind_request(2).unwrap().prepare().unwrap();
-    chat.accept_rewind(review, freehand::chat::Rewind::Conversation).unwrap();
-    chat.send("another", Arc::new(|| {})).unwrap();
-    wait(&mut chat);
-    let sent = fake.requests.lock().unwrap();
-    assert_eq!(sent.len(), 5);
-    let (edited, restored) = (sent[3].body["input"].to_string(), sent[4].body["input"].to_string());
-    assert!(edited.contains("first message, edited") && !edited.contains("third message"), "{edited}");
-    assert!(restored.contains("second message") && restored.contains("another"), "{restored}");
-    assert!(!restored.contains("edited\"") && !restored.contains("third message"), "{restored}");
-    assert!(!std::fs::read_to_string(&path).unwrap().contains("third message"));
 }

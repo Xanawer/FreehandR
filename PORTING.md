@@ -302,6 +302,8 @@ HTML and omits images reached through symbolic links or viewed outside the proje
 
 ## Not ported from 0.1.6 to 0.2.1
 
+- **Going back when the API refuses an edit made while the session was closed** (`1ebb285`, #623). FreehandR takes such
+  an edit up when it opens the session, as before. Together with a rewind or a crash, a port of it could lose messages.
 - **Windows.** `osutil.py`, `winpty.py`, `safepath.py`'s junction checks, `install.ps1`, the Windows parts of the
   desktop shell and `docs/windows.md`. FreehandR builds for macOS and Linux.
 - **Automatic updates.** `managed.py`, `pip_updates.py`, `updates.py`, `tool_updates.py`, `freehand update --rollback`
@@ -323,9 +325,6 @@ HTML and omits images reached through symbolic links or viewed outside the proje
   `.state/returns.json` until a draft with them is saved. A push or pull
   request is confirmed with its branch, destination and address, and refused if one of them changes. A branch that
   follows the base branch cannot be pushed into it for a pull request.
-- **An edit made while no program had the session open.** As in Python it is taken up by the next turn and dropped if
-  the API refuses it. Rust also leaves the file alone when it closes a command that never returned, which would
-  write over the edit.
 - **Interface languages.** The packs are upstream's. A text that differs from upstream's only in the program's name
   uses its translation. Text that only FreehandR has is in English and Simplified Chinese.
 - **Snapshot staging.** Both versions read each changed file once, within the same limits. Python copies the files
