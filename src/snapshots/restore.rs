@@ -452,7 +452,8 @@ impl Snapshots {
         Ok(Restore { now, index: self.index.clone(), entries: list, truncate, steps })
     }
 
-    /// Keep the files from before an overwrite, for as long as they can be asked for. Nothing is overwritten without it.
+    /// Keep the files from before an overwrite, for as long as they can be asked for. Nothing is overwritten before
+    /// that.
     fn keep(&self, commit: &str) -> Result<()> {
         self.git(&["update-ref", &format!("{}{commit}", super::maintain::RECOVERY), commit]).map(|_| ())
     }

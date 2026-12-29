@@ -19,8 +19,8 @@ fn older(path: &Path, than: f64) -> bool {
     changed.is_some_and(|t| t.as_secs_f64() < than)
 }
 
-/// A folder's entries, none if it does not exist. A link, or anything that cannot be read, is an error: what is not seen
-/// must not be taken for absent.
+/// A folder's entries, none if it does not exist. A link, or anything that cannot be read, is an error: what is not
+/// seen must not be taken for absent.
 fn within(path: &Path) -> io::Result<Vec<PathBuf>> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
@@ -69,8 +69,8 @@ fn failed(text: impl Into<String>) -> Error {
     Error::Failed(text.into())
 }
 
-/// The commits some session still lists. Anything that cannot be read, or be told apart, stops the collection instead of
-/// being guessed at.
+/// The commits some session still lists. Anything that cannot be read, or be told apart, stops the collection instead
+/// of being guessed at.
 fn live(home: &Path, store: &Snapshots, now: f64) -> Result<BTreeSet<String>> {
     let mut live = BTreeSet::new();
     // A session can be moved to the trash, or back, while this looks.

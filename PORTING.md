@@ -119,7 +119,7 @@ Upstream #1200, #1206, #1210, #1211 and #1212 were ported after the checks below
 and history limits, cleanup of shared stores, stores that the previous version made, rewinding during a slow
 checkpoint, and HTTP 413. The rewind dialog and the reply links were checked in headless Chromium.
 
-At this commit the debug build passed 816 tests, and the build without the native window 739. All 1,214 provider cases,
+At this commit the debug build passed 820 tests, and the build without the native window 743. All 1,214 provider cases,
 53 service setup cases and 32 model-list cases matched Python again, as did the prompt, the `bash` tool and the default
 configuration. Session handoff passed with a release build: a debug build hashes its own executable too slowly for the
 check that switches between the two background services.
@@ -327,6 +327,9 @@ HTML and omits images reached through symbolic links or viewed outside the proje
   under their own names and runs `git add`. Rust hashes numbered copies and writes the index entries itself, so names
   that differ only in case stay apart. Rust also refreshes the index first, so unchanged files are not read each turn.
   A store can be shared by both.
+- **Snapshot cleanup.** Rust skips a store that has a link anywhere in it, or a session that is linked or cannot be
+  read. It keeps what a running turn needs for any time, and what an overwrite replaced for 30 days, under
+  `refs/freehand-recovery/`.
 
 1. Vim input covers insert and normal modes, counts, named registers, word and line operations and undo.
    Some prompt_toolkit bindings differ. Rust also reports a panic and its location after leaving the screen.
