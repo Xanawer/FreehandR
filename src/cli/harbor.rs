@@ -43,7 +43,6 @@ fn config(request: &Value) -> io::Result<Value> {
     cfg["stream"] = json!(false);
     cfg["prompt_cache_key"] = json!(false);
     cfg["auth"] = json!("api_key");
-    cfg["pricing_per_token"] = json!({"input":1e-5,"cached_input":1e-6,"output":5e-5});
     let model = s(request, "model");
     if !model.is_empty() {
         cfg["model"] = json!(model.split_once('/').map_or(model, |(_, name)| name));
@@ -52,6 +51,15 @@ fn config(request: &Value) -> io::Result<Value> {
         for (key, raw) in options.as_object().ok_or_else(|| io::Error::other("expected an options object"))? {
             if key == "_doc" || cfg.get(key).is_none() {
                 eprintln!("freehand: ignoring unknown agent kwarg {}", util::clean(key));
+                continue;
+            }
+            if key == "pricing_per_token" {
+                // The default is null, which does not say that an object is wanted.
+                let prices = raw.as_str().map_or(Ok(raw.clone()), serde_json::from_str);
+                cfg[key] = prices
+                    .ok()
+                    .filter(|v| v.is_object() || v.is_null())
+                    .ok_or_else(|| io::Error::other("invalid pricing_per_token: it must be a JSON object or null"))?;
                 continue;
             }
             cfg[key] = coerce(raw, &cfg[key]).map_err(|e| io::Error::other(format!("invalid {key}: {e}")))?;

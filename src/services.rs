@@ -105,6 +105,7 @@ static SERVICES: &[Service] = &[
         "gemini-4-neon",
     ),
     chat("deepseek", "DeepSeek", "DEEPSEEK_API_KEY", "https://api.deepseek.com/v1", "deepseek-v4-pro"),
+    chat("aimlapi", "AI/ML API", "AIMLAPI_API_KEY", "https://api.aimlapi.com/v1", "anthropic/claude-opus-5.5"),
     Service {
         auth: Some("api_key"),
         ..chat(

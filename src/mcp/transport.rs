@@ -1,6 +1,6 @@
 //! JSON lines over a private subprocess, or Streamable HTTP. An unresponsive server cannot keep the caller
 //! waiting indefinitely. Each MCP request has one deadline, including notifications from the other side.
-use super::{arguments, describe, fields, Cancel, Result, LIMIT};
+use super::{arguments, describe, fields, oauth, Cancel, Result, LIMIT};
 use crate::util::{s, truthy};
 use crate::{
     json_process::{left, Process},
@@ -20,9 +20,9 @@ pub(super) enum Transport {
 }
 
 impl Transport {
-    pub fn open(spec: &Value, own_group: bool) -> Result<Self> {
+    pub fn open(name: &str, spec: &Value, own_group: bool) -> Result<Self> {
         if truthy(spec.get("url")) {
-            Ok(Self::Http(Box::new(Http::new(spec)?)))
+            Ok(Self::Http(Box::new(Http::new(name, spec)?)))
         } else {
             let mut cmd = Command::new(s(spec, "command"));
             let env = fields(spec, "env");
@@ -90,10 +90,30 @@ pub(super) struct Http {
     headers: BTreeMap<String, String>,
     inbox: VecDeque<Value>,
     agent: ureq::Agent,
+    /// The server's name and settings, when a sign-in signs its requests. A header of the person's own wins.
+    account: Option<(String, Value)>,
+}
+
+enum Failed {
+    /// 401, with the Bearer challenge.
+    Refused(String),
+    Other(String),
+}
+
+impl From<String> for Failed {
+    fn from(e: String) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(e: &str) -> Self {
+        Self::Other(e.into())
+    }
 }
 
 impl Http {
-    fn new(spec: &Value) -> Result<Self> {
+    fn new(name: &str, spec: &Value) -> Result<Self> {
         let address = s(spec, "url");
         let url = url::Url::parse(address).map_err(|_| "invalid MCP server URL")?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -121,7 +141,9 @@ impl Http {
             builder = builder.tls_config(cfg);
         }
         let agent = builder.build();
-        Ok(Self { address: address.to_owned(), label: describe(spec), headers, inbox: VecDeque::new(), agent })
+        let own = spec["_literal"] == true || headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"));
+        let account = (!own).then(|| (name.to_string(), spec.clone()));
+        Ok(Self { address: address.to_owned(), label: describe(spec), headers, inbox: VecDeque::new(), agent, account })
     }
 
     fn take(&mut self, line: &[u8]) {
@@ -133,6 +155,35 @@ impl Http {
     }
 
     fn send(&mut self, msg: &Value, wait: Duration, cancel: &Cancel) -> Result<()> {
+        const REFUSED: &str = "the server answered HTTP 401";
+        let account = self.account.clone();
+        let sent = account.as_ref().and_then(|(name, spec)| oauth::access_token(name, &self.address, spec));
+        let challenge = match self.post(msg, sent.as_deref(), wait, cancel) {
+            Ok(()) => return Ok(()),
+            Err(Failed::Other(e)) => return Err(e),
+            Err(Failed::Refused(challenge)) => challenge,
+        };
+        let Some((name, spec)) = account else { return Err(REFUSED.into()) };
+        // No sign-in yet, or its token is refused: use another call's new token, renew it, or sign in (the browser
+        // opens, and the link is printed for a terminal without one). Then the message goes once more.
+        let ask = !challenge.is_empty() && std::env::var("FREEHAND_MCP_AUTOLOGIN").as_deref() != Ok("0");
+        match oauth::renew(&name, &spec, sent.as_deref(), &challenge, ask, cancel) {
+            Ok(Some(token)) => self.post(msg, Some(&token), wait, cancel).map_err(|e| match e {
+                Failed::Refused(_) => REFUSED.into(),
+                Failed::Other(e) => e,
+            }),
+            Ok(None) => Err(format!("{REFUSED}\nThe server asks for a sign-in; run `freehand mcp login {name}`.")),
+            Err(e) => Err(format!("{REFUSED}\nSigning in failed: {e}")),
+        }
+    }
+
+    fn post(
+        &mut self,
+        msg: &Value,
+        token: Option<&str>,
+        wait: Duration,
+        cancel: &Cancel,
+    ) -> std::result::Result<(), Failed> {
         let mut request = self
             .agent
             .post(&self.address)
@@ -143,11 +194,27 @@ impl Http {
         for (k, v) in &self.headers {
             request = request.set(k, v);
         }
+        if let Some(token) = token {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
+        let moved = |code: u16| {
+            format!(
+                "the server redirected (HTTP {code}); redirects are not followed, because the configured headers are \
+                 for this address only. Check the complete endpoint with the service provider before changing the \
+                 server's url"
+            )
+        };
         let response = match request.send_bytes(pyjson::dumps(msg).as_bytes()) {
             Ok(reply) if (200..300).contains(&reply.status()) => reply,
-            Ok(reply) => return Err(format!("the server answered HTTP {}", reply.status())),
-            Err(ureq::Error::Status(code, _)) => return Err(format!("the server answered HTTP {code}")),
-            Err(ureq::Error::Transport(e)) => return Err(format!("could not reach {} ({})", self.label, e.kind())),
+            Ok(reply) if (300..400).contains(&reply.status()) => return Err(moved(reply.status()).into()),
+            Ok(reply) => return Err(format!("the server answered HTTP {}", reply.status()).into()),
+            Err(ureq::Error::Status(401, reply)) => {
+                return Err(Failed::Refused(oauth::bearer_challenge(&reply.all("WWW-Authenticate"))));
+            }
+            Err(ureq::Error::Status(code, _)) => return Err(format!("the server answered HTTP {code}").into()),
+            Err(ureq::Error::Transport(e)) => {
+                return Err(format!("could not reach {} ({})", self.label, e.kind()).into());
+            }
         };
         if let Some(sid) = response.header("Mcp-Session-Id").filter(|s| !s.is_empty()) {
             if !valid_value(sid) {

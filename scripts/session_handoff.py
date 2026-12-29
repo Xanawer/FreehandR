@@ -8,6 +8,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -83,7 +84,9 @@ def exercise(root: Path, first: Path, second: Path, server, provider: str, model
 
     def compare(*args: str):
         result = run(first, *args)
-        assert result == run(second, *args), f"output differs for {args}"
+        # Only Python colours the code in an exported page.
+        plain = [re.sub(r'<span class="t-.">(.*?)</span>', r"\1", text, flags=re.S) for text in (result, run(second, *args))]
+        assert plain[0] == plain[1], f"output differs for {args}"
         return result
 
     assert "last reply" in compare("sessions", "export", sid)

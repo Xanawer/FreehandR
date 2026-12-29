@@ -147,7 +147,8 @@ pub fn estimate_tokens(t0: i64, before: &Value, after: &Value) -> (Option<i64>, 
 pub fn image_payload(part: &Value) -> String {
     if part.get("type").and_then(Value::as_str) == Some("image") {
         let src = part.get("source").cloned().unwrap_or(Value::Null);
-        return src.get("data").or_else(|| src.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
+        let found = src.get("data").or_else(|| src.get("url")).or_else(|| part.get("path"));
+        return found.and_then(Value::as_str).unwrap_or("").to_string();
     }
     match part.get("image_url") {
         Some(Value::Object(u)) => u.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -252,6 +253,15 @@ fn edit_tokens(value: &Value, out: &mut Vec<(char, String)>) {
         Value::Null => {}
         other => out.push(('o', pyjson::dumps(other))),
     }
+}
+
+/// A user image with optional text, independent of the journal's label limit and image deduplication.
+pub fn image_message(item: &Value) -> bool {
+    let user = item.get("role").and_then(Value::as_str) == Some("user")
+        && matches!(item.get("type").and_then(Value::as_str), None | Some("message"));
+    let mut parts = vec![];
+    edit_tokens(item.get("content").unwrap_or(&Value::Null), &mut parts);
+    user && parts.iter().any(|p| p.0 == 'i') && parts.iter().all(|p| matches!(p.0, 'i' | 't'))
 }
 
 /// When an edit only puts images into the transcript, the way the prompt tells the model to view one, the new

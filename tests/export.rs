@@ -169,13 +169,13 @@ fn cli_exports_a_self_contained_page_with_escaped_text_local_images_and_command_
         "what is &lt;here&gt;?",
         "<strong>good</strong>",
         r#"<pre class="out">hello &lt;world&gt;</pre>"#,
-        "exit 0 · 0.3s",
-        r#"<span class="arg">README</span>"#,
+        "0.3s",
+        "Worked",
+        "README",
         "+&lt;tag&gt;",
-        "1,500",
-        "50%",
+        "2 model calls",
+        "1,500 tokens in (50% cached)",
         "Interrupted",
-        "Model calls",
     ] {
         assert!(page.contains(expected), "missing {expected}");
     }

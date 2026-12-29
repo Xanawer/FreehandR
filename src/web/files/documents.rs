@@ -49,6 +49,41 @@ pub(super) fn local_path(raw: &str) -> Result<String> {
     Ok(raw.into_owned())
 }
 
+/// The place itself, for a menu on a file that may not be read: only one named by a whole path, never the target of
+/// a link.
+fn location(c: &Conversation, raw: &str) -> Option<PathBuf> {
+    let raw = local_path(raw).ok()?;
+    let path = crate::web::sidebar::expand(&raw);
+    let whole = path.is_absolute() && (!raw.starts_with('~') || raw.starts_with("~/"));
+    (whole && path.is_file() && path.canonicalize().ok()? == path && c.workdir().is_dir()).then_some(path)
+}
+
+fn reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Show in Finder"
+    } else {
+        "Show in folder"
+    }
+}
+
+/// Open a file the person asked for with the application the system has for it.
+pub(in crate::web) fn open_path(path: &Path) -> Result<()> {
+    let mut cmd = Command::new(if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" });
+    launch(cmd.arg(path))
+}
+
+fn launch(cmd: &mut Command) -> Result<()> {
+    let out = crate::process::capture(cmd, &[], Duration::from_secs(10), 1024)
+        .map_err(|_| Error::new(409, "The system could not open this file. Use Download or Copy path instead."))?;
+    if !out.status.success() {
+        return Err(Error::new(
+            409,
+            "The system could not open this file. Check that a suitable application is installed.",
+        ));
+    }
+    Ok(())
+}
+
 fn info(path: &Path) -> Result<Value> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
@@ -126,7 +161,7 @@ fn info(path: &Path) -> Result<Value> {
     let mac = cfg!(target_os = "macos");
     Ok(json!({"path":path,"name":name,"can_open":can_open,"can_browse":html,"can_edit":edit,
             "can_preview":can_open && mac && os_preview,
-            "reveal_label":if mac {"Show in Finder"}else{"Show in folder"}}))
+            "reveal_label":reveal_label()}))
 }
 
 fn preview(path: &Path, mut data: Value, previews: &Previews) -> Result<Value> {
@@ -211,7 +246,13 @@ fn preview(path: &Path, mut data: Value, previews: &Previews) -> Result<Value> {
 
 impl Hub {
     pub(in crate::web) fn document(&self, c: &Conversation, action: &str, raw: &str) -> Result<Reply> {
-        let path = linked(c, raw)?;
+        let path = linked(c, raw).map_err(|mut e| {
+            if let Some(path) = location(c, raw).filter(|_| action == "file-info") {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                e.data["location"] = json!({"path":path,"name":name,"reveal_label":reveal_label()});
+            }
+            e
+        })?;
         let data = info(&path)?;
         match action {
             "file-info" => Ok(Reply::json(&data)),
@@ -247,9 +288,12 @@ impl Hub {
     }
 
     pub(in crate::web) fn file_action(&self, c: &Conversation, d: &Value) -> Result<Value> {
-        let path = linked(c, s(d, "path"))?;
-        let info = info(&path)?;
         let action = s(d, "action");
+        let path = match linked(c, s(d, "path")) {
+            Err(e) if action == "reveal" => location(c, s(d, "path")).ok_or(e)?,
+            path => path?,
+        };
+        let info = if action == "reveal" { Value::Null } else { info(&path)? };
         let editor = d["editor"].as_str().unwrap_or("code");
         let app = match editor {
             "code" => "Visual Studio Code",
@@ -302,14 +346,7 @@ impl Hub {
             "reveal" if !cfg!(target_os = "macos") => cmd.arg(path.parent().unwrap()),
             _ => cmd.arg(path),
         };
-        let out = crate::process::capture(&mut cmd, &[], Duration::from_secs(10), 1024)
-            .map_err(|_| Error::new(409, "The system could not open this file. Use Download or Copy path instead."))?;
-        if !out.status.success() {
-            return Err(Error::new(
-                409,
-                "The system could not open this file. Check that a suitable application is installed.",
-            ));
-        }
+        launch(&mut cmd)?;
         Ok(json!({"ok":true}))
     }
 }

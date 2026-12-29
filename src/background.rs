@@ -200,6 +200,8 @@ fn direct_reply(agent: &Agent) -> Option<String> {
         session_id: agent.meta.get("session_id")?.as_str()?,
         request_ends: &mut vec![],
         no_stream_options: &mut false,
+        summary: false,
+        cache_wire: &mut None,
     };
     let mut hooks = OneShot { idle: TIMEOUT, cancel: agent.shared.cancel.clone() };
     let response = agent.provider.send(&mut request, token.as_deref(), kind, &mut hooks).ok()?;

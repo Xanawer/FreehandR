@@ -6,7 +6,7 @@ use crate::{conversation::Entry, util::s, web::DesktopSession};
 pub(super) struct Background {
     pub client: DesktopSession,
     events: Receiver<Value>,
-    initial: Option<Draft>,
+    initial: Option<(String, Draft)>,
     error: Option<String>,
 }
 
@@ -53,7 +53,7 @@ impl Chat {
         // Do not clear the draft or show 'Working' until the service has actually taken ownership.
         let reply = client.post("message", body)?;
         if reply["result"] == "queued" {
-            self.pending.push_back(draft.clone());
+            self.pending.push_back((s(&reply, "id").into(), draft.clone()));
             self.queued.push(draft.label());
             if self.background.is_some() {
                 return Ok(());
@@ -67,16 +67,31 @@ impl Chat {
             }
         }
         let events = client.watch(reply["after"].as_u64(), notify);
-        self.background = Some(Background { client, events, initial: started.then(|| draft.clone()), error: None });
+        self.background = Some(Background {
+            client,
+            events,
+            initial: started.then(|| (s(&reply, "id").into(), draft.clone())),
+            error: None,
+        });
         self.started = Some(util::now());
         self.question = None;
         self.agent = None;
         Ok(())
     }
 
+    /// Follow a turn that something other than a message from here started.
+    pub(super) fn watch_service(&mut self, client: DesktopSession, notify: Notify) {
+        let events = client.watch(None, notify);
+        self.background = Some(Background { client, events, initial: None, error: None });
+        self.started = Some(util::now());
+        self.question = None;
+        self.agent = None;
+    }
+
     pub(super) fn poll_background(&mut self) -> bool {
         let Some(mut bg) = self.background.take() else { return false };
         let mut changed = false;
+        let mut taken = vec![];
         let dir = self.dir.as_ref().unwrap();
         loop {
             let event = match bg.events.try_recv() {
@@ -96,8 +111,26 @@ impl Chat {
             if let Some(now) = ContextUse::from_json(state).or_else(|| ContextUse::from_json(&event["usage"])) {
                 self.context = now;
             }
+            if let Some(asks) = state["questions"].as_array() {
+                self.asks.clone_from(asks);
+            }
             let now = util::now();
             match kind {
+                "question_drafts" => self.report_drafts(&bg.client, s(&event, "check")),
+                "returned" => {
+                    let ids: Vec<_> =
+                        event["messages"].as_array().into_iter().flatten().map(|m| s(m, "id").to_string()).collect();
+                    // A first message that never became a turn is a draft again, before those queued after it.
+                    if let Some(first) = bg.initial.take_if(|(id, _)| ids.contains(id)) {
+                        self.pending.push_front(first);
+                    }
+                    // Only this window's own. Another one's message, even with the same text, waits for that window.
+                    let own: Vec<_> =
+                        ids.into_iter().filter(|id| self.pending.iter().any(|(own, _)| own == id)).collect();
+                    if !own.is_empty() {
+                        taken.push(json!({"id":event["return_id"],"messages":own}));
+                    }
+                }
                 "hello" | "queue_changed" | "unqueued" => {
                     self.queued = state["queued"]
                         .as_array()
@@ -123,7 +156,7 @@ impl Chat {
                 "user" => {
                     let queued = event["queued"] == true || event["queue_id"].is_string();
                     if queued {
-                        self.pending.pop_front();
+                        self.pending.retain(|(id, _)| *id != s(&event, "queue_id"));
                         if !self.queued.is_empty() {
                             self.queued.remove(0);
                         }
@@ -140,6 +173,7 @@ impl Chat {
                     };
                     self.conv.apply("stream", &json!({"event":name,"data":event}), now);
                 }
+                "tool_end" if event["name"] == crate::questions::TOOL => self.conv.apply(kind, &event, now),
                 "tool_end" => {
                     let result = format!("{}\n[{}]", s(&event, "output"), s(&event, "status"));
                     self.conv.apply(kind, &json!({"result":result}), now);
@@ -150,11 +184,7 @@ impl Chat {
                     if event["status"] == "error" {
                         bg.error = Some(s(&event, "summary").into());
                     }
-                    if let Some(draft) = bg.initial.take() {
-                        if event["not_sent"].as_array().is_some_and(|v| v.len() > self.queued.len()) {
-                            self.pending.push_front(draft);
-                        }
-                    }
+                    bg.initial = None;
                 }
                 "idle" => {
                     if let Some(problem) = event["problem"].as_str() {
@@ -190,8 +220,11 @@ impl Chat {
                 self.conv.entries.push(Entry::Note { text, error: true });
             }
         }
-        for draft in std::mem::take(&mut self.pending) {
+        for (_, draft) in std::mem::take(&mut self.pending) {
             self.give_back(draft);
+        }
+        for own in taken {
+            let _ = bg.client.post("received", own);
         }
         true
     }

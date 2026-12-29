@@ -14,6 +14,7 @@ pub use usage::ContextUse;
 
 use crate::markdown;
 use crate::pyjson;
+use crate::questions;
 use crate::rich::{self, seg, under, Line, Seg};
 use crate::runtime::agent::Agent;
 use serde_json::{json, Map, Value};
@@ -512,6 +513,9 @@ impl Renderer {
     pub fn doing(&self, now: f64) -> String {
         if self.tool.as_ref().is_some_and(|(name, _)| name == "bash") {
             return "Running".into();
+        }
+        if self.tool.as_ref().is_some_and(|(name, args)| name == questions::TOOL && args["wait"] == true) {
+            return "Waiting for your answer".into();
         }
         if let Some(why) = &self.retrying {
             let left = (self.retry_until - now).ceil() as i64;
@@ -1039,8 +1043,41 @@ impl Renderer {
         self.block(lead.clone(), Some(lead), text, false);
     }
 
+    /// The model's questions in the thread, each with the person's answer under it. Questions left for later stay as
+    /// asked: the answer arrives as a message of its own.
+    fn exchange(&mut self, args: &Value, result: &str) {
+        let data: Value = serde_json::from_str(result).unwrap_or_default();
+        let status = data["status"].as_str().unwrap_or("");
+        if !matches!(status, "answered" | "skipped" | "pending") {
+            let known = matches!(status, "already_pending" | "not_pending");
+            return self.notice(&questions::receipt(result).1, if known { "dim" } else { "err" });
+        }
+        let one = |v: &Value, k: &str| clean(v[k].as_str().unwrap_or(""));
+        let mut pairs: Vec<(String, Option<String>)> =
+            questions::answered(result).iter().map(|a| (one(a, "question"), Some(one(a, "answer")))).collect();
+        if pairs.is_empty() {
+            pairs = args["questions"].as_array().into_iter().flatten().map(|q| (one(q, "title"), None)).collect();
+        }
+        let n = pairs.len();
+        let mut body = vec![seg(if n == 1 { "Asked 1 question".into() } else { format!("Asked {n} questions") }, "")];
+        for (question, answer) in pairs {
+            body.push(seg(format!("\n{question}"), "dim"));
+            body.extend(answer.map(|a| seg(format!("\n\u{203a} {a}"), "")));
+        }
+        if status == "skipped" {
+            body.push(seg("\nSkipped", "dim"));
+        }
+        self.close_line();
+        self.gap("tool");
+        let first = if self.in_turn { vec![seg(BRANCH, "rule")] } else { self.lead() };
+        let rest = self.lead();
+        self.block(first, Some(rest), body, false);
+    }
+
     /// A message the person sent, on a shaded band across the full width; it opens the turn.
     pub fn user(&mut self, text: &str, attachments: &[String]) {
+        // Answers to the model's questions read as what was said, not as the form that was sent.
+        let text = questions::said(text);
         self.close_line();
         self.gap("user");
         let lines: Vec<String> = crate::util::splitlines(text).map(clean).collect();
@@ -1258,6 +1295,10 @@ impl Renderer {
                     String::new()
                 };
                 (self.phase, self.phase_t0) = ("tool", crate::util::now());
+                if data["name"] == questions::TOOL {
+                    self.end_group();
+                    return;
+                }
                 let args = &data["args"];
                 if self.live && data["name"] == "bash" {
                     if self.group.is_none() {
@@ -1285,7 +1326,9 @@ impl Renderer {
                 self.tool_command_line.clear();
                 (self.phase, self.phase_t0) = ("thinking", crate::util::now());
                 let result = data.get("result").and_then(Value::as_str).unwrap_or("");
-                if data["name"] == "bash" {
+                if data["name"] == questions::TOOL {
+                    self.exchange(&data["args"], result);
+                } else if data["name"] == "bash" {
                     if let Some(group) = &self.group {
                         group.end(self.log.as_deref(), Some(result));
                     } else {

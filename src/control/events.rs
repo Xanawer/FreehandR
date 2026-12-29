@@ -1,7 +1,7 @@
 use super::Listener;
 use crate::runtime::agent::{thousands, Observer};
 use crate::{
-    export, inputs, render,
+    export, inputs, questions, render,
     util::{s, truthy},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -50,6 +50,14 @@ fn tool(outputs: &export::OutputReader, e: &Value) -> Value {
     if !done {
         item["ok"] = json!(false);
         item["status"] = json!(if e["stopped"] == true { "stopped" } else { "no result" });
+    } else if e["kind"] == questions::TOOL {
+        let result = s(result, "result");
+        let (status, output) = questions::receipt(result);
+        item["status"] = json!(status);
+        item["output"] = json!(clip(&output));
+        item["answers"] = json!(questions::answered(result));
+        item["request"] = json!(questions::pending_id(result));
+        item["asked_at"] = e["called"].clone(); // the wait for an answer is not the model's work
     } else if e["kind"] == "bash" {
         let took = format!("{:.1}s", result["duration_s"].as_f64().unwrap_or_default());
         let killed = truthy(result.get("killed"));
@@ -69,10 +77,16 @@ fn tool(outputs: &export::OutputReader, e: &Value) -> Value {
 
 /// Match pictures before filtering out rewound turns. A rewind preserves the old files for branch replay.
 pub(crate) fn history(dir: &Path) -> Vec<Value> {
-    let (events, mut pictures) = export::timeline_and_pictures(dir);
+    page(dir, export::journal(dir), 0, 0)
+}
+
+/// A part of the journal that `first` turns and `images` attached images come before.
+pub(super) fn page(dir: &Path, journal: Vec<Value>, first: usize, images: usize) -> Vec<Value> {
+    let (events, pictures) = export::active_page(dir, journal, first, images);
+    let (events, mut pictures) = (export::timeline_from(dir, events), pictures.into_iter());
     let outputs = export::OutputReader::new(dir);
     let mut out: Vec<Value> = Vec::with_capacity(events.len());
-    let mut asked = 0;
+    let mut asked = first;
     for e in events {
         let at = &e["ts"];
         let event = match s(&e, "kind") {
@@ -94,7 +108,11 @@ pub(crate) fn history(dir: &Path) -> Vec<Value> {
             "shared" => json!({"type":"shared","text":clip(s(&e,"text"))}),
             "assistant" | "reasoning" => {
                 let kind = if e["kind"] == "reasoning" { "thought" } else { "assistant" };
-                json!({"type":kind,"text":e["text"],"at":at})
+                let mut item = json!({"type":kind,"text":e["text"],"at":at});
+                if kind == "assistant" {
+                    item["turn"] = e["turn"].clone();
+                }
+                item
             }
             "finish" => json!({"type":"finish","summary":e["summary"],"at":at}),
             "edit" => edit(&e, e["you"] == true),
@@ -106,9 +124,11 @@ pub(crate) fn history(dir: &Path) -> Vec<Value> {
                 json!({"type":"interrupt","at":at})
             }
             "refusal" => json!({"type":"turn_end","status":"stopped_refusal","summary":""}),
-            "turn_end" => json!({"type":"turn_end","status":e["status"],"summary":e["summary"],"at":at}),
+            "turn_end" => json!({"type":"turn_end","status":e["status"],"summary":e["summary"],"at":at,
+                "turn":e["turn"]}),
+            "turn_resume" => json!({"type":"turn_resume","at":at}),
             "changes" => json!({"type":"changes","files":e["files"],"commit":e["commit"],"to":e["to"]}),
-            "bash" | "apply_patch" | "view_image" => tool(&outputs, &e),
+            "bash" | "apply_patch" | "view_image" | questions::TOOL => tool(&outputs, &e),
             _ => continue,
         };
         out.push(event);
@@ -177,6 +197,11 @@ fn finished(data: &Value) -> Value {
             status = "not run".into();
         }
     }
+    if data["name"] == questions::TOOL {
+        let (status, output) = questions::receipt(result);
+        return json!({"type":"tool_end","name":questions::TOOL,"output":clip(&output),"ok":!status.is_empty(),
+            "status":status,"answers":questions::answered(result),"request":questions::pending_id(result)});
+    }
     json!({"type":"tool_end","name":data["name"],"output":clip(output),"ok":ok,"status":status})
 }
 
@@ -225,7 +250,7 @@ pub(super) fn observer(dir: PathBuf, emit: Listener) -> Observer {
                 tail.take();
                 finished(data)
             }
-            "compaction_start" => json!({"type":kind}),
+            "compaction_start" | "turn_resume" => json!({"type":kind}),
             "compaction" | "compaction_failed" => {
                 json!({"type":"compaction","note":render::compaction_note(data),
                     "tokens_after":data["estimated_tokens_after"]})

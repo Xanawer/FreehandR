@@ -58,12 +58,16 @@ pub const USER_SETTINGS: &[&str] = &[
     "stream_idle_timeout_ms",
     "compaction",
     "progress_updates",
+    "request_user_input",
     "next_question",
     "send_reasoning",
+    "image_max_bytes",
     "context_window",
     "max_output_tokens",
     "model_options",
     "service_tier",
+    "cache_keepalive_s",
+    "cache_keepalive_max",
 ];
 pub const PROVIDER_SETTINGS: &[&str] = &[
     "model",
@@ -74,10 +78,12 @@ pub const PROVIDER_SETTINGS: &[&str] = &[
     "request_extra",
     "context_window",
     "max_output_tokens",
+    "image_max_bytes",
     "model_options",
     "service_tier",
 ];
-pub const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"]; // per directory, the first that exists
+/// The setting `instruction_fallbacks`: read when a directory has no AGENTS.md.
+const INSTRUCTION_FALLBACKS: &[&str] = &["CLAUDE.md"];
 
 pub fn default_model(provider: &str) -> Value {
     match provider {
@@ -317,6 +323,74 @@ pub fn sync_connection(data: &mut Map<String, Value>) {
 }
 
 /// Set one key. Fails rather than replace a file it could not read.
+/// Folders the person added for file completion in this project, including any now missing.
+pub fn additional_directories(project: &Path, settings: &Map<String, Value>) -> Vec<PathBuf> {
+    let key = resolve(project).to_string_lossy().into_owned();
+    let saved = settings.get("additional_directories").and_then(|d| d.get(&key)).and_then(Value::as_array);
+    let mut paths: Vec<PathBuf> = vec![];
+    for path in saved.into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from) {
+        if path.is_absolute() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Change the person's file picker without loading configuration from the added folder.
+pub fn set_additional_directory(project: &Path, cwd: &Path, raw: &str, remove: bool) -> Result<Vec<PathBuf>, String> {
+    let raw = raw.trim();
+    let unquoted = |q: char| raw.strip_prefix(q).and_then(|r| r.strip_suffix(q)).filter(|_| raw.len() >= 2);
+    let raw = unquoted('"').or_else(|| unquoted('\'')).unwrap_or(raw);
+    if raw.is_empty() {
+        return Err("Which folder?".into());
+    }
+    let path = match raw.strip_prefix("~") {
+        Some("") => util::home_dir(),
+        Some(rest) if rest.starts_with('/') => util::home_dir().join(&rest[1..]),
+        _ => cwd.join(raw),
+    };
+    let target = crate::runtime::imagefiles::resolve(&path);
+    if !remove && !target.is_dir() {
+        return Err(format!("{} is not a folder.", target.display()));
+    }
+    let project = resolve(project);
+    if !remove && target == project {
+        return Err("That is already the project folder.".into());
+    }
+    let _lock = settings_lock().map_err(|e| e.to_string())?;
+    let mut data = read_settings()?;
+    let mut paths = additional_directories(&project, &data);
+    if remove {
+        // A saved folder may now be a link to another entry. Prefer the exact saved path.
+        let entry = if paths.contains(&path) { &path } else { &target };
+        paths.retain(|p| p != entry);
+    } else if !paths.contains(&target) {
+        paths.push(target);
+    }
+    let mut saved = data.get("additional_directories").and_then(Value::as_object).cloned().unwrap_or_default();
+    let key = project.to_string_lossy().into_owned();
+    if paths.is_empty() {
+        saved.shift_remove(&key);
+    } else {
+        saved.insert(key, json!(paths));
+    }
+    data.insert("additional_directories".into(), Value::Object(saved));
+    write_settings(&data).map_err(|e| e.to_string())?;
+    Ok(paths)
+}
+
+/// Where a file named after an @ is looked for: the session's folder, then the added ones.
+pub fn file_search_roots(cwd: &Path, project: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = vec![cwd.to_path_buf()];
+    for path in project.map(|p| additional_directories(p, &load_settings())).unwrap_or_default() {
+        // A deleted folder or one replaced with a link should not silently point the picker elsewhere.
+        if !roots.contains(&path) && path.is_dir() && path.canonicalize().is_ok_and(|real| real == path) {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
 pub fn save_setting(key: &str, value: Value) -> Result<(), String> {
     let _lock = settings_lock().map_err(|e| e.to_string())?;
     let mut data = read_settings()?;
@@ -566,6 +640,8 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
     } {
         return None;
     }
+    // A custom setting is user input, not necessarily a variable name. Show only the documented defaults.
+    let env = if env == providers::defaults(name).1 { env } else { "the configured key variable".into() };
     if name == ANTHROPIC {
         return Some(format!(
             "No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n\
@@ -663,10 +739,52 @@ pub(crate) fn remember_metadata(models: &[Value], responses_base: Option<&str>) 
     if !efforts.is_empty() {
         cache.insert("efforts".into(), Value::Object(efforts));
     }
+    // of the catalog, not of a service's list
+    for key in ["catalog_synced", "catalog_tried"] {
+        cache.extend(previous.get(key).map(|v| (key.to_string(), v.clone())));
+    }
     util::write_json(&auth::home().join("models.json"), &Value::Object(cache)).map(|_| ())
 }
 
-/// Catalog updates are explicit. Credentials and private model lists never go to the catalog service.
+/// Whether the catalog is to be read again: it is set (`model_catalog_url` null turns it off), the copy is a day old,
+/// and the last attempt that failed is an hour ago.
+fn catalog_due() -> bool {
+    if load_settings().get("model_catalog_url").is_some_and(|v| !truthy(Some(v))) {
+        return false;
+    }
+    let cache = models_cache_arc();
+    let since = |k: &str| util::now() - cache.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    since("catalog_synced") > 24. * 3600. && since("catalog_tried") > 3600.
+}
+
+/// Sync the catalog in the background where it is due, so that a model newer than this release has its price and
+/// context window without `freehand models --sync`. It never holds up a start, and a failure is silent: the built-in
+/// table and the last copy stay in use.
+pub(crate) fn sync_catalog_later() {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::SeqCst;
+    if std::env::var_os("FREEHAND_CATALOG_SYNC").is_some_and(|v| v == "off") || !catalog_due() {
+        return;
+    }
+    if RUNNING.swap(true, SeqCst) {
+        return;
+    }
+    let work = || {
+        if !matches!(sync_catalog(None), Ok(n) if n > 0) {
+            if let Ok(_lock) = settings_lock() {
+                let mut cache = models_cache();
+                cache.insert("catalog_tried".into(), util::float(util::now()));
+                let _ = util::write_json(&auth::home().join("models.json"), &Value::Object(cache));
+            }
+        }
+        RUNNING.store(false, SeqCst);
+    };
+    if std::thread::Builder::new().name("freehand-catalog".into()).spawn(work).is_err() {
+        RUNNING.store(false, SeqCst);
+    }
+}
+
+/// Credentials and private model lists never go to the catalog service.
 pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
     let settings = load_settings();
     let target = url.unwrap_or_else(|| match settings.get("model_catalog_url") {
@@ -697,8 +815,11 @@ pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
     if !truthy(Some(&efforts)) {
         efforts = cache.remove("efforts").filter(Value::is_object).unwrap_or_else(|| json!({}));
     }
-    let updated = json!({"fetched":util::float(util::now()),"catalog_synced":util::float(util::now()),
-        "models":known,"efforts":efforts});
+    let mut updated = json!({"catalog_synced":util::float(util::now()),"models":known,"efforts":efforts});
+    // "fetched" is when a service last listed its models: the catalog does not stand in for that list.
+    if let Some(fetched) = cache.get("fetched").filter(|v| truthy(Some(v))) {
+        updated["fetched"] = fetched.clone();
+    }
     util::write_json(&auth::home().join("models.json"), &updated).map_err(|e| e.to_string())?;
     Ok(count)
 }
@@ -763,16 +884,16 @@ fn model_changes_with_cache(
     let options = config.get("model_options").and_then(Value::as_object).filter(|o| !o.is_empty());
     let defaults = config.get("model_defaults").and_then(Value::as_object).cloned().unwrap_or_default();
     let mut changed = Map::new();
+    // Copilot auto is a router, not the unrelated model named "auto" in a shared catalog.
+    let routed = model == "auto" && config.get("provider").and_then(Value::as_str) == Some(providers::COPILOT);
+    let known = || if routed { None } else { window_with(model, cache.get("models")) };
     match options {
         None => {
             let window = defaults.get("context_window").filter(|w| truthy(Some(w))).cloned();
-            changed.insert(
-                "context_window".into(),
-                window.unwrap_or_else(|| json!(window_with(model, cache.get("models")))),
-            );
+            changed.insert("context_window".into(), window.unwrap_or_else(|| json!(known())));
         }
         Some(options) => {
-            for k in ["context_window", "max_output_tokens", "request_extra", "service_tier"] {
+            for k in ["context_window", "max_output_tokens", "image_max_bytes", "request_extra", "service_tier"] {
                 changed.insert(k.into(), defaults.get(k).cloned().unwrap_or(Value::Null));
             }
             changed.insert(
@@ -787,13 +908,18 @@ fn model_changes_with_cache(
                 }
             }
             if !truthy(changed.get("context_window")) {
-                changed.insert("context_window".into(), json!(window_with(model, cache.get("models"))));
+                changed.insert("context_window".into(), json!(known()));
             }
         }
     }
     let mut effective = config.clone();
     effective.extend(changed.clone());
     let effort = effective.get("reasoning_effort").unwrap_or(&Value::Null);
+    // A deliberate model switch can refit the effort. Reopening the same configuration must not silently downgrade
+    // Persistent if the connection no longer supports it.
+    if effort == crate::modelmetadata::PERSISTENT && config.get("model").and_then(Value::as_str) == Some(model) {
+        return changed;
+    }
     let fitted = crate::modelmetadata::fit_effort(effort, &efforts_with_cache(&effective, model, cache));
     if &fitted != effort {
         changed.insert("reasoning_effort".into(), fitted);
@@ -940,7 +1066,9 @@ pub(crate) fn config_from_settings(
         settings.get("active_connection").filter(|v| truthy(Some(v))).cloned().unwrap_or(json!("current")),
     );
     let mut defaults = Map::new();
-    for k in ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"] {
+    for k in
+        ["reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes", "request_extra", "service_tier"]
+    {
         defaults.insert(k.into(), overrides.get(k).or_else(|| config.get(k)).cloned().unwrap_or(Value::Null));
     }
     config.insert("model_defaults".into(), Value::Object(defaults));
@@ -1484,13 +1612,21 @@ pub fn fork_at(
     let ordinary = |name: &str| d.join(name).symlink_metadata().ok();
     let log = ordinary("log").is_some_and(|m| m.is_dir());
     std::fs::create_dir_all(new.join("log")).map_err(io)?;
-    for name in ["config.json", "prompt.md", "snapshots.json", "log/journal.jsonl"] {
-        if (log || !name.starts_with("log/")) && ordinary(name).is_some_and(|m| m.is_file()) {
+    crate::snapshots::settle(&d.join("snapshots.json"));
+    for name in ["config.json", "prompt.md", "snapshots.json"] {
+        if ordinary(name).is_some_and(|m| m.is_file()) {
             std::fs::copy(d.join(name), new.join(name)).map_err(io)?;
         }
     }
+    if log && ordinary("log/journal.jsonl").is_some_and(|m| m.is_file()) {
+        // Whole lines only: a line without its end is one another process is still writing, and the next record
+        // written here would be joined onto it.
+        let journal = std::fs::read(d.join("log/journal.jsonl")).map_err(io)?;
+        let end = journal.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        util::write_atomic(&new.join("log/journal.jsonl"), &journal[..end]).map_err(io)?;
+    }
     // The journal names the old paths. Replay uses the basename inside the branch's own output directory.
-    for name in ["images", "snapshots.git", "log/outputs"] {
+    for name in ["images", crate::runtime::imagefiles::DIRECTORY, "snapshots.git", "log/outputs"] {
         if (log || !name.starts_with("log/")) && ordinary(name).is_some_and(|m| m.is_dir()) {
             copy_dir(&d.join(name), &new.join(name)).map_err(io)?;
         }
@@ -1530,6 +1666,11 @@ pub fn trash(d: &Path) -> Result<PathBuf, String> {
     let _lock = FileLock::try_exclusive(&d.join(".state/session.lock"))
         .map_err(|e| e.to_string())?
         .ok_or("the model is working in that session in another Freehand; stop it there first")?;
+    // A text reply can end before its checkpoint is saved.
+    crate::snapshots::settle(&d.join("snapshots.json"));
+    let _checkpoint = FileLock::try_exclusive(&d.join(".state/checkpoint.lock"))
+        .map_err(|e| e.to_string())?
+        .ok_or("A file checkpoint or deletion is in progress. Try again shortly.")?;
     let name = d.file_name().unwrap().to_string_lossy().into_owned();
     let _metadata = FileLock::directory(d).map_err(|e| e.to_string())?;
     let mut target = auth::home().join("trash").join(&name);
@@ -1592,8 +1733,8 @@ fn python_num(v: Option<&Value>) -> String {
     }
 }
 
-/// The whole session as Markdown, from its journal: every message, command, output and context edit, including what
-/// the model later removed from its own context.
+/// The conversation after rewinds as Markdown: every message, command, output and context edit, including what the
+/// model later removed from its own context.
 pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
     let s = info(d);
     let meta = s.as_ref().map(|s| s.meta.clone()).unwrap_or_default();
@@ -1620,9 +1761,7 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
     ];
     let fence = "````";
     let mut open_console = false;
-    let lines = std::fs::read_to_string(d.join("log/journal.jsonl")).unwrap_or_default();
-    for raw in util::splitlines(&lines) {
-        let Ok(ev) = serde_json::from_str::<Value>(raw) else { continue };
+    for ev in crate::export::active_events(d) {
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
         if open_console && ["user", "assistant", "tool_call", "transcript_edit", "interrupt"].contains(&kind) {
             out.extend([fence.to_string(), String::new()]);
@@ -1875,14 +2014,36 @@ pub fn set_trust(cwd: &Path, trusted: bool) -> Result<(), String> {
     write_settings(&data).map_err(|e| e.to_string())
 }
 
+/// AGENTS.md, then the names of the `instruction_fallbacks` setting: per directory, the first that exists.
+fn instruction_files() -> Vec<String> {
+    let default = || INSTRUCTION_FALLBACKS.iter().map(|n| n.to_string()).collect();
+    let extra: Vec<String> = match read_settings_arc() {
+        // An unreadable setting may have disabled optional instructions. AGENTS.md still applies.
+        Err(_) => vec![],
+        Ok(settings) => match settings.get("instruction_fallbacks") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            _ => default(),
+        },
+    };
+    let mut names = vec!["AGENTS.md".to_string()];
+    for name in extra {
+        // plain, visible file names only: no separators, `.`/`..`, hidden names or absolute paths
+        if !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\']) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn project_files_in(cwd: &Path, repo_root: Option<&Path>) -> Vec<PathBuf> {
     let cwd = resolve(cwd);
     let root = repo_root.map(resolve).unwrap_or_else(|| cwd.clone());
     let mut dirs: Vec<PathBuf> = vec![cwd.clone()];
     dirs.extend(cwd.ancestors().skip(1).filter(|p| p.starts_with(&root)).map(Path::to_path_buf));
+    let names = instruction_files();
     let mut found = vec![];
     for d in dirs.iter().rev() {
-        for name in PROJECT_FILES {
+        for name in &names {
             let candidate = d.join(name);
             if candidate.is_file() {
                 found.push(candidate);
@@ -1893,7 +2054,7 @@ fn project_files_in(cwd: &Path, repo_root: Option<&Path>) -> Vec<PathBuf> {
     found
 }
 
-/// AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first.
+/// AGENTS.md (or a fallback) from the repository root down to cwd, outermost first.
 pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
     let resolved = resolve(cwd);
     let root = git_root(&resolved);
@@ -1965,17 +2126,22 @@ pub fn user_file() -> Option<PathBuf> {
     f.is_file().then_some(f)
 }
 
-/// The `key: value` lines between the two `---` lines that open a SKILL.md.
+/// The `key: value` lines between the two `---` lines that open a SKILL.md; a value may be quoted, or run over
+/// indented lines after `>` or `|`.
 pub fn front_matter(text: &str) -> Map<String, Value> {
-    let mut lines = util::splitlines(text);
+    header(util::splitlines(text)).0
+}
+
+/// The fields and whether the header was seen to its end (or there is none).
+fn header<'a>(mut lines: impl Iterator<Item = &'a str>) -> (Map<String, Value>, bool) {
     let mut out = Map::new();
-    if lines.next().map(|l| l.trim() != "---").unwrap_or(true) {
-        return out;
+    if lines.next().is_none_or(|l| l.trim() != "---") {
+        return (out, true);
     }
     let mut key: Option<String> = None;
     for line in lines {
-        if line.trim() == "---" {
-            break;
+        if line.trim_end() == "---" {
+            return (out, true);
         }
         if let Some(k) = &key {
             if line.starts_with(' ') || line.starts_with('\t') {
@@ -1989,12 +2155,17 @@ pub fn front_matter(text: &str) -> Map<String, Value> {
             continue;
         }
         let (k, v) = (name.trim().to_string(), value.trim());
-        let v =
-            if [">", "|", ">-", "|-"].contains(&v) { String::new() } else { v.trim_matches(['"', '\'']).to_string() };
+        let quoted = |q: char| v.strip_prefix(q).and_then(|v| v.strip_suffix(q));
+        let v = match quoted('"').or_else(|| quoted('\'')) {
+            _ if [">", "|", ">-", "|-"].contains(&v) => "",
+            Some(inner) => inner,
+            None => v,
+        };
         out.insert(k.clone(), json!(v));
         key = Some(k);
     }
-    out
+    // A later disable-model-invocation may be outside the scan budget. Keep the slash command only.
+    (out, false)
 }
 
 fn project_skill_dirs_in(cwd: &Path, repo_root: Option<&Path>) -> Vec<PathBuf> {
@@ -2003,23 +2174,45 @@ fn project_skill_dirs_in(cwd: &Path, repo_root: Option<&Path>) -> Vec<PathBuf> {
     if !bases.contains(&cwd) {
         bases.push(cwd);
     }
+    // A trusted home is not a project override, even when using an isolated profile.
+    let home = resolve(&util::home_dir());
     let mut dirs = Vec::with_capacity(bases.len() * 2);
-    for base in bases {
+    for base in bases.into_iter().filter(|b| *b != home) {
         dirs.push(base.join(".agents/skills"));
         dirs.push(base.join(".freehand/skills"));
     }
     dirs
 }
 
-/// Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's.
-pub fn skill_dirs(cwd: &Path, project: bool) -> Vec<PathBuf> {
-    let mut dirs = vec![auth::home().join("skills")];
+/// The person's own skills: those shared with other agents, then Freehand's. An isolated profile has only its own.
+fn personal_skill_dirs() -> Vec<(PathBuf, &'static str)> {
+    let (own, home) = (auth::home(), util::home_dir());
+    let mut dirs = vec![];
+    if own == home.join(".freehand") {
+        dirs.push((home.join(".agents/skills"), "shared"));
+    }
+    dirs.push((own.join("skills"), "freehand"));
+    dirs
+}
+
+fn skill_dirs_in(cwd: &Path, repo_root: Option<&Path>, project: bool) -> Vec<(PathBuf, &'static str)> {
+    let mut dirs = personal_skill_dirs();
     if project {
-        let resolved = resolve(cwd);
-        let root = git_root(&resolved);
-        dirs.extend(project_skill_dirs_in(&resolved, root.as_deref()));
+        for dir in project_skill_dirs_in(cwd, repo_root) {
+            if !dirs.iter().any(|(d, _)| *d == dir) {
+                dirs.push((dir, "project"));
+            }
+        }
     }
     dirs
+}
+
+/// Where skills are looked for, in increasing order of precedence, with their source for Settings: the person's own,
+/// then (in a folder they trust) the repository's and cwd's.
+pub fn skill_dirs(cwd: &Path, project: bool) -> Vec<(PathBuf, &'static str)> {
+    let resolved = resolve(cwd);
+    let root = if project { git_root(&resolved) } else { None };
+    skill_dirs_in(&resolved, root.as_deref(), project)
 }
 
 /// True when `cwd` (or its repository root) holds at least one project skill file.
@@ -2038,14 +2231,16 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
+    /// "shared", "freehand" or "project"
+    pub source: &'static str,
     pub model_invocation: bool,
 }
 
-fn skills_from_dirs(dirs: Vec<PathBuf>) -> Vec<Skill> {
+fn skills_from_dirs(dirs: Vec<(PathBuf, &'static str)>) -> Vec<Skill> {
     use std::io::Read;
     let mut found: Vec<Skill> = vec![];
     let mut buf = Vec::new();
-    for root in dirs {
+    for (root, source) in dirs {
         let mut files: Vec<PathBuf> = std::fs::read_dir(&root)
             .map(|rd| rd.filter_map(Result::ok).map(|e| e.path().join("SKILL.md")).filter(|p| p.is_file()).collect())
             .unwrap_or_default();
@@ -2053,19 +2248,24 @@ fn skills_from_dirs(dirs: Vec<PathBuf>) -> Vec<Skill> {
         for f in files {
             let Ok(file) = std::fs::File::open(&f) else { continue };
             buf.clear();
-            if file.take(32 * 1024).read_to_end(&mut buf).is_err() {
+            const BUDGET: usize = 64 * 1024;
+            if file.take(BUDGET as u64).read_to_end(&mut buf).is_err() {
                 continue;
             }
-            let text = util::clip(&String::from_utf8_lossy(&buf), 8000);
-            let meta = front_matter(&text);
+            if buf.len() == BUDGET {
+                // A truncated field could give the skill a different name.
+                buf.truncate(buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let (meta, complete) = header(util::splitlines(text.trim_start_matches('\u{feff}')));
             let get = |k: &str| meta.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             let name = Some(get("name"))
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| f.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned());
             let description = util::clip(&get("description").split_whitespace().collect::<Vec<_>>().join(" "), 500);
-            let invocation =
-                !["true", "yes", "1"].contains(&get("disable-model-invocation").trim().to_lowercase().as_str());
-            let skill = Skill { name: name.clone(), description, path: f, model_invocation: invocation };
+            let invocation = complete
+                && !["true", "yes", "1"].contains(&get("disable-model-invocation").trim().to_lowercase().as_str());
+            let skill = Skill { name: name.clone(), description, path: f, source, model_invocation: invocation };
             match found.iter_mut().find(|s| s.name == name) {
                 Some(s) => *s = skill,
                 None => found.push(skill),
@@ -2139,10 +2339,7 @@ pub fn context_with_servers(cwd: &Path, max_chars: usize, project: bool, names: 
         };
         parts.push(format!("<{tag} path=\"{}\">\n{}\n</{tag}>", f.display(), text.trim()));
     }
-    let mut sdirs = vec![auth::home().join("skills")];
-    if project {
-        sdirs.extend(project_skill_dirs_in(cwd, repo_root.as_deref()));
-    }
+    let sdirs = skill_dirs_in(cwd, repo_root.as_deref(), project);
     let listed: Vec<Skill> = skills_from_dirs(sdirs).into_iter().filter(|s| s.model_invocation).collect();
     if !listed.is_empty() {
         let rows: Vec<String> =
@@ -2223,6 +2420,69 @@ mod tests {
         assert_eq!(m["name"], "pdf");
         assert_eq!(m["description"], "Read and write PDFs");
         assert!(front_matter("no front matter").is_empty());
+    }
+
+    #[test]
+    fn a_header_cut_by_the_scan_budget_keeps_a_skill_from_the_model() {
+        with_home(|tmp| {
+            let write = |name: &str, text: String| {
+                let dir = auth::home().join("skills").join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("SKILL.md"), text).unwrap();
+            };
+            write("ok", "\u{feff}---\nname: ok\ndescription: it's \"fine\"\n---\n".into());
+            write("long", format!("---\nname: long\nx: {}\ndisable-model-invocation: true\n---\n", "y".repeat(70_000)));
+            let found = skills(tmp, false);
+            let of = |name: &str| found.iter().find(|s| s.name == name).unwrap();
+            assert!(of("ok").model_invocation && !of("long").model_invocation);
+            assert_eq!((of("ok").description.as_str(), of("ok").source), ("it's \"fine\"", "freehand"));
+        });
+    }
+
+    #[test]
+    fn the_fallback_setting_names_other_instruction_files() {
+        with_home(|tmp| {
+            let dir = tmp.join("work");
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in ["CLAUDE.md", "GEMINI.md", ".hidden.md"] {
+                std::fs::write(dir.join(name), name).unwrap();
+            }
+            let names = || {
+                project_files(&dir)
+                    .iter()
+                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(), ["CLAUDE.md"]);
+            save_setting("instruction_fallbacks", json!([".hidden.md", "../x", "GEMINI.md"])).unwrap();
+            assert_eq!(names(), ["GEMINI.md"]);
+            save_setting("instruction_fallbacks", json!([])).unwrap();
+            assert!(names().is_empty());
+            std::fs::write(dir.join("AGENTS.md"), "x").unwrap();
+            assert_eq!(names(), ["AGENTS.md"]);
+        });
+    }
+
+    #[test]
+    fn extra_folders_for_the_file_picker_belong_to_a_project() {
+        with_home(|tmp| {
+            let (project, docs) = (tmp.join("project"), tmp.join("docs"));
+            for dir in [&project, &docs] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let docs = docs.canonicalize().unwrap();
+            assert!(set_additional_directory(&project, &project, ".", false).is_err());
+            assert!(set_additional_directory(&project, &project, "../nowhere", false).is_err());
+            assert_eq!(
+                set_additional_directory(&project, &project, "'../docs'", false).unwrap(),
+                std::slice::from_ref(&docs)
+            );
+            assert_eq!(file_search_roots(&project, Some(&project)), [project.clone(), docs.clone()]);
+            assert_eq!(file_search_roots(&docs, Some(&docs)), std::slice::from_ref(&docs));
+            std::fs::remove_dir(&docs).unwrap();
+            assert_eq!(file_search_roots(&project, Some(&project)), std::slice::from_ref(&project));
+            assert!(set_additional_directory(&project, &project, "../docs", true).unwrap().is_empty());
+        });
     }
 
     #[test]
@@ -2484,8 +2744,8 @@ mod tests {
 
     #[test]
     fn export_splits_lines_where_python_does() {
-        // Python reads the journal and a command's output with str.splitlines(), which also ends a line at a
-        // lone \r, \x0c or U+2028. A raw U+2028 cuts its journal line in two, so Python's export leaves it out.
+        // Python reads a command's output with str.splitlines(), which also ends a line at a lone \r, \x0c or
+        // U+2028. Only LF separates journal records: a line separator can be part of a message.
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().join("20261211-000000-abcdef");
         std::fs::create_dir_all(d.join("log/outputs")).unwrap();
@@ -2503,7 +2763,8 @@ mod tests {
         std::fs::write(d.join("log/journal.jsonl"), journal).unwrap();
         // Both expected texts are what Python's export_markdown printed for this session.
         let head = "# 20261211-000000-abcdef\n\nFreehand session `20261211-000000-abcdef` · None · openai-responses \
-                    None · started None\n\n## You\n\nhello\n\n````console\n$ printf demo\n";
+                    None · started None\n\n## You\n\nsplit\u{2028}me\n\n\
+                    ## You\n\nhello\n\n````console\n$ printf demo\n";
         assert_eq!(export_markdown(&d, 2), format!("{head}one\n… 2 lines …\nfour\n[exit 0, 0.1s]\n````\n"));
         assert_eq!(export_markdown(&d, 60), format!("{head}one\ntwo\nthree\nfour\n[exit 0, 0.1s]\n````\n"));
     }

@@ -105,7 +105,10 @@ class FreehandAgent(BaseAgent):
         context.n_input_tokens = int(meta.get("input_tokens") or 0)
         context.n_cache_tokens = int(meta.get("cached_tokens") or 0)
         context.n_output_tokens = int(meta.get("output_tokens") or 0)
-        context.cost_usd = float(meta.get("cost_usd") or 0.0)
+        # An unpriced call leaves the runtime's running total at zero or a partial sum.
+        if not meta.get("cost_known", True):
+            meta["cost_usd"] = None
+        context.cost_usd = meta.get("cost_usd")
         meta.pop("t0", None)
         context.metadata = {"harness": self.name(), "version": self.version(), **meta,
                             "run_elapsed_s": round(time.monotonic() - start, 1), "logs": str(self.logs_dir / "harness")}

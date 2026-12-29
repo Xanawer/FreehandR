@@ -179,6 +179,8 @@ impl Repl {
 
     pub(super) fn rewind(&mut self) -> Option<String> {
         let log = self.log.clone()?;
+        // A text reply can end before its checkpoint and its message's record are saved.
+        snapshots::settle(&self.dir.join("snapshots.json"));
         let _lock = match self.agent.session_lock() {
             Ok(lock) => lock,
             Err(e) => {
@@ -224,7 +226,7 @@ impl Repl {
         let plan = record
             .and_then(|r| r["commit"].as_str())
             .filter(|_| self.snapshots.disabled().is_none())
-            .and_then(|id| self.snapshots.preview_restore_to(id, false).ok());
+            .and_then(|id| self.snapshots.preview_restore_to(id, true).ok());
         let changes = plan.as_ref().map(Restore::changes).unwrap_or_default();
         let n = files(changes.len());
         let mut options = vec![];
@@ -263,12 +265,16 @@ impl Repl {
         }
         if conversation {
             let cut = cut?;
-            let removed = self.agent.items.split_off(cut);
+            let before = self.agent.items.clone();
+            self.agent.cut_items(cut);
             if let Err(e) = self.agent.save_transcript(true) {
-                self.agent.items.extend(removed);
+                self.agent.items = before;
                 self.report(&format!("The conversation could not be restored: {e}"), "err");
                 return None;
             }
+            self.questions.clear();
+            self.agent.meta.insert("status".into(), json!("idle"));
+            self.agent.meta.insert("finish_summary".into(), Value::Null);
             self.agent.journal("rewind", json!({"users":pick}));
             self.agent.save_meta();
             records.truncate(index.unwrap_or(0));

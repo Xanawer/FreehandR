@@ -337,3 +337,118 @@ fn a_long_home_finds_the_same_socket_as_python_when_only_temp_is_set() {
     assert!(result.status.success());
     assert!(String::from_utf8(result.stdout).unwrap().contains("shared"));
 }
+
+/// An MCP server that wants a sign-in, and its authorization server, at one address. `valid` is the token it takes.
+type Guard = std::sync::Arc<std::sync::Mutex<(String, Vec<String>)>>;
+
+fn guarded() -> (String, Guard) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let state = std::sync::Arc::new(std::sync::Mutex::new(("first".to_string(), vec![])));
+    let (url, seen) = (base.clone(), state.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&stream);
+            let (mut head, mut len, mut token) = (String::new(), 0, String::new());
+            reader.read_line(&mut head).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                let (k, v) = line.split_once(':').unwrap();
+                match k.to_ascii_lowercase().as_str() {
+                    "content-length" => len = v.trim().parse().unwrap(),
+                    "authorization" => token = v.trim().trim_start_matches("Bearer ").into(),
+                    _ => {}
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            let path = head.split(' ').nth(1).unwrap_or("").to_string();
+            let mut s = seen.lock().unwrap();
+            let (status, extra, reply) = match path.as_str() {
+                "/.well-known/meta" => (200, String::new(), json!({"authorization_servers": [url]})),
+                "/.well-known/oauth-authorization-server" => {
+                    let at = |p: &str| format!("{url}/{p}");
+                    (
+                        200,
+                        String::new(),
+                        json!({"issuer": url, "authorization_endpoint": at("authorize"),
+                        "token_endpoint": at("token"), "registration_endpoint": at("register")}),
+                    )
+                }
+                "/register" => (201, String::new(), json!({"client_id": "client-1"})),
+                "/token" => {
+                    s.1.push(body.clone());
+                    let next = if body.contains("grant_type=refresh_token") { "second" } else { "first" };
+                    s.0 = next.into();
+                    (200, String::new(), json!({"access_token": next, "refresh_token": "r", "expires_in": 3600}))
+                }
+                "/mcp" if token == s.0 => {
+                    let req: Value = serde_json::from_str(&body).unwrap();
+                    let result = match req["method"].as_str().unwrap() {
+                        "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {}}),
+                        _ => json!({"tools": [{"name": "guarded_tool", "inputSchema": {}}]}),
+                    };
+                    (200, String::new(), json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+                }
+                _ => {
+                    let how = format!("WWW-Authenticate: Bearer resource_metadata=\"{url}/.well-known/meta\"\r\n");
+                    (401, how, json!({}))
+                }
+            };
+            let reply = reply.to_string();
+            let _ = write!(
+                &stream,
+                "HTTP/1.1 {status} X\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (base, state)
+}
+
+#[test]
+fn a_sign_in_is_kept_renewed_and_forgotten() {
+    use std::io::{BufRead, BufReader};
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, state) = guarded();
+    succeeds(cli(tmp.path()).args(["mcp", "add", "docs", "--url", &format!("{base}/mcp")]));
+    // Without a browser of its own the call says what to run.
+    let out = cli(tmp.path()).env("FREEHAND_MCP_AUTOLOGIN", "0").args(["mcp", "tools", "docs"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("freehand mcp login docs"));
+    let mut login = cli(tmp.path());
+    login.args(["mcp", "login", "docs", "--no-browser", "--timeout", "20"]).stdout(std::process::Stdio::piped());
+    let mut child = login.spawn().unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut lines = lines.map(|l| l.unwrap());
+    let link = lines.find(|l| l.starts_with("http")).unwrap();
+    let link = url::Url::parse(&link).unwrap();
+    let asked = |k: &str| link.query_pairs().find(|(n, _)| n == k).unwrap().1.into_owned();
+    assert_eq!((asked("code_challenge_method"), asked("resource")), ("S256".into(), format!("{base}/mcp")));
+    let back = format!("{}?code=abc&state={}", asked("redirect_uri"), asked("state"));
+    ureq::get(&back).call().unwrap();
+    assert!(lines.any(|l| l.contains("Signed in to docs; it is renewed by itself")));
+    assert!(child.wait().unwrap().success());
+    assert!(succeeds(cli(tmp.path()).args(["mcp", "tools", "docs"])).contains("guarded_tool"));
+    assert!(succeeds(cli(tmp.path()).args(["mcp", "list"])).contains("(signed in)"));
+    // The server stops taking the token: the next call renews it and goes through.
+    state.lock().unwrap().0 = "revoked".into();
+    assert!(succeeds(cli(tmp.path()).args(["mcp", "tools", "docs"])).contains("guarded_tool"));
+    {
+        let s = state.lock().unwrap();
+        assert!(s.1[0].contains("code_verifier=") && s.1[1].contains("refresh_token=r"));
+    }
+    let find = |dir: &Path| std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let mut all = find(tmp.path());
+    all.extend(all.clone().iter().filter(|p| p.is_dir()).flat_map(|p| find(p)));
+    let store = all.iter().find(|p| p.ends_with("mcp-oauth.json")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(store.metadata().unwrap().permissions().mode() & 0o077, 0);
+    assert!(succeeds(cli(tmp.path()).args(["mcp", "logout", "docs"])).contains("Signed out"));
+    assert!(!std::fs::read_to_string(store).unwrap().contains("second"));
+}

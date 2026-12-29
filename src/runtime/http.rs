@@ -148,6 +148,9 @@ pub(crate) fn platform_tls_config() -> Result<Arc<rustls::ClientConfig>, &'stati
         .clone()
 }
 
+/// A redirect would hand the request, with its credentials and the conversation, to an address nobody configured.
+pub const REDIRECTED: &str = "The API returned a redirect. Configure the final API address instead.";
+
 fn is_loopback(url: &str) -> bool {
     url::Url::parse(url)
         .ok()
@@ -160,7 +163,6 @@ fn is_loopback(url: &str) -> bool {
 struct AgentKey {
     plain_loopback: bool,
     loopback: bool,
-    no_redirect: bool,
     read_timeout_ms: u64,
     proxy_env: Option<[Option<String>; 6]>,
 }
@@ -178,14 +180,13 @@ fn proxy_env_snapshot() -> [Option<String>; 6] {
 
 /// A pooled client: the system proxy from the environment, never for an address on this machine.
 /// Reusing the `ureq::Agent` preserves HTTP/1.1 keep-alive connections and TLS session state across turns.
+/// Only the address asked for gets the request: redirects are not followed.
 pub fn agent_for(url: &str, read_timeout: Duration) -> ureq::Agent {
     let loopback = is_loopback(url);
     let plain_loopback = loopback && url.starts_with("http://");
-    let no_redirect = loopback && url.starts_with(&format!("{}/", super::cliproxy::base()));
     let key = AgentKey {
         plain_loopback,
         loopback,
-        no_redirect,
         read_timeout_ms: read_timeout.as_millis() as u64,
         proxy_env: (!loopback).then(proxy_env_snapshot),
     };
@@ -208,11 +209,8 @@ pub fn agent_for(url: &str, read_timeout: Duration) -> ureq::Agent {
     }
     if !loopback {
         b = b.try_proxy_from_env(true);
-    } else if no_redirect {
-        // A local pool must not redirect client headers (in particular x-api-key) to another listener.
-        b = b.redirects(0);
     }
-    let agent = b.build();
+    let agent = b.redirects(0).build();
     if let Ok(mut guard) = pool.lock() {
         if guard.len() >= 16 {
             guard.remove(0);
@@ -284,6 +282,9 @@ pub fn get_json_with(url: &str, headers: &[(&str, &str)], timeout: Duration) -> 
 
 fn read_json_response(resp: Result<ureq::Response, ureq::Error>) -> Result<serde_json::Value, HttpError> {
     match resp {
+        Ok(r) if (300..400).contains(&r.status()) => {
+            Err(HttpError::Status { status: r.status(), body: REDIRECTED.into() })
+        }
         Ok(r) => {
             let text = r.into_string().map_err(|e| HttpError::Net(classify_io(&e)))?;
             if text.trim().is_empty() {
@@ -496,6 +497,11 @@ pub fn post_streamed(
                 req = req.set(k, v);
             }
             match req.send_bytes(&body) {
+                Ok(resp) if (300..400).contains(&resp.status()) => {
+                    let status = resp.status();
+                    let failure = PostError::Status { status, body: REDIRECTED.into(), retry_after: None };
+                    let _ = tx.send(Msg::Fail(failure));
+                }
                 Ok(resp) => {
                     let content_type = resp.header("content-type").unwrap_or("").to_string();
                     let ra = header_retry(&resp);

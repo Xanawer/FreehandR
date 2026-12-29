@@ -1,6 +1,7 @@
 //! Feed a recorded turn through the same Markdown layout and command groups as a live one.
 use super::{compaction_note, duration, footer, seg, Agent, Renderer, PIPE};
 use crate::export::OutputReader;
+use crate::questions;
 use crate::util::{s, truthy};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -128,6 +129,10 @@ impl Renderer {
                     data["result"] = json!(result);
                     self.observe("tool_end", &data);
                 }
+            }
+            questions::TOOL if e["result"].is_object() => {
+                let result = &e["result"]["result"];
+                self.observe("tool_end", &json!({"name":questions::TOOL,"args":e["args"],"result":result}));
             }
             kind @ ("bash" | "apply_patch" | "view_image") => {
                 let args = &e["args"];

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub mod appearance;
+mod ask;
 mod color;
 mod drafts;
 mod modal;
@@ -95,6 +96,9 @@ pub enum Key {
     Suspend,
     CtrlX,
     Tab,
+    BackTab,
+    F2,
+    F3,
 }
 
 /// A terminal event as one of the keys above; None for what the input does not use.
@@ -151,6 +155,9 @@ pub fn key_of(ev: &Event) -> Option<Key> {
         KeyCode::Down => Key::Down,
         KeyCode::Esc => Key::Esc,
         KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => Key::BackTab,
+        KeyCode::F(2) => Key::F2,
+        KeyCode::F(3) => Key::F3,
         _ => return None,
     })
 }
@@ -166,6 +173,8 @@ pub enum Outcome {
     /// ↑ on an empty input while messages are queued: the last one back into the input, if the model has not read
     /// it.
     TakeBack,
+    /// The answers to a request of the model, or None to skip it.
+    Answer(String, Option<Vec<String>>),
 }
 
 /// The text being written, its history and the state of the keys that act twice (Ctrl-C) or toggle (`?`).
@@ -213,6 +222,12 @@ pub struct Input {
     pub bar_kind: &'static str,
     last_ctrl_d: Option<Instant>,
     find: Option<Box<navigation::Find>>,
+    /// The model's open questions (set by the session), the one with the keys, and one left with answers in it.
+    asks: Vec<serde_json::Value>,
+    card: Option<ask::Card>,
+    kept_card: Option<ask::Card>,
+    /// What the person's status-line command printed, above the footer (set by the session).
+    pub status_line: Option<String>,
 }
 
 impl Input {
@@ -250,6 +265,10 @@ impl Input {
             bar_kind: "wide",
             last_ctrl_d: None,
             find: None,
+            asks: vec![],
+            card: None,
+            kept_card: None,
+            status_line: None,
         }
     }
 
@@ -315,6 +334,13 @@ impl Input {
         input.history_home = Some(home);
         input.image_limit = limit;
         input
+    }
+
+    /// Folders added for @ completion, the session's own first.
+    pub fn add_roots(&mut self, roots: Vec<std::path::PathBuf>) {
+        if let Some(files) = &mut self.files {
+            files.add_roots(roots.into_iter().skip(1));
+        }
     }
 
     pub fn with_files(mut self, root: &std::path::Path) -> Self {
@@ -636,7 +662,14 @@ impl Input {
                 Ok(text) => self.insert(&text),
                 Err(e) => self.flash(&e, Duration::from_secs(3), now),
             },
-            Key::Clipboard | Key::History | Key::Editor | Key::Suspend | Key::CtrlX => {}
+            Key::Clipboard
+            | Key::History
+            | Key::Editor
+            | Key::Suspend
+            | Key::CtrlX
+            | Key::BackTab
+            | Key::F2
+            | Key::F3 => {}
             Key::Backspace => {
                 let prev = self.prev_char();
                 self.remove(prev..self.at);
@@ -1050,6 +1083,8 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
         (vec![piece("accent", find.count()), piece("2", " · enter/n older · N newer · esc close")], true)
     } else if let Some(flash) = input.flash_text(now) {
         (vec![piece("33", flash)], true)
+    } else if input.card.is_some() {
+        (vec![piece("2", "esc returns to your message")], false)
     } else if input.vim.normal {
         (vec![piece("accent", "-- NORMAL --"), piece("2", " · i or a to type")], false)
     } else if shell_mode {
@@ -1072,9 +1107,17 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
         None if input.busy => busy_rows(&input.activity, &input.queued, width),
         None => vec![String::new()],
     };
+    let card = input.card_rows(width, input.height.saturating_sub(rows.len() + 5));
+    if !card.is_empty() {
+        rows.extend(card);
+        rows.push(String::new());
+    }
     rows.push(rule.clone());
     let top = rows.len();
-    let cursor = if let Some(find) = &input.find {
+    let cursor = if let Some((line, col)) = input.answer_row(width) {
+        rows.push(line);
+        (top, col)
+    } else if let Some(find) = &input.find {
         let (line, col) = find.row(width);
         rows.push(line);
         (top, col)
@@ -1128,6 +1171,9 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
             rows.extend(help);
         }
     } else {
+        if let Some(line) = &input.status_line {
+            rows.push(clip(&line.replace('\t', "    "), width));
+        }
         rows.push(footer);
     }
     Frame { rows, cursor }
@@ -1672,7 +1718,7 @@ pub fn read_line(input: &mut Input, footer: &Footer) -> io::Result<Read> {
         }
         let outcome = input.handle(key, Instant::now());
         let done = match outcome {
-            Outcome::Edit | Outcome::Stop | Outcome::TakeBack => continue,
+            Outcome::Edit | Outcome::Stop | Outcome::TakeBack | Outcome::Answer(..) => continue,
             Outcome::Submit(text) => Read::Line(text),
             Outcome::Quit => Read::Quit,
             Outcome::Model => Read::Model,

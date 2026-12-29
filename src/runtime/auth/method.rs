@@ -141,9 +141,10 @@ impl Method {
             Self::Command => Some(external::command_key(cfg, force_refresh)?),
             Self::ChatGpt => Some(Store::default().access_token(force_refresh)?),
             Self::CliProxy => Some(cliproxy::request_key(cfg).map_err(AuthError::NeedLogin)?),
-            Self::Key { .. } => match providers::key_env(cfg, provider(cfg)).and_then(|e| providers::api_key(&e)) {
-                Some(key) => Some(key),
-                None => return Ok((None, Self::None.id())),
+            Self::Key { .. } => match providers::key_env(cfg, provider(cfg)).map(|e| providers::request_key(&e)) {
+                Some(Ok(Some(key))) => Some(key),
+                Some(Err(e)) => return Err(e),
+                _ => return Ok((None, Self::None.id())),
             },
         };
         Ok((token, self.id()))

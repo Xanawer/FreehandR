@@ -189,6 +189,10 @@ function buildMenu() {
   const shortcuts = readState().shortcuts || {};
   const accelerator = (name, fallback) => (shortcuts[name] || fallback).replace("Mod", "CmdOrCtrl");
   const settings = { label: "Settings…", accelerator: accelerator("settings", "Mod+,"), click: () => tell("settings") };
+  // Electron's zoomIn answers to Ctrl+Plus, which a keyboard types as Ctrl+Shift+=. Ctrl+= zooms in as it does in a
+  // browser, and so do the number pad's keys.
+  const zoomKeys = mac ? [] : [["zoomIn", "CmdOrCtrl+="], ["zoomIn", "CmdOrCtrl+numadd"],
+    ["zoomOut", "CmdOrCtrl+numsub"]].map(([role, accelerator]) => ({ role, accelerator, visible: false }));
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(mac ? [{ role: "appMenu", submenu: [{ role: "about" }, { type: "separator" }, settings,
                                              { type: "separator" }, { role: "hide" }, { role: "hideOthers" },
@@ -217,7 +221,7 @@ function buildMenu() {
         click: () => tell("sidebar") },
                                { type: "separator" }, { role: "reload" }, { role: "toggleDevTools" },
                                { type: "separator" },
-                               { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" },
+                               { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, ...zoomKeys,
                                { type: "separator" }, { role: "togglefullscreen" }] },
     { role: "windowMenu" },
     { label: "Help", submenu: [
@@ -255,6 +259,19 @@ function createWindow(url) {
   win.webContents.setWindowOpenHandler(({ url: target }) => {
     if (/^https?:\/\//.test(target)) shell.openExternal(target);
     return { action: "deny" };
+  });
+  win.webContents.on("context-menu", (_, { isEditable, selectionText, editFlags }) => {
+    if (isEditable) {
+      Menu.buildFromTemplate([
+        { role: "undo", enabled: editFlags.canUndo }, { role: "redo", enabled: editFlags.canRedo },
+        { type: "separator" },
+        { role: "cut", enabled: editFlags.canCut }, { role: "copy", enabled: editFlags.canCopy },
+        { role: "paste", enabled: editFlags.canPaste },
+        { type: "separator" }, { role: "selectAll", enabled: editFlags.canSelectAll },
+      ]).popup({ window: win });
+    } else if (selectionText && editFlags.canCopy) {
+      Menu.buildFromTemplate([{ role: "copy" }]).popup({ window: win });
+    }
   });
   win.webContents.on("will-navigate", (event, target) => {
     let targetOrigin = "";

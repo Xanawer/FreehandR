@@ -295,3 +295,86 @@ fn check_nested_data(folder_name: &str) {
     assert_eq!(std::fs::read_to_string(home.join("private")).unwrap(), "keep this");
     assert_eq!(std::fs::read_to_string(folder.work.join("made.txt")).unwrap(), "before");
 }
+
+#[test]
+fn a_file_ignored_when_the_turn_began_is_not_removed_by_undo() {
+    let f = Folder::new();
+    f.write(".gitignore", "secret.txt\nlogs/\n");
+    f.write("secret.txt", "keep me");
+    fs::create_dir(f.work.join("logs")).unwrap();
+    f.write("logs/a.log", "old");
+    let s = f.store("one");
+    let id = before(&s);
+    f.write(".gitignore", "");
+    f.write("new.txt", "made by the agent");
+    s.finish(&id).unwrap();
+    let changed: Vec<_> = s.changes_since(&id).unwrap().into_iter().map(|(_, p)| p).collect();
+    assert_eq!(changed, [".gitignore", "new.txt"]);
+    let end = s.last().unwrap()["end"].as_str().unwrap().to_string();
+    let diff = s.diff(&id, Some(&end), 10_000, &[]).unwrap();
+    let shown: Vec<_> = diff["files"].as_array().unwrap().iter().map(|f| f["path"].clone()).collect();
+    assert_eq!(shown, [".gitignore", "new.txt"]);
+    let patch = diff["patch"].as_str().unwrap();
+    assert!(patch.contains("made by the agent") && !patch.contains("keep me") && !patch.contains("a.log"), "{patch}");
+    s.undo(true, false).unwrap();
+    assert_eq!(f.read("secret.txt"), "keep me");
+    assert_eq!(f.read("logs/a.log"), "old");
+    assert!(!f.work.join("new.txt").exists());
+}
+
+#[test]
+fn undo_never_deletes_what_took_a_removed_files_place() {
+    let f = Folder::new();
+    f.write(".gitignore", "*.bin\n");
+    f.write("data", "text");
+    let s = f.store("one");
+    let id = before(&s);
+    fs::remove_file(f.work.join("data")).unwrap();
+    s.finish(&id).unwrap();
+    fs::create_dir(f.work.join("data")).unwrap();
+    f.write("data/precious.bin", "not in any snapshot");
+    for force in [false, true] {
+        let err = s.undo(true, force).unwrap_err().to_string();
+        assert!(err.contains("in the way") && err.contains("data"), "{err}");
+    }
+    assert_eq!(f.read("data/precious.bin"), "not in any snapshot");
+    fs::rename(f.work.join("data"), f.work.join("moved")).unwrap();
+    s.undo(true, false).unwrap();
+    assert_eq!(f.read("data"), "text");
+}
+
+#[test]
+fn a_reviewed_file_is_restored_only_as_it_was_shown_and_can_come_back() {
+    let f = Folder::new();
+    f.write("a.txt", "one\n");
+    let s = f.store("one");
+    let id = before(&s);
+    f.write("a.txt", "two\n");
+    let shown = s.finish(&id).unwrap();
+    f.write("a.txt", "three\n");
+    let paths = ["a.txt".to_string()];
+    assert!(s.restore_checked(&id, &paths, Some(&shown)).is_err());
+    assert_eq!(f.read("a.txt"), "three\n");
+    let (now, _) = s.restore_checked(&id, &paths, None).unwrap();
+    assert_eq!(f.read("a.txt"), "one\n");
+    s.restore_checked(&now, &paths, Some(&id)).unwrap();
+    assert_eq!(f.read("a.txt"), "three\n");
+}
+
+#[test]
+fn a_line_ending_change_does_not_hide_the_edited_lines() {
+    let f = Folder::new();
+    f.write("a.txt", "one\r\ntwo\r\nthree\r\n");
+    f.write("only-endings.txt", "x\r\n");
+    let s = f.store("one");
+    let id = before(&s);
+    f.write("a.txt", "one\nTWO\nthree\n");
+    let end = s.finish(&id).unwrap();
+    let diff = s.diff(&id, Some(&end), 10_000, &[]).unwrap();
+    assert_eq!((&diff["files"][0]["added"], &diff["files"][0]["deleted"]), (&json!(1), &json!(1)));
+    // Where that would hide a changed file, the exact diff stays.
+    f.write("only-endings.txt", "x\n");
+    let diff = s.diff(&id, None, 10_000, &[]).unwrap();
+    assert_eq!(diff["files"].as_array().unwrap().len(), 2);
+    assert_eq!(diff["files"][0]["added"], 3);
+}

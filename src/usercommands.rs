@@ -125,12 +125,109 @@ pub(crate) fn available_except(cwd: &Path, project: bool, reserved: Option<&[&st
     found.into_values().collect()
 }
 
+fn skill_note(name: &str, path: &Path) -> String {
+    format!("Use the \x60{name}\x60 skill: read {} first and follow it.", path.display())
+}
+
+/// A message without its code: a command in an example is not one the person gave.
+fn prose(text: &str) -> String {
+    if !text.contains('`') && !text.contains("~~~") {
+        return text.into();
+    }
+    let mut out = vec![];
+    let mut fence: Option<String> = None;
+    let mut ticks = 0;
+    for line in text.split('\n') {
+        let bare = line.trim();
+        if let Some(open) = &fence {
+            if bare.starts_with(open.as_str()) && bare.trim_start_matches(&open[..1]).is_empty() {
+                fence = None;
+            }
+            out.push(String::new());
+            continue;
+        }
+        let mark = bare.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let run = mark.map_or(0, |m| bare.chars().take_while(|c| *c == m).count());
+        if run >= 3 {
+            (fence, ticks) = (Some(bare[..run].into()), 0);
+            out.push(String::new());
+            continue;
+        }
+        let (mut kept, mut rest) = (String::new(), line);
+        while !rest.is_empty() {
+            let n = rest.bytes().take_while(|b| *b == b'`').count();
+            if n > 0 {
+                ticks = if ticks == n {
+                    0
+                } else if ticks > 0 {
+                    ticks
+                } else {
+                    n
+                };
+                kept.push_str(&rest[..n]);
+                rest = &rest[n..];
+                continue;
+            }
+            let end = rest.find('`').unwrap_or(rest.len());
+            if ticks == 0 {
+                kept.push_str(&rest[..end]);
+            }
+            rest = &rest[end..];
+        }
+        out.push(kept);
+    }
+    out.join("\n")
+}
+
+/// The /names in a message, in lower case, once each.
+fn inline_names(text: &str) -> Vec<String> {
+    let text = prose(text);
+    let mut found: Vec<String> = vec![];
+    for (at, _) in text.match_indices('/') {
+        if text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+            continue;
+        }
+        let rest = &text[at + 1..];
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))).unwrap_or(rest.len());
+        let next = rest[end..].chars().next();
+        let name = rest[..end].to_ascii_lowercase();
+        if name_ok(&name)
+            && !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '.'))
+            && !found.contains(&name)
+        {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// Tell the model to read the skills that a message names, wherever they are in it.
+fn with_skills(cwd: &Path, text: &str, project: bool, reserved: Option<&[&str]>, leading: Option<&str>) -> String {
+    let names = if text.contains('/') { inline_names(text) } else { vec![] };
+    if names.is_empty() {
+        return text.into();
+    }
+    let known = available_except(cwd, project, reserved);
+    let notes: Vec<_> = names
+        .iter()
+        .filter(|n| Some(n.as_str()) != leading)
+        .filter_map(|n| known.iter().find(|c| c.kind == "skill" && c.name == *n))
+        .map(|c| skill_note(&c.name, &c.path))
+        .collect();
+    if notes.is_empty() {
+        return text.into();
+    }
+    format!("{}\n\n{}", text.trim_end(), notes.join("\n"))
+}
+
 pub fn expand(cwd: &Path, text: &str, project: bool) -> Option<String> {
     expand_except(cwd, text, project, None)
 }
 
 pub(crate) fn expand_except(cwd: &Path, text: &str, project: bool, reserved: Option<&[&str]>) -> Option<String> {
-    let raw = text.trim().strip_prefix('/')?;
+    let Some(raw) = text.trim().strip_prefix('/') else {
+        return Some(with_skills(cwd, text, project, reserved, None)).filter(|t| t != text);
+    };
     let (name, rest) = raw.split_once(' ').unwrap_or((raw, ""));
     let name = name.to_lowercase();
     if !name_ok(&name) {
@@ -175,10 +272,8 @@ pub(crate) fn expand_except(cwd: &Path, text: &str, project: bool, reserved: Opt
         if let Some(skill) =
             session::skills(cwd, project).into_iter().rev().find(|s| s.name.eq_ignore_ascii_case(&name))
         {
-            template = Some(format!(
-                "Use the \x60{name}\x60 skill: read {} first and follow it.\n\n$ARGUMENTS",
-                skill.path.display()
-            ));
+            let args = with_skills(cwd, args, project, reserved, Some(&name));
+            return Some(format!("{}\n\n{args}", skill_note(&name, &skill.path)).trim_end().to_string());
         }
     }
     let template = template.or_else(|| BUILTIN.iter().find(|c| c.0 == name).map(|c| c.2.to_string()))?;

@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// What the page may be given for one image. It makes a larger one smaller before sending it.
+const INPUT_MAX: usize = 20_000_000;
+
 pub(super) fn service(cfg: &Obj, kind: &str) -> String {
     if let Ok(Some(p)) = crate::runtime::auth::oauth::OAuth::selected(cfg) {
         return p.label().into();
@@ -62,8 +65,10 @@ pub(super) fn flag(info: &Info, key: &str) -> bool {
     truthy(info.data.get(key))
 }
 
-pub(super) fn row(info: &Info, busy: bool) -> Value {
-    let folder = projects::session_project(info);
+type Names = HashMap<String, String>;
+
+pub(super) fn row(info: &Info, busy: bool, names: &Names) -> Value {
+    let folder = projects::project_name(info, names);
     let branch = info.data.get("worktree").map(|v| s(v, "branch")).unwrap_or_default();
     json!({"id":info.id(),"title":info.title,"updated":info.updated,"asked":info.asked,
         "project":folder,"branch":branch,"calls":info.turns,"busy":busy,
@@ -115,7 +120,7 @@ impl Hub {
         found
     }
 
-    fn rows(&self, infos: &[Info]) -> HashMap<PathBuf, Value> {
+    fn rows(&self, infos: &[Info], names: &Names) -> HashMap<PathBuf, Value> {
         let sessions: Vec<(String, std::sync::Arc<super::live::Conversation>)> = {
             let guard = self.sessions.lock().unwrap();
             if guard.is_empty() {
@@ -127,13 +132,11 @@ impl Hub {
         infos
             .iter()
             .map(|info| {
-                let busy = if sessions.is_empty() {
-                    false
-                } else {
-                    let id = info.id();
-                    sessions.iter().find(|(k, _)| k == &id).is_some_and(|(_, c)| c.busy_or_elsewhere())
-                };
-                (info.path.clone(), row(info, busy))
+                let id = info.id();
+                let open = sessions.iter().find(|(k, _)| k == &id).map(|(_, c)| c);
+                let mut row = row(info, open.is_some_and(|c| c.busy_or_elsewhere()), names);
+                row["question_count"] = json!(open.map_or(0, |c| c.question_count()));
+                (info.path.clone(), row)
             })
             .collect()
     }
@@ -154,14 +157,25 @@ impl Hub {
         let cwd = self.location(q)?;
         let settings = session::load_settings_arc();
         let options = projects::Settings::from_map(&settings);
+        session::sync_catalog_later();
         let found = self.listed();
-        let rows = self.rows(&found);
+        let aliases = &options.projects.names;
+        let mut rows = self.rows(&found, aliases);
         let limit = s(q, "projects").parse().unwrap_or(projects::MAX_LISTED).max(1);
         let every: HashSet<&str> = s(q, "all").lines().filter(|l| !l.is_empty()).collect();
         let mut archived_counts: HashMap<Option<String>, usize> = HashMap::new();
         for info in &found {
             if flag(info, "archived") && info.interactive() {
                 *archived_counts.entry(info.project()).or_insert(0) += 1;
+            }
+        }
+        let groups = projects::projects(&found, &options.projects, cwd.as_deref());
+        // Rows show the same name as their project's heading.
+        for g in groups.iter().filter(|g| g.path.is_some()) {
+            for r in &g.sessions {
+                if let Some(row) = rows.get_mut(&r.dir) {
+                    row["project"] = json!(g.name);
+                }
             }
         }
         let group = |path: Option<&Path>, name: &str, missing: bool, items: &[projects::Row]| {
@@ -177,7 +191,6 @@ impl Hub {
             "sessions":sessions,"count":items.len(),"archived":archived})
         };
         let no_project = group(None, "No project", false, &projects::loose(&found));
-        let groups = projects::projects(&found, &options.projects, cwd.as_deref());
         let listed = groups.iter().filter_map(|g| g.path.as_deref()).collect::<HashSet<_>>();
         let pins = found
             .iter()
@@ -221,8 +234,31 @@ impl Hub {
                 _ => None,
             }
         });
+        // An open conversation can still use another connection than the default for new ones.
+        let connection_names: Obj = settings
+            .get("connections")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, profile)| Some((id.clone(), json!(profile["name"].as_str()?))))
+            .collect();
+        let project_name = cwd.as_ref().and_then(|c| groups.iter().find(|g| g.path.as_ref() == Some(c)));
+        let project_name = project_name.map(|g| &g.name);
+        // The recent lists cannot show more rows than the first page of the overview.
+        let limits: Obj = settings
+            .get("web_sidebar_limits")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| matches!(k.as_str(), "conversations" | "sessions" | "projects"))
+            .filter(|(_, n)| n.as_u64().is_some_and(|n| (1..=projects::MAX_LISTED as u64).contains(&n)))
+            .map(|(k, n)| (k.clone(), n.clone()))
+            .collect();
         Ok(json!({"version":VERSION,"message_modes":["steer","queue"],"cwd":cwd,"no_project":no_project,
-            "home":util::home_dir(),"sessions":current,"model":fresh.get("model"),"service":service(&fresh,""),
+            "home":util::home_dir(),"sessions":current,
+            "image_input_max":INPUT_MAX,"image_max_bytes":super::live::image_budget(&fresh),
+            "connection_names":connection_names,"project_name":project_name,
+            "sidebar_limits":limits,"model":fresh.get("model"),"service":service(&fresh,""),
             "reasoning_effort":fresh.get("reasoning_effort"),"models_scope":models::scope(&fresh),
             "connection":fresh.get("connection_id").and_then(Value::as_str).unwrap_or("current"),
             "projects":projects,"projects_total":groups.len(),
@@ -233,10 +269,70 @@ impl Hub {
             "ready":ready,"git":git_top.is_some()}))
     }
 
+    /// One list by itself, page by page, unlike the overview that the page asks for again and again. The filter comes
+    /// before the cut, so older titles are found too.
+    pub(super) fn page(&self, q: &Value) -> Result<Value> {
+        let needle = s(q, "q").trim().to_lowercase();
+        let number = |k: &str, default: usize| s(q, k).parse().unwrap_or(default);
+        let (offset, count) = (number("offset", 0), number("pages", 1).max(1).saturating_mul(projects::MAX_LISTED));
+        let found = self.listed();
+        let saved = projects::Settings::load().projects;
+        let kind = s(q, "kind");
+        if kind == "projects" {
+            let all = projects::projects(&found, &saved, self.location(q)?.as_deref());
+            let hits: Vec<_> = all
+                .iter()
+                .filter(|p| needle.is_empty() || projects::matches(&p.name, p.path.as_deref(), &needle))
+                .collect();
+            let archived = |p: &projects::Project| {
+                let own = |i: &&Info| i.interactive() && flag(i, "archived");
+                found.iter().filter(own).filter(|i| i.project().map(PathBuf::from) == p.path).count()
+            };
+            let rows: Vec<_> = hits
+                .iter()
+                .skip(offset)
+                .take(count)
+                .map(|p| {
+                    json!({"path":p.path,"name":p.name,"missing":p.missing,"count":p.sessions.len(),
+                        "archived":archived(p)})
+                })
+                .collect();
+            return Ok(json!({"rows":rows,"total":all.len(),"matches":hits.len()}));
+        }
+        let project = match (kind, s(q, "path")) {
+            ("conversations", _) => None,
+            ("sessions", path) if !path.is_empty() => Some(path.to_string()),
+            _ => return Err(Error::bad("Choose a sidebar list.")),
+        };
+        let mut all: Vec<_> =
+            found.into_iter().filter(|i| i.interactive() && !flag(i, "archived") && i.project() == project).collect();
+        all.sort_by_key(|i| !flag(i, "pinned"));
+        let total = all.len();
+        all.retain(|i| i.title.to_lowercase().contains(&needle));
+        let matches = all.len();
+        let shown: Vec<_> = all.into_iter().skip(offset).take(count).collect();
+        let mut rows = self.rows(&shown, &saved.names);
+        let rows: Vec<_> = shown.iter().filter_map(|i| rows.remove(&i.path)).collect();
+        Ok(json!({"rows":rows,"total":total,"matches":matches}))
+    }
+
+    /// The folder a file name is completed in and the project whose extra folders it shares. A worktree searches its
+    /// own files.
+    pub(super) fn search_location(&self, d: &Value) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+        let id = s(d, "session");
+        if id.is_empty() {
+            let cwd = self.location(d)?;
+            return Ok((cwd.clone(), cwd));
+        }
+        let c = self.controller(id)?;
+        let project = session::info(&c.dir).and_then(|i| i.project()).map(PathBuf::from);
+        Ok((Some(c.cwd.clone()), project))
+    }
+
     pub(super) fn archived(&self, q: &Value) -> Value {
         let path = (q["no_project"] != "1").then_some(s(q, "path"));
         let sessions = session::all_sessions();
-        let rows = self.rows(&sessions);
+        let rows = self.rows(&sessions, &projects::Settings::load().projects.names);
         let hits = sessions
             .iter()
             .filter(|i| i.interactive() && i.project().as_deref() == path && flag(i, "archived"))
@@ -251,8 +347,9 @@ impl Hub {
             return Ok(json!({"hits":[],"projects":[]}));
         }
         let infos = session::all_sessions();
-        let rows = self.rows(&infos);
-        let hits: Vec<_> = projects::search(&infos, &needle, true, || false)
+        let saved = projects::Settings::load().projects;
+        let rows = self.rows(&infos, &saved.names);
+        let hits: Vec<_> = projects::search(&infos, &saved.names, &needle, true, || false)
             .into_iter()
             .map(|(info, line)| {
                 let mut item = rows[&info.path].clone();
@@ -260,9 +357,9 @@ impl Hub {
                 item
             })
             .collect();
-        let folders = projects::projects(&infos, &projects::Settings::load().projects, self.location(q)?.as_deref())
+        let folders = projects::projects(&infos, &saved, self.location(q)?.as_deref())
             .into_iter()
-            .filter(|p| !p.missing && p.name.to_lowercase().contains(&needle))
+            .filter(|p| !p.missing && projects::matches(&p.name, p.path.as_deref(), &needle))
             .take(10)
             .map(|p| json!({"path":p.path,"name":p.name,"count":p.sessions.len()}))
             .collect::<Vec<_>>();

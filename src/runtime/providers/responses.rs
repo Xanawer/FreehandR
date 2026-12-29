@@ -7,6 +7,7 @@ use super::{
 };
 use crate::pyjson;
 use crate::runtime::auth::oauth::{OAuth, CODEX_BASE};
+use crate::runtime::persistent;
 use crate::util::truthy;
 use serde_json::{json, Map, Value};
 
@@ -18,6 +19,45 @@ pub struct Responses;
 /// Output items go back without their IDs: with store=false nothing refers to them, and an upstream that pools
 /// connections rejects an ID minted on another connection.
 const UNSENT_ID: &[&str] = &["message", "reasoning", "function_call"];
+
+/// Items the API's own clock adds to a Persistent conversation. Any other request leaves them out.
+const TIMING: &[&str] = &["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"];
+
+/// The finished output items of one response. A replayed `done` event replaces the item at that index.
+#[derive(Default)]
+pub(crate) struct ResponseItems(Vec<(i64, bool, Value)>);
+
+impl ResponseItems {
+    pub(crate) fn add(&mut self, event: &mut Value) {
+        // A missing index gives arrival order, not an identity that can replace an indexed item.
+        let (index, named) = match event.get("output_index").and_then(Value::as_i64) {
+            Some(i) => (i, true),
+            None => (self.0.len() as i64, false),
+        };
+        let item = event["item"].take();
+        match self.0.iter_mut().find(|(i, n, _)| (*i, *n) == (index, named)) {
+            Some(slot) => slot.2 = item,
+            None => self.0.push((index, named, item)),
+        }
+    }
+
+    /// The final event's response, with the items collected on the way.
+    pub(crate) fn finish(&mut self, event: &mut Value) -> Value {
+        let mut last = match event.get_mut("response").map(Value::take) {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        if !self.0.is_empty() {
+            self.0.sort_by_key(|p| p.0); // stable, as Python's sorted
+            last.insert("output".into(), self.0.drain(..).map(|p| p.2).collect());
+        }
+        Value::Object(last)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 
 fn ty(v: &Value) -> &str {
     v.get("type").and_then(Value::as_str).unwrap_or("")
@@ -60,6 +100,8 @@ impl Responses {
     pub fn body(&self, req: &Request, plan: bool) -> Map<String, Value> {
         let cfg = req.cfg;
         // Codex keeps "persistent" as the local selection. Responses names that effort "disabled".
+        // Where the API runs Persistent itself, it also gets the clock; a separate summary request must not start one.
+        let native = persistent::native(cfg);
         let effort = match cfg.get("reasoning_effort") {
             Some(v) if v == crate::modelmetadata::PERSISTENT => json!("disabled"),
             Some(v) if truthy(Some(v)) => v.clone(),
@@ -69,13 +111,35 @@ impl Responses {
         let model = cfg.get("model").and_then(Value::as_str).unwrap_or("");
         body.insert("model".into(), json!(deployment(model, cfg.get("accounts"))));
         body.insert("instructions".into(), json!(req.prompt));
-        body.insert("input".into(), Value::Array(sendable(req.items)));
-        body.insert("tools".into(), Value::Array(req.tools.to_vec()));
+        let mut input = sendable(req.items);
+        input.retain(|it| native || !TIMING.contains(&ty(it)));
+        // Astra renders top-level instructions after the last cacheable message. Sent as the first message instead,
+        // they are part of the prefix that later requests reuse. The transcript does not change. A Codex sign-in goes
+        // to an endpoint of its own.
+        let persistent = cfg.get("reasoning_effort").is_some_and(|v| v == crate::modelmetadata::PERSISTENT);
+        if body["model"] == "gpt-6.3-astra"
+            && !req.prompt.is_empty()
+            && persistent::at_openai(cfg)
+            && cfg.get("auth").is_none_or(|v| v != "codex")
+            && !persistent
+            && !req.summary
+        {
+            input.insert(0, self.note(req.prompt));
+            body["instructions"] = json!("");
+        }
+        body.insert("input".into(), Value::Array(input));
+        let mut tools = req.tools.to_vec();
+        tools.extend((native && !req.summary).then(|| json!({"type": "clock"})));
+        body.insert("tools".into(), Value::Array(tools));
         body.insert(
             "parallel_tool_calls".into(),
             json!(cfg.get("parallel_tool_calls").map(|v| truthy(Some(v))).unwrap_or(true)),
         );
-        body.insert("reasoning".into(), json!({"effort": effort}));
+        if !native {
+            body.insert("reasoning".into(), json!({"effort": effort}));
+        } else if !req.summary {
+            body.insert("reasoning".into(), json!({"experimental": {"persistent": {"deadline": "24h"}}}));
+        }
         body.insert("store".into(), json!(false));
         body.insert("include".into(), json!(["reasoning.encrypted_content"]));
         // a ChatGPT sign-in requires streaming
@@ -84,7 +148,7 @@ impl Responses {
         if let Some(tier) = cfg.get("service_tier").filter(|v| !v.is_null()) {
             body.insert("service_tier".into(), tier.clone());
         }
-        if truthy(cfg.get("reasoning_summary")) {
+        if truthy(cfg.get("reasoning_summary")) && body.contains_key("reasoning") {
             body["reasoning"]["summary"] = cfg["reasoning_summary"].clone();
         }
         if cfg.get("prompt_cache_key").map(|v| truthy(Some(v))).unwrap_or(true) {
@@ -104,7 +168,7 @@ impl Responses {
 /// from `response.output_item.done`; the final `response.completed` (or `response.incomplete`) supplies status and
 /// usage. Anything else is a failure.
 pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallError> {
-    let mut items: Vec<(i64, Value)> = vec![];
+    let mut items = ResponseItems::default();
     while let Some((event, data)) = sse.next_event()? {
         if data.trim() == "[DONE]" {
             break;
@@ -117,19 +181,10 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
         hooks.on_stream(&kind, &d)?;
         match kind.as_str() {
             "response.output_item.done" if d.get("item").map(Value::is_object).unwrap_or(false) => {
-                let idx = d.get("output_index").and_then(Value::as_i64).unwrap_or(items.len() as i64);
-                items.push((idx, d["item"].take()));
+                items.add(&mut d);
             }
             "response.completed" | "response.incomplete" => {
-                let mut fin = match d.get_mut("response").map(Value::take) {
-                    Some(Value::Object(m)) => m,
-                    _ => Map::new(),
-                };
-                if !items.is_empty() {
-                    items.sort_by_key(|p| p.0); // stable, as Python's sorted
-                    fin.insert("output".into(), Value::Array(items.into_iter().map(|p| p.1).collect()));
-                }
-                return Ok(Value::Object(fin));
+                return Ok(items.finish(&mut d));
             }
             "response.failed" => {
                 let err = d
@@ -268,9 +323,14 @@ impl Provider for Responses {
                 }
                 "message" if it.get("role").and_then(Value::as_str) == Some("user") => kept.push(it.clone()),
                 "message" => {
-                    kept.push(json!({"type": "message", "role": it.get("role").cloned().unwrap_or(json!("assistant")),
-                                     "id": it.get("id").cloned().unwrap_or(Value::Null),
-                                     "content": it.get("content").cloned().unwrap_or(json!([]))}));
+                    let mut message = json!({"type": "message",
+                        "role": it.get("role").cloned().unwrap_or(json!("assistant")),
+                        "id": it.get("id").cloned().unwrap_or(Value::Null),
+                        "content": it.get("content").cloned().unwrap_or(json!([]))});
+                    if let Some(phase) = it.get("phase").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                        message["phase"] = json!(phase);
+                    }
+                    kept.push(message);
                     text += &text_of(it.get("content").unwrap_or(&Value::Null));
                 }
                 "function_call" => kept.push(pick(it, &["type", "id", "call_id", "name", "arguments"])),
@@ -331,6 +391,20 @@ impl Provider for Responses {
         before - items.len()
     }
 
+    fn prune_transformations(&self, items: &mut Vec<Value>, entries: &[Value], keep: &[String]) -> usize {
+        let removed: Vec<&str> = entries
+            .iter()
+            .filter(|e| ty(e) == "reasoning" && e.get("action").and_then(Value::as_str) == Some("removed"))
+            .filter_map(|e| e.get("id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty() && !keep.iter().any(|k| k == id))
+            .collect();
+        let before = items.len();
+        items.retain(|it| {
+            ty(it) != "reasoning" || !it.get("id").and_then(Value::as_str).is_some_and(|id| removed.contains(&id))
+        });
+        before - items.len()
+    }
+
     fn send(
         &self,
         req: &mut Request,
@@ -374,6 +448,8 @@ mod tests {
             session_id: "s",
             request_ends: &mut vec![],
             no_stream_options: &mut false,
+            summary: false,
+            cache_wire: &mut None,
         };
         let claims = json!({"https://api.openai.com/auth":{"chatgpt_account_id":"test-account"}});
         let payload = crate::runtime::auth::b64url(claims.to_string().as_bytes());
@@ -437,6 +513,108 @@ mod tests {
                 json!({"type": "function_call_output", "id": "keep", "call_id": "c"})
             ]
         );
+    }
+
+    #[test]
+    fn a_replayed_item_replaces_the_one_at_its_index() {
+        let mut items = ResponseItems::default();
+        for (index, id) in [(Some(1), "b"), (Some(0), "a"), (Some(1), "b2"), (None, "last")] {
+            let mut event = json!({"item": {"id": id}});
+            if let Some(i) = index {
+                event["output_index"] = json!(i);
+            }
+            items.add(&mut event);
+        }
+        let done = items.finish(&mut json!({"response": {"status": "completed"}}));
+        assert_eq!(done["output"], json!([{"id": "a"}, {"id": "b2"}, {"id": "last"}]));
+    }
+
+    #[test]
+    fn only_removed_reasoning_from_before_is_pruned() {
+        let item = |id: &str| json!({"type": "reasoning", "id": id, "encrypted_content": "e"});
+        let mut items = vec![item("old"), json!({"type": "message", "id": "old"}), item("new"), item("kept")];
+        let entries = [
+            json!({"type": "reasoning", "action": "removed", "id": "old"}),
+            json!({"type": "reasoning", "action": "removed", "id": "new"}),
+            json!({"type": "reasoning", "action": "kept", "id": "kept"}),
+        ];
+        assert_eq!(Responses.prune_transformations(&mut items, &entries, &["new".into()]), 1);
+        assert_eq!(items.len(), 3);
+    }
+
+    #[test]
+    fn the_api_runs_persistent_itself_only_at_its_own_address() {
+        let items = [json!({"type": "reasoning_deadline", "deadline": "x"})];
+        let body = |base: &str, summary: bool| {
+            let cfg = json!({"model": "gpt-6.3-astra", "reasoning_effort": "persistent", "api_base": base,
+                "auth": "api_key", "reasoning_summary": "auto"});
+            let req = Request {
+                cfg: cfg.as_object().unwrap(),
+                prompt: "p",
+                items: &items,
+                tools: &[],
+                session_id: "s",
+                request_ends: &mut vec![],
+                no_stream_options: &mut false,
+                summary,
+                cache_wire: &mut None,
+            };
+            Responses.body(&req, false)
+        };
+        let hosted = body("https://api.openai.com/v1", false);
+        assert_eq!(hosted["reasoning"]["experimental"]["persistent"], json!({"deadline": "24h"}));
+        assert_eq!(hosted["tools"], json!([{"type": "clock"}]));
+        assert_eq!(hosted["input"].as_array().unwrap().len(), 1);
+        let summary = body("https://api.openai.com/v1", true);
+        assert!(!summary.contains_key("reasoning"));
+        assert_eq!(summary["tools"], json!([]));
+        let gateway = body("https://gateway.example/v1", false);
+        assert_eq!(gateway["reasoning"]["effort"], "disabled");
+        assert_eq!(gateway["input"], json!([]));
+    }
+
+    #[test]
+    fn astra_at_openai_gets_its_instructions_as_a_cacheable_first_message() {
+        let items =
+            [Responses.user(&[json!({"type": "input_text", "text": "hi"})]), Responses.note("[harness] turn 1")];
+        let body = |extra: Value, summary: bool, plan: bool| {
+            let mut cfg = json!({"model": "gpt-6.3-astra", "reasoning_effort": "medium"});
+            cfg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let req = Request {
+                cfg: cfg.as_object().unwrap(),
+                prompt: "fixed",
+                items: &items,
+                tools: &[],
+                session_id: "s",
+                request_ends: &mut vec![],
+                no_stream_options: &mut false,
+                summary,
+                cache_wire: &mut None,
+            };
+            Responses.body(&req, plan)
+        };
+        let first = [vec![Responses.note("fixed")], items.to_vec()].concat();
+        for (extra, plan) in [
+            (json!({}), true),
+            (json!({"api_base": "https://api.openai.com/v1/"}), false),
+            (json!({"cache_instructions": false}), false), // a setting that upstream had for a few hours
+        ] {
+            let sent = body(extra, false, plan);
+            assert_eq!((&sent["instructions"], &sent["input"]), (&json!(""), &json!(first)));
+        }
+        for (extra, summary) in [
+            (json!({"model": "gpt-6.2-astra"}), false),
+            (json!({"model": "custom/gpt-6.3-astra"}), false),
+            (json!({"reasoning_effort": "persistent"}), false),
+            (json!({"api_base": "https://gateway.example/v1"}), false),
+            (json!({"api_base": "https://api.openai.com/v1/custom"}), false),
+            (json!({"gateway": {"api_base": "https://api.openai.com/v1"}}), false),
+            (json!({"auth": "codex"}), false),
+            (json!({}), true),
+        ] {
+            let sent = body(extra.clone(), summary, true);
+            assert_eq!((&sent["instructions"], &sent["input"]), (&json!("fixed"), &json!(items)), "{extra}");
+        }
     }
 
     #[test]

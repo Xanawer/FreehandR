@@ -1,4 +1,4 @@
-use super::{describe, proxy, result_text, servers, valid_name, Cancel, Client, Object, Result, TIMEOUT};
+use super::{describe, oauth, proxy, result_text, servers, valid_name, Cancel, Client, Object, Result, TIMEOUT};
 use crate::util::s;
 use crate::{pyjson, render, session, util};
 use clap::Subcommand;
@@ -27,6 +27,21 @@ pub enum Action {
     },
     /// Remove a server.
     Remove { server: String },
+    /// Sign in to a server that asks for OAuth. The token is kept and renews itself.
+    Login {
+        server: String,
+        /// Print the sign-in link instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Local port for the browser to come back to (0: any).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Seconds to wait for the sign-in.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// Forget a server's sign-in.
+    Logout { server: String },
     /// Show the server's tools or the input schema of one tool.
     Tools {
         server: String,
@@ -144,10 +159,23 @@ fn execute(action: Action) -> std::result::Result<i32, (i32, String)> {
     }
     let (name, t) = match &action {
         Action::Tools { server, timeout, .. } | Action::Call { server, timeout, .. } => (server.clone(), *timeout),
-        Action::Daemon { server } => (server.clone(), TIMEOUT),
+        Action::Daemon { server } | Action::Login { server, .. } => (server.clone(), TIMEOUT),
+        Action::Logout { server } => {
+            let had = oauth::forget(server).map_err(|e| (1, e))?;
+            println!(
+                "{}",
+                if had { format!("Signed out of {server}.") } else { format!("Not signed in to {server}.") }
+            );
+            return Ok(0);
+        }
         Action::List => {
             for (name, v) in &known {
-                let tag = if v["persistent"] == true { " (persistent)" } else { "" };
+                let signed = oauth::entry(name, s(v, "url")).is_some();
+                let tag = match (v["persistent"] == true, signed) {
+                    (true, _) => " (persistent)",
+                    (_, true) => " (signed in)",
+                    _ => "",
+                };
                 println!("{}  {}{tag}", render::clean(name), render::clean(&describe(v)));
             }
             if known.is_empty() {
@@ -160,6 +188,7 @@ fn execute(action: Action) -> std::result::Result<i32, (i32, String)> {
         }
         Action::Remove { server } => {
             change(server, None).map_err(|e| (1, e))?;
+            oauth::forget(server).map_err(|e| (1, e))?;
             println!("Removed {server}.");
             return Ok(0);
         }
@@ -178,6 +207,23 @@ fn execute(action: Action) -> std::result::Result<i32, (i32, String)> {
     };
     let fail = |reason: String| (1, format!("{name}: {reason}"));
     match action {
+        Action::Login { no_browser, port, timeout, .. } => {
+            if !util::truthy(spec.get("url")) || spec.get("_acp_socket").is_some() {
+                return Err((2, format!("{name} is not reached over HTTP, so there is nothing to sign in to.")));
+            }
+            let own = |h: &Object| h.keys().any(|k| k.eq_ignore_ascii_case("authorization"));
+            if spec["headers"].as_object().is_some_and(own) {
+                let why = "has an Authorization header in config.json, which is used instead of a sign-in.";
+                return Err((2, format!("{name} {why}")));
+            }
+            let say = |text: &str| println!("{}", render::clean(text));
+            let timeout = Duration::from_secs(timeout);
+            let opts = oauth::Options { browser: !no_browser, port, timeout, say: &say };
+            let renews = oauth::login(&name, spec, &opts).map_err(fail)?;
+            let left = if renews { "it is renewed by itself" } else { "sign in again when it stops working" };
+            println!("Signed in to {name}; {left}.\n`freehand mcp tools {name}` checks that it answers.");
+            Ok(0)
+        }
         Action::Daemon { .. } => proxy::serve(&name, spec, Duration::from_secs(300)).map(|_| 0).map_err(fail),
         Action::Tools { tool, json, .. } => {
             let mut client = Client::open(&name, spec, t, Cancel::default()).map_err(fail)?;

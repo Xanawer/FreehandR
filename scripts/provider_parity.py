@@ -69,6 +69,12 @@ def cases():
         a.cfg.update(stream=stream, parallel_tool_calls=not stream)
         a.plan = plan
         yield a, p.Responses().body(a, plan)
+    # Fixed instructions go first in the input only for Astra at OpenAI's own address.
+    for plan, model, host, effort in itertools.product([False, True], ["gpt-6.3-astra", "gpt-6.2-astra"],
+                                                       ["api.openai.com", "gateway.example"], ["medium", "high"]):
+        a = case("responses", model, ITEMS, host, reasoning_effort=effort)
+        a.plan = plan
+        yield a, p.Responses().body(a, plan)
     for name, effort in itertools.product(["claude-3-5-sonnet", "claude-opus-5-5", "claude-opus-6"], EFFORT):
         items = transcripts[p.ANTHROPIC] + [{"role": "system", "content": "note"}]
         a = case("anthropic", name, items, reasoning_effort=effort, reasoning_summary="auto")

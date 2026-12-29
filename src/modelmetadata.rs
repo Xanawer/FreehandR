@@ -346,22 +346,73 @@ pub fn catalog_updates(catalog: &Value) -> Object {
         if let Some(name) = info["name"].as_str().filter(|s| !s.is_empty()) {
             entry.insert("display_name".into(), json!(name));
         }
-        let cost = |k: &str| info["cost"][k].as_f64().filter(|v| v.is_finite()).map(|v| v / 1e6);
-        if let (Some(input), Some(output)) = (cost("input"), cost("output")) {
-            entry.insert(
-                "pricing".into(),
-                json!({"input":util::float(input),
-                "cached_input":util::float(cost("cache_read").unwrap_or(0.0)),
-                "cache_write":util::float(cost("cache_write").unwrap_or(input)),"output":util::float(output)}),
-            );
-        }
         if !entry.is_empty() {
             for name in [slug.as_str(), slug.rsplit('/').next().unwrap_or_default()] {
                 updates.entry(name).or_insert_with(|| json!({})).as_object_mut().unwrap().extend(entry.clone());
             }
         }
     }
+    for (name, price) in catalog_prices(catalog) {
+        updates.entry(name).or_insert_with(|| json!({}))["pricing"] = price;
+    }
     updates
+}
+
+fn catalog_price(cost: &Value, tiers: bool) -> Option<Value> {
+    let rate = |k: &str| cost[k].as_f64().filter(|v| v.is_finite()).map(|v| v / 1e6);
+    let (input, output) = (rate("input")?, rate("output")?);
+    let mut price = json!({"input":util::float(input),"cached_input":util::float(rate("cache_read").unwrap_or(0.0)),
+        "cache_write":util::float(rate("cache_write").unwrap_or(input)),"output":util::float(output)});
+    // A request over a context size is billed at another rate throughout, as the built-in table has it ("long").
+    let steps: Vec<_> = cost["tiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["tier"]["type"] == "context" && t["tier"]["size"].is_i64())
+        .collect();
+    if let (true, [step]) = (tiers, &steps[..]) {
+        if let Some(long) = catalog_price(step, false) {
+            price["long"] = long;
+            price["long_above"] = step["tier"]["size"].clone();
+        }
+    }
+    Some(price)
+}
+
+/// One price for each model name in the catalog. Hundreds of providers list the same name, resellers at prices of
+/// their own: the maker's own listing is the answer (the provider that `canonical_model_id` names), and where the
+/// maker lists no such name, the price most providers ask.
+fn catalog_prices(catalog: &Value) -> Object {
+    let mut offers: Map<String, Value> = Map::new();
+    for (provider, entry) in catalog.as_object().into_iter().flatten() {
+        for (slug, info) in entry["models"].as_object().into_iter().flatten() {
+            let Some(price) = catalog_price(&info["cost"], true) else { continue };
+            let canonical = info["canonical_model_id"].as_str().unwrap_or_default();
+            let maker = canonical.split('/').next() == Some(provider);
+            let short = slug.rsplit('/').next().unwrap_or(slug);
+            for name in [slug.as_str(), short].iter().take(if short == slug { 1 } else { 2 }) {
+                let list = offers.entry(*name).or_insert_with(|| json!([]));
+                list.as_array_mut().unwrap().push(json!([maker, price]));
+            }
+        }
+    }
+    offers
+        .into_iter()
+        .filter_map(|(name, found)| {
+            let found = found.as_array()?.clone();
+            let own: Vec<_> = found.iter().filter(|o| o[0] == true).collect();
+            let asked = if own.is_empty() { found.iter().collect() } else { own };
+            // the first of those asked most
+            let count = |o: &Value| asked.iter().filter(|x| x[1] == o[1]).count();
+            let mut best = *asked.first()?;
+            for offer in &asked {
+                if count(offer) > count(best) {
+                    best = offer;
+                }
+            }
+            Some((name, best[1].clone()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -429,6 +480,24 @@ mod tests {
             cfg["api_base"] = json!(format!("https://{host}/v1"));
             assert!(!available(&cfg), "{host}");
         }
+    }
+
+    #[test]
+    fn a_price_is_the_makers_own_or_the_most_common_one() {
+        let cost = |n: f64| json!({"input": n, "output": n});
+        let catalog = json!({
+            "reseller": {"models": {"x": {"cost": cost(1.0)},
+                "m": {"cost": cost(9.0), "canonical_model_id": "maker/m"}}},
+            "maker": {"models": {"m": {"cost": {"input": 2, "output": 4,
+                "tiers": [{"tier": {"type": "context", "size": 200000}, "input": 4, "output": 8}]},
+                "canonical_model_id": "maker/m"}}},
+            "a": {"models": {"org/x": {"cost": cost(3.0)}}},
+            "b": {"models": {"x": {"cost": cost(3.0)}}},
+        });
+        let prices = catalog_prices(&catalog);
+        assert_eq!(prices["m"]["input"], 2e-6);
+        assert_eq!((&prices["m"]["long"]["input"], &prices["m"]["long_above"]), (&json!(4e-6), &json!(200000)));
+        assert_eq!((&prices["x"]["input"], &prices["org/x"]["input"]), (&json!(3e-6), &json!(3e-6)));
     }
 
     #[test]

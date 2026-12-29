@@ -101,8 +101,9 @@ impl Search {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.pending = Some(Scan { cancel: cancel.clone(), rx });
+        let names = store::Settings::load().projects.names;
         std::thread::spawn(move || {
-            let hits = store::search(&sessions, &needle, true, || cancel.load(Ordering::Relaxed))
+            let hits = store::search(&sessions, &names, &needle, true, || cancel.load(Ordering::Relaxed))
                 .into_iter()
                 .map(|(i, line)| Hit::session(i, line))
                 .collect();
@@ -132,7 +133,7 @@ impl Search {
                     .collect();
                 return;
             }
-            self.results = store::search(data.sessions, &q, false, || false)
+            self.results = store::search(data.sessions, &data.projects.names, &q, false, || false)
                 .into_iter()
                 .map(|(i, line)| Hit::session(i, line))
                 .collect();
@@ -321,17 +322,17 @@ mod tests {
     fn active_lines_including_archives_are_searchable_but_only_in_the_public_conversation() {
         let tmp = tempfile::tempdir().unwrap();
         let sessions = [fixture(tmp.path())];
-        let find = |q| store::search(&sessions, q, true, || false);
+        let find = |q: &str| store::search(&sessions, &Default::default(), q, true, || false);
         assert_eq!(find("maß")[0].1, format!("…{}Maß 世界", "京".repeat(40)));
         assert_eq!(find("hello")[0].1, "hello");
         assert_eq!(find("notes")[0].1, "");
         for q in ["erased", "forgotten", "hidden"] {
             assert!(find(q).is_empty(), "{q}");
         }
-        assert!(store::search(&sessions, "meeting", false, || false).is_empty());
-        assert!(store::search(&sessions, "meeting", true, || true).is_empty());
+        assert!(store::search(&sessions, &Default::default(), "meeting", false, || false).is_empty());
+        assert!(store::search(&sessions, &Default::default(), "meeting", true, || true).is_empty());
         let many = vec![sessions[0].clone(); 60];
-        assert_eq!(store::search(&many, "meeting", true, || false).len(), 40);
+        assert_eq!(store::search(&many, &Default::default(), "meeting", true, || false).len(), 40);
         set_flag(tmp.path(), "archived", false).unwrap();
         assert!(!flag_of(tmp.path(), "archived"));
     }

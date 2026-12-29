@@ -77,8 +77,8 @@ struct ActivityCached {
 static ACTIVITY_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, ActivityCached>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn activity_row(info: &session::Info, busy: bool, seen: Value) -> Value {
-    let mut row = sidebar::row(info, busy);
+pub(crate) fn activity_row(info: &session::Info, busy: bool, seen: Value, names: &HashMap<String, String>) -> Value {
+    let mut row = sidebar::row(info, busy, names);
     let cfg_path = info.path.join("config.json");
     let wb_path = info.path.join("workbench.json");
     let cfg_stamp = util::FileStamp::path(&cfg_path);
@@ -160,13 +160,14 @@ impl Hub {
 
     fn activity(&self) -> Result<Value> {
         let seen = storage::read_seen()?;
+        let names = projects::Settings::load().projects.names;
         let sessions = self.sessions.lock().unwrap().clone();
         let mut items = vec![];
         for info in self.listed() {
             let id = info.id();
             let c = sessions.get(&id);
             let busy = c.is_some_and(|c| c.busy()) || live::locked(&info.path);
-            let mut row = activity_row(&info, busy, seen.get(&id).cloned().unwrap_or(json!(0)));
+            let mut row = activity_row(&info, busy, seen.get(&id).cloned().unwrap_or(json!(0)), &names);
             if busy {
                 if let Some(c) = c {
                     c.activity(&mut row);
@@ -222,6 +223,7 @@ impl Hub {
                 let (c, cwd) = self.context(d)?;
                 match action {
                     "git" | "git-diff" | "git-commit" => git::read(&cwd, action, d),
+                    "git-push-plan" => git::flow::push_preview(&cwd, s(d, "upstream")),
                     "terminals" => Ok(self.terminals.list(s(d, "session"), d)),
                     "files" => folders::listing(if d["root"] == "session" { &c.dir } else { &cwd }, s(d, "path")),
                     "csv" => folders::csv(&cwd, s(d, "path")),

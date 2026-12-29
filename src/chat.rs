@@ -5,6 +5,7 @@
 //! it. While a turn runs, a message is queued for the model (the runtime delivers it at the next step) and Stop
 //! cancels the turn. Nothing here draws; src/gui shows a `Chat`.
 
+mod ask;
 pub(crate) mod connection;
 mod desktop;
 mod draft;
@@ -168,7 +169,8 @@ pub struct Chat {
     pub queued: Vec<String>,
     /// Put messages that a stop or error left unsent back in the composer.
     pub unsent: Vec<String>,
-    pending: std::collections::VecDeque<Draft>,
+    /// Messages the model has not read yet, each with the service's ID for it, or "" in a turn of this process.
+    pending: std::collections::VecDeque<(String, Draft)>,
     returned: Vec<Attachment>,
     /// When the running turn started (seconds since the epoch).
     pub started: Option<f64>,
@@ -184,6 +186,11 @@ pub struct Chat {
     fresh: bool,
     /// In no folder: the first message gives the session a workspace of its own.
     loose: bool,
+    /// The questions of turns in this process, and the open ones of the background service.
+    questions: ask::Asked,
+    asks: Vec<Value>,
+    /// What is typed for each request so far.
+    answers: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Chat {
@@ -221,6 +228,9 @@ impl Chat {
             draft_connection: None,
             fresh: true,
             loose: false,
+            questions: ask::asked(),
+            asks: vec![],
+            answers: Default::default(),
         }
     }
 
@@ -280,6 +290,9 @@ impl Chat {
             draft_connection: None,
             fresh,
             loose: false,
+            questions: ask::asked(),
+            asks: vec![],
+            answers: Default::default(),
         })
     }
 
@@ -422,7 +435,7 @@ impl Chat {
             let shared = self.shared.as_ref().ok_or("the session is not open")?;
             shared.queue_message(&asked, parts);
             self.queued.push(draft.label());
-            self.pending.push_back(draft.clone());
+            self.pending.push_back((String::new(), draft.clone()));
             return Ok(());
         }
         self.ensure_session()?;
@@ -461,6 +474,8 @@ impl Chat {
             let _ = events.send(Msg::Event(kind.to_string(), event));
             wake();
         }));
+        self.ask_with(&mut agent, &notify);
+        let questions = self.questions.clone();
         agent.reset_cancel();
         self.shared = Some(agent.shared.clone());
         self.rx = Some(rx);
@@ -473,7 +488,7 @@ impl Chat {
                 std::borrow::Cow::Borrowed(&asked)
             };
             let result = agent.submit_recorded(
-                &body,
+                &*body,
                 parts,
                 false,
                 Agent::interrupted_with_reply,
@@ -496,10 +511,14 @@ impl Chat {
                     Checkpoint::begin(a, snapshots, &asked)
                 },
                 |checkpoint, agent, result| {
-                    checkpoint.record(agent, |_| {});
+                    let _ = checkpoint.record(agent, |_| {});
                     crate::control::record_outcome(&agent.h, result);
                 },
             );
+            questions.finish_turn(result.as_ref().is_ok_and(|(s, _)| matches!(s.as_str(), "replied" | "done")));
+            if matches!(result, Err(TurnError::Cancelled)) {
+                questions.clear();
+            }
             if let Ok((status, _)) = &result {
                 crate::hooks::post_turn(&agent.h, &work, status, util::now() - t0)
             }
@@ -526,6 +545,7 @@ impl Chat {
 
     /// Take what the worker reported. True when something changed.
     pub fn poll(&mut self) -> bool {
+        self.sync_answers();
         let changed = self.poll_turn();
         if !self.busy() {
             if let Some(next) = self.next_model.take() {
@@ -636,7 +656,7 @@ impl Chat {
                     if replied {
                         self.reload_question();
                     }
-                    for draft in pending {
+                    for (_, draft) in pending {
                         if !replied || self.send_draft(&draft, notify.clone()).is_err() {
                             self.give_back(draft);
                         }

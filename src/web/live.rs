@@ -1,5 +1,6 @@
 //! One controller per open session. Only the worker owns the agent during a turn. The state lock covers
 //! its queue, display and replay sequence, and is always released before model calls or network writes.
+mod ask;
 mod context;
 #[cfg(feature = "gui")]
 pub(crate) use context::saved_context;
@@ -9,7 +10,11 @@ mod settings;
 mod suggestions;
 use super::{sidebar, Error, Result};
 use crate::background::suggestion::{journal_size, turn_id};
-use crate::control::Session;
+use crate::control::{
+    history::{reply_written, Index},
+    Session,
+};
+use crate::questions::Questions;
 use crate::runtime::agent::Shared;
 use crate::{
     models, pyjson,
@@ -19,7 +24,7 @@ use crate::{
     util::{self, s, FileLock, Obj},
 };
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, IoSlice, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -40,6 +45,11 @@ pub(super) struct Conversation {
     changed: Condvar,
     watchers: AtomicUsize,
     closed: AtomicBool,
+    questions: Arc<Questions<ask::Host>>,
+    index: Mutex<Index>,
+    /// Files put back one at a time: the version replaced, the checkpoint shown and the paths. Several notices can
+    /// be visible at once, so none may use the forced rewind's place.
+    reverts: Mutex<Vec<(String, String, Vec<String>)>>,
 }
 
 struct Inner {
@@ -66,9 +76,74 @@ struct Inner {
     events: VecDeque<Arc<String>>,
     asked: Option<usize>,
     last_follow: Instant,
+    /// The reply being streamed, its turn, and where the journal ended before that model call.
+    said: String,
+    said_turn: Value,
+    reply_start: u64,
+    /// Unsent messages that could not be saved to `RETURNS`, where the others are.
+    returns: Obj,
+    /// The open windows, each with the draft checks to send it. These are for one window only and mean nothing later,
+    /// so they are not events.
+    windows: BTreeMap<u64, Vec<String>>,
 }
 
 const EVENT_RING_CAP: usize = 2048;
+/// Unsent messages, each event until a draft with it is saved: a tab, or the service, can end before that. Several
+/// services can have one conversation open, so the file is what counts and none keeps a copy.
+const RETURNS: &str = ".state/returns.json";
+
+fn saved_returns(dir: &Path) -> io::Result<Obj> {
+    match util::read_json(&dir.join(RETURNS)) {
+        Ok(Value::Object(saved)) => Ok(saved),
+        Ok(_) => Err(io::Error::other("unreadable returned messages")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Obj::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Make one change to the saved ones as they are now.
+fn change_returns(dir: &Path, change: impl FnOnce(&mut Obj)) -> io::Result<()> {
+    let _lock = FileLock::exclusive(&dir.join(".state/returns.lock"))?;
+    let mut saved = saved_returns(dir)?;
+    change(&mut saved);
+    if saved.is_empty() {
+        match std::fs::remove_file(dir.join(RETURNS)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        util::write_json(&dir.join(RETURNS), &Value::Object(saved)).map(|_| ())
+    }
+}
+
+/// A draft has this returned event now: all of it, or only some of its messages, by their IDs.
+fn take_return(returns: &mut Obj, return_id: &str, messages: Option<&[String]>) {
+    let Some(back) = returns.get_mut(return_id) else { return };
+    let left = messages.is_some_and(|ids| {
+        for id in ids {
+            take_message(back, id);
+        }
+        back["texts"].as_array().is_some_and(|texts| !texts.is_empty())
+    });
+    if !left {
+        returns.shift_remove(return_id);
+    }
+}
+
+/// Take one message out of a returned event, with its text and its images.
+fn take_message(back: &mut Value, id: &str) {
+    let Some(messages) = back["messages"].as_array_mut() else { return };
+    let Some(at) = messages.iter().position(|m| m["id"] == id) else { return };
+    let count = |m: &Value| m["images"].as_u64().unwrap_or(0) as usize;
+    let first = messages[..at].iter().map(count).sum::<usize>();
+    let own = count(&messages.remove(at));
+    if let Some(texts) = back["texts"].as_array_mut().filter(|texts| at < texts.len()) {
+        texts.remove(at);
+    }
+    if let Some(images) = back["images"].as_array_mut().filter(|images| first + own <= images.len()) {
+        images.drain(first..first + own);
+    }
+}
 
 fn format_sse_frame(seq: u64, event: &Value) -> Arc<String> {
     let mut frame = String::with_capacity(128);
@@ -144,6 +219,11 @@ impl Inner {
             "model_call" | "turn_end" if !self.transport.is_null() => {
                 self.transport = Value::Null;
             }
+            _ => {}
+        }
+        match s(&e, "type") {
+            "text" => self.said += s(&e, "delta"),
+            "turn_end" => self.said.clear(),
             _ => {}
         }
         update_doing(&mut self.doing, &e);
@@ -234,50 +314,67 @@ pub(super) fn doing(e: &Value, was: &Value) -> Value {
     next
 }
 
+/// The largest image a message of this session may carry.
+pub(super) fn image_budget(cfg: &Obj) -> usize {
+    crate::inputs::image_limit(cfg).clamp(1024, super::files::IMAGE_MAX)
+}
+
 pub(super) fn locked(dir: &Path) -> bool {
     FileLock::held(&dir.join(".state/session.lock"))
 }
 
 impl Conversation {
     pub fn open(dir: PathBuf, cwd: PathBuf) -> Result<Arc<Self>> {
-        let session = Session::new(&dir, &cwd).map_err(Error::refused)?;
+        let mut session = Session::new(&dir, &cwd).map_err(Error::refused)?;
         let shared = session.agent.shared.clone();
         let snaps = session.snaps.clone();
         let suggestion = turn_id(&dir);
-        let inner = Inner {
-            cfg: session.agent.cfg.clone(),
-            meta: session.agent.meta.clone(),
-            context: ContextUse::of_agent(&session.agent),
-            items: session.agent.items.len(),
-            journal_size: journal_size(&dir),
-            elsewhere: locked(&dir),
-            session: Some(session),
-            since: 0.,
-            first: String::new(),
-            stopping: false,
-            retry: Value::Null,
-            transport: Value::Null,
-            doing: Value::Null,
-            shell: None,
-            queue: vec![],
-            pending: Obj::new(),
-            suggestion,
-            prediction: None,
-            seq: 0,
-            events: VecDeque::new(),
-            asked: None,
-            last_follow: Instant::now() - Duration::from_secs(1),
-        };
-        Ok(Arc::new(Self {
-            dir,
-            cwd,
-            snaps,
-            shared,
-            inner: Mutex::new(inner),
-            worker: Mutex::default(),
-            changed: Condvar::new(),
-            watchers: 0.into(),
-            closed: false.into(),
+        Ok(Arc::new_cyclic(|weak| {
+            let questions = Arc::new(Questions::new(ask::Host(weak.clone())));
+            session.agent.set_user_input(questions.clone());
+            let inner = Inner {
+                cfg: session.agent.cfg.clone(),
+                meta: session.agent.meta.clone(),
+                context: ContextUse::of_agent(&session.agent),
+                items: session.agent.items.len(),
+                journal_size: journal_size(&dir),
+                elsewhere: locked(&dir),
+                session: Some(session),
+                since: 0.,
+                first: String::new(),
+                stopping: false,
+                retry: Value::Null,
+                transport: Value::Null,
+                doing: Value::Null,
+                shell: None,
+                queue: vec![],
+                pending: Obj::new(),
+                suggestion,
+                prediction: None,
+                seq: 0,
+                events: VecDeque::new(),
+                asked: None,
+                last_follow: Instant::now() - Duration::from_secs(1),
+                said: String::new(),
+                said_turn: Value::Null,
+                reply_start: 0,
+                returns: Obj::new(),
+                windows: BTreeMap::new(),
+            };
+            Self {
+                dir,
+                cwd,
+                snaps,
+                shared,
+                inner: Mutex::new(inner),
+                worker: Mutex::default(),
+                changed: Condvar::new(),
+                watchers: 0.into(),
+                closed: false.into(),
+                questions,
+                index: Mutex::default(),
+                reverts: Mutex::default(),
+            }
         }))
     }
     pub fn config(&self) -> Obj {
@@ -308,10 +405,15 @@ impl Conversation {
     }
     pub fn activity(&self, row: &mut Value) {
         let v = self.inner.lock().unwrap();
+        row["question_count"] = json!(self.question_count());
         if v.session.is_none() {
             row["since"] = json!(v.since);
             row["doing"] = v.doing.clone();
         }
+    }
+
+    pub fn question_count(&self) -> usize {
+        self.questions.snapshot().iter().map(|q| q["questions"].as_array().map_or(0, Vec::len)).sum()
     }
 
     pub fn starting(&self) -> Option<(f64, String)> {
@@ -358,7 +460,8 @@ impl Conversation {
             "account":account,"model_calls":count("model_calls"),"since":busy.then_some(v.since),
             "steer":self.shared.steerable(cfg),
             "commands":count("bash_calls"),"items":v.items,"undo_off":self.snaps.disabled(),
-            "queued":v.queued,"queued_messages":v.messages,"pending":v.pending});
+            "queued":v.queued,"queued_messages":v.messages,"pending":v.pending,
+            "questions":self.questions.snapshot(),"image_max_bytes":image_budget(cfg)});
         if let (Some(state), Value::Object(used)) = (state.as_object_mut(), v.context.json()) {
             state.extend(used);
         }
@@ -404,6 +507,50 @@ impl Conversation {
         self.emit(v, json!({"type":"external","history":history,"state":state,"done":was && !now}));
     }
 
+    /// The conversation as a page opens it, with its state, the reply being written and the number of the last event
+    /// in them. None when it kept changing meanwhile.
+    pub fn opening(&self, recent: bool) -> Result<Option<Value>> {
+        self.follow(&mut self.inner.lock().unwrap(), true);
+        // A reply can move from the live text to the journal while a page is being read. Retry that handoff, not
+        // every piece of text, and never hold the stream's lock during disk I/O.
+        for _ in 0..3 {
+            let size = journal_size(&self.dir);
+            let page = match recent {
+                true => self.index.lock().unwrap().page(&self.dir, None, false)?,
+                false => Some(json!({"history":crate::control::history(&self.dir)})),
+            };
+            let Some(mut page) = page else { return Ok(None) };
+            let (start, snap) = {
+                // The state belongs to this event number: an older one would miss what happened in between.
+                let v = self.inner.lock().unwrap();
+                page["said"] = json!(v.said);
+                page["said_turn"] = v.said_turn.clone();
+                page["seq"] = json!(v.seq);
+                let saved = saved_returns(&self.dir).unwrap_or_default();
+                page["returned"] = saved.values().chain(v.returns.values()).cloned().collect();
+                (v.reply_start, StateSnap::from_inner(&v))
+            };
+            if page["said"] != "" && reply_written(&self.dir, start, size)? {
+                page["said"] = json!("");
+            }
+            if size == journal_size(&self.dir) {
+                page["state"] = self.state_from_snap(&snap);
+                return Ok(Some(page));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn earlier(&self, before: &str, sent: bool) -> Result<Option<Value>> {
+        Ok(self.index.lock().unwrap().page(&self.dir, Some(before), sent)?)
+    }
+
+    /// See `take_return`.
+    pub fn received(&self, return_id: &str, messages: Option<&[String]>) -> Result<()> {
+        take_return(&mut self.inner.lock().unwrap().returns, return_id, messages);
+        Ok(change_returns(&self.dir, |saved| take_return(saved, return_id, messages))?)
+    }
+
     pub fn state(&self) -> Value {
         let snap = {
             let mut v = self.inner.lock().unwrap();
@@ -412,7 +559,15 @@ impl Conversation {
         };
         self.state_from_snap(&snap)
     }
-    fn emit(&self, v: &mut Inner, event: Value) {
+    fn emit(&self, v: &mut Inner, mut event: Value) {
+        if event["type"] == "returned" {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            event["return_id"] = json!(id);
+            let back = event.clone();
+            if change_returns(&self.dir, |saved| drop(saved.insert(id.clone(), back))).is_err() {
+                v.returns.insert(id, event.clone());
+            }
+        }
         v.remember(event);
         self.changed.notify_all();
     }
@@ -457,14 +612,7 @@ impl Conversation {
         closing: &AtomicBool,
         interval: Duration,
     ) -> io::Result<()> {
-        struct Watching<'a>(&'a AtomicUsize);
-        impl Drop for Watching<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        self.watchers.fetch_add(1, Ordering::AcqRel);
-        let _watch = Watching(&self.watchers);
+        let window = self.window();
         let mut heartbeat = Instant::now();
         let (snap, missed, mut seq) = {
             let mut v = self.inner.lock().unwrap();
@@ -472,7 +620,17 @@ impl Conversation {
             let missed = after.and_then(|n| v.replay(n));
             (StateSnap::from_inner(&v), missed, v.seq)
         };
-        let hello = json!({"type":"hello","state":self.state_from_snap(&snap),"resumed":missed.is_some(),"seq":seq});
+        let mut hello =
+            json!({"type":"hello","state":self.state_from_snap(&snap),"resumed":missed.is_some(),"seq":seq});
+        if after.is_some() && missed.is_none() {
+            // The gap is too long to replay. A page of the conversation takes its place, with what follows after it.
+            if let Ok(Some(mut page)) = self.opening(true) {
+                seq = page["seq"].as_u64().unwrap_or(seq);
+                hello["seq"] = json!(seq);
+                hello["state"] = page["state"].take();
+                hello["snapshot"] = page;
+            }
+        }
         let mut pending = Vec::with_capacity(1 + missed.as_ref().map_or(0, Vec::len));
         pending.push(format_sse_frame(seq, &hello));
         if let Some(m) = missed {
@@ -495,7 +653,8 @@ impl Conversation {
             let (mut v, timed) = self
                 .changed
                 .wait_timeout_while(v, Duration::from_millis(500), |v| {
-                    seq == v.seq && !self.closed.load(Ordering::Acquire)
+                    let asked = v.windows.get(&window.id).is_some_and(|checks| !checks.is_empty());
+                    seq == v.seq && !asked && !self.closed.load(Ordering::Acquire)
                 })
                 .unwrap();
             if timed.timed_out() {
@@ -507,6 +666,10 @@ impl Conversation {
                 break;
             }
             seq = v.seq;
+            for check in v.windows.get_mut(&window.id).map(std::mem::take).unwrap_or_default() {
+                let ask = pyjson::to_string(&json!({"type":"question_drafts","check":check}), pyjson::UNICODE);
+                pending.push(Arc::new(format!("data: {ask}\n\n")));
+            }
         }
         Ok(())
     }

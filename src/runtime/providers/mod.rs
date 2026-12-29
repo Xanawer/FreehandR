@@ -82,6 +82,10 @@ pub struct Request<'a> {
     pub request_ends: &'a mut Vec<usize>,
     /// openai-chat: a service that refused stream_options gets none for the rest of the session.
     pub no_stream_options: &'a mut bool,
+    /// A compaction summary, which must not start a clock of its own.
+    pub summary: bool,
+    /// Where a provider leaves the request to repeat while its tools run, to keep the prompt cache warm.
+    pub cache_wire: &'a mut Option<super::agent::CacheWire>,
 }
 
 /// What a provider needs from the agent while a call runs.
@@ -152,6 +156,28 @@ pub trait Provider: Send + Sync {
     fn pair_calls(&self, items: &mut Vec<Value>, text: &str) -> usize;
     fn strip_images(&self, items: &mut [Value]) -> usize;
     fn strip_reasoning(&self, items: &mut Vec<Value>) -> usize;
+    /// Drop reasoning items the API already removed from the request, except those with an ID in `keep`.
+    fn prune_transformations(&self, _items: &mut Vec<Value>, _entries: &[Value], _keep: &[String]) -> usize {
+        0
+    }
+    /// The context window to use, where the service measures its own.
+    fn window(&self, _cfg: &Map<String, Value>, _meta: &Map<String, Value>) -> Option<i64> {
+        None
+    }
+    /// Send a kept request again without output to refresh its prompt cache: the usage, or the error's status.
+    #[allow(clippy::too_many_arguments)]
+    fn keepalive(
+        &self,
+        _cfg: &Map<String, Value>,
+        _token: &str,
+        _kind: &str,
+        _url: &str,
+        _body: Map<String, Value>,
+        _timeout: Duration,
+        _stop: Arc<AtomicBool>,
+    ) -> Result<Value, Option<u16>> {
+        Err(None)
+    }
     /// One model call; the normalized response.
     fn send(
         &self,
@@ -211,12 +237,23 @@ pub fn api_key(env_name: &str) -> Option<String> {
     if env_name.is_empty() {
         return None;
     }
-    if let Ok(v) = std::env::var(env_name) {
-        if !v.is_empty() {
-            return Some(v);
+    let value = std::env::var(env_name).ok().filter(|v| !v.is_empty()).or_else(|| {
+        super::auth::Store::default().api_keys().get(env_name).and_then(Value::as_str).map(str::to_string)
+    })?;
+    Some(value.trim().to_string())
+}
+
+/// The key for a request. HTTP header errors can include the entire value: a malformed one is refused before it gets
+/// to the transport. Only the selected key is checked, not unrelated settings.
+pub fn request_key(env_name: &str) -> Result<Option<String>, super::auth::AuthError> {
+    match api_key(env_name) {
+        Some(k) if k.is_empty() || !k.bytes().all(|b| (0x20..0x7f).contains(&b)) => {
+            Err(super::auth::AuthError::NeedLogin(format!(
+                "Invalid API key for {env_name}; check the value for unexpected characters."
+            )))
         }
+        key => Ok(key),
     }
-    super::auth::Store::default().api_keys().get(env_name).and_then(Value::as_str).map(str::to_string)
 }
 
 /// The name a request carries for `model`. `accounts` (config "accounts") maps a gateway prefix to one account

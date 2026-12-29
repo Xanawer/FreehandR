@@ -5,6 +5,7 @@
 //! removed from its own context. A running turn is added event by event from the agent's observer. Nothing here
 //! draws: the window (src/gui) shows a `Conversation`, and the tests check it without a window.
 
+use crate::questions;
 use crate::render::{compaction_note, edit_note, viewed_note};
 use crate::session;
 use crate::util::truthy;
@@ -120,6 +121,25 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// The questions the model asked, then what the person answered, each as one line of the work.
+fn asked(args: &Value) -> Vec<Step> {
+    let titles = args["questions"].as_array().into_iter().flatten().map(|q| s(q, "title"));
+    titles.map(|t| Step::Event { text: format!("Asked: {t}"), warn: false }).collect()
+}
+
+fn answered(data: &Value, result: &str) -> Vec<Step> {
+    let event = |text| Step::Event { text, warn: false };
+    let known = data["answers"].as_array().cloned().unwrap_or_else(|| questions::answered(result));
+    if !known.is_empty() {
+        return known.iter().map(|a| event(format!("{} → {}", s(a, "question"), s(a, "answer")))).collect();
+    }
+    match questions::receipt(result) {
+        ("Skipped", _) => vec![event("You skipped the questions".into())],
+        _ if data["status"] == "Skipped" => vec![event("You skipped the questions".into())],
+        _ => vec![],
+    }
+}
+
 fn edit_text(ev: &Value, before: &str, after: &str) -> String {
     if let Some(v) = ev.get("viewed").and_then(Value::as_array).filter(|v| !v.is_empty()) {
         return format!("The model viewed {}", viewed_note(v));
@@ -178,7 +198,11 @@ impl Conversation {
                             c.pictures.insert(c.entries.len(), paths);
                         }
                     }
-                    let text = if shared { s(&ev, "text").to_string() } else { session::user_text(s(&ev, "text")) };
+                    let text = if shared {
+                        s(&ev, "text").to_string()
+                    } else {
+                        questions::said(&session::user_text(s(&ev, "text"))).to_string()
+                    };
                     c.entries.push(Entry::User { text, queued: truthy(ev.get("queued")), shared });
                     turn_start = Some(ts);
                 }
@@ -190,6 +214,13 @@ impl Conversation {
                     c.end_work(ts);
                     c.entries.push(Entry::Reply(s(&ev, "text").to_string()));
                     turn_start = Some(ts);
+                }
+                "tool_result" if ev["tool"] == questions::TOOL => {
+                    c.work(turn_start.take().unwrap_or(ts)).steps.extend(answered(&Value::Null, s(&ev, "result")));
+                }
+                "tool_call" if ev["tool"] == questions::TOOL => {
+                    let args: Value = serde_json::from_str(s(&ev, "args")).unwrap_or(Value::Null);
+                    c.work(turn_start.take().unwrap_or(ts)).steps.extend(asked(&args));
                 }
                 "tool_call" => {
                     let args: Value = serde_json::from_str(s(&ev, "args")).unwrap_or(Value::Null);
@@ -298,7 +329,7 @@ impl Conversation {
     /// The person sent a message; the turn starts.
     pub fn sent(&mut self, text: &str, queued: bool) {
         self.end_work(crate::util::now());
-        self.entries.push(Entry::User { text: text.to_string(), queued, shared: false });
+        self.entries.push(Entry::User { text: questions::said(text).to_string(), queued, shared: false });
         self.streamed = false;
     }
 
@@ -344,6 +375,14 @@ impl Conversation {
                     _ => {}
                 }
             }
+            "tool_start" if data["name"] == questions::TOOL => {
+                self.end_thought(now);
+                self.replying = false;
+                self.work(now).steps.extend(asked(&data["args"]));
+            }
+            "tool_end" if data["name"] == questions::TOOL => {
+                self.work(now).steps.extend(answered(data, s(data, "result")));
+            }
             "tool_start" => {
                 self.end_thought(now);
                 self.replying = false;
@@ -386,7 +425,8 @@ impl Conversation {
             }
             "delivered" => {
                 self.end_work(now);
-                self.entries.push(Entry::User { text: s(data, "text").to_string(), queued: true, shared: false });
+                let text = questions::said(s(data, "text")).to_string();
+                self.entries.push(Entry::User { text, queued: true, shared: false });
             }
             _ => {}
         }

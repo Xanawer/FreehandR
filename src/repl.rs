@@ -14,6 +14,7 @@ mod setup;
 use crate::cli::{watch_interrupts, Cli};
 use crate::inputs::{image_limit, store_image, Message};
 use crate::meter;
+use crate::questions;
 use crate::render::{self, Renderer};
 use crate::runtime::agent::{Agent, Shared, TurnError};
 use crate::session;
@@ -47,6 +48,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("/login", "sign in with ChatGPT, Codex, Claude or Copilot, or save an API key"),
     ("/logout", "remove a sign-in or a saved API key"),
     ("/mcp", "your MCP servers and their tools"),
+    ("/add-dir", "add a folder whose files @ completes in this project"),
+    ("/remove-dir", "take an added folder off @ completion"),
     ("/skills", "the skills a new session here is told about"),
     ("/theme", "dark or light colours, or auto (the terminal's)"),
     ("/vim", "vim keys in the input, or back to the usual ones"),
@@ -223,7 +226,25 @@ pub struct Repl {
     queued: Arc<Mutex<Queue>>,
     /// The context-edit stage, which the screen plays.
     stage: Arc<Staging>,
+    /// The model's questions in this session.
+    questions: Asked,
 }
+
+/// Where an answer that the model did not wait for goes: the screen sends it as the person's next message.
+#[derive(Default)]
+struct Outbox(Mutex<Vec<String>>);
+
+impl questions::Host for Outbox {
+    /// The screen looks at the questions each time it draws.
+    fn changed(&self) {}
+
+    fn send(&self, text: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(text.into());
+        Ok(())
+    }
+}
+
+type Asked = Arc<questions::Questions<Outbox>>;
 
 /// Messages typed while the model works, under one lock with whether a turn takes them (Python's `Session.queued`
 /// and `queue_lock`).
@@ -526,7 +547,49 @@ impl Repl {
             hidden_steps: 0,
             seen: Default::default(),
             overrides: Map::new(),
+            questions: Arc::new(questions::Questions::new(Outbox::default())),
         })
+    }
+
+    /// Only the full screen can collect answers, so only there may the model ask.
+    fn on_screen(&mut self, log: Arc<tui::ScreenLog>) {
+        self.log = Some(log);
+        self.agent.set_user_input(self.questions.clone());
+        if self.fresh && self.trusted() {
+            Snapshots::warm(&self.workdir());
+        }
+    }
+
+    /// What the status-line command gets: what the session already knows about itself.
+    fn facts(&self) -> (Value, PathBuf) {
+        facts(&self.agent.cfg, &self.agent.meta, &self.dir, &self.cwd)
+    }
+
+    fn project(&self) -> Option<PathBuf> {
+        session::info(&self.dir).and_then(|i| i.project()).map(PathBuf::from)
+    }
+
+    /// /add-dir and /remove-dir: the folders whose files @ completes, beside the project's own.
+    fn additional_directory(&self, arg: &str, remove: bool) {
+        let Some(project) = self.project() else {
+            return self.report("Open a project to manage additional folders.", "dim");
+        };
+        let listed = |paths: &[PathBuf]| {
+            if paths.is_empty() {
+                return "No additional folders.".to_string();
+            }
+            let rows: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+            format!("Additional folders for @ completion:\n{}", rows.join("\n"))
+        };
+        if arg.is_empty() {
+            let now = session::additional_directories(&project, &session::load_settings());
+            let usage = if remove { "/remove-dir FOLDER takes one off" } else { "/add-dir FOLDER adds one" };
+            return self.report(&format!("{}\n{usage}", listed(&now)), "dim");
+        }
+        match session::set_additional_directory(&project, &self.cwd, arg, remove) {
+            Ok(paths) => self.report(&listed(&paths), "dim"),
+            Err(e) => self.report(&e, "err"),
+        }
     }
 
     fn say(&self, text: &str) {
@@ -535,6 +598,7 @@ impl Repl {
 
     fn input(&self) -> tui::Input {
         let mut input = tui::Input::project(&self.cwd, HELP, image_limit(&self.agent.cfg));
+        input.add_roots(session::file_search_roots(&self.cwd, self.project().as_deref()));
         let settings = session::load_settings();
         input.set_vim(settings.get("editor_mode").and_then(Value::as_str) == Some("vim"));
         input.bar_kind = settings
@@ -666,6 +730,7 @@ impl Repl {
                 self.send_message(&message, true);
             }
         }
+        crate::hooks::session_end(&self.dir, &self.cwd);
         self.renderer.lock().unwrap().notice("Session saved · freehand -c resumes it here", "dim");
         0
     }
@@ -776,6 +841,10 @@ impl Repl {
                 seen = Some(follow::Seen::all(&agent.h));
             },
         );
+        self.questions.finish_turn(result.as_ref().is_ok_and(|(s, _)| matches!(s.as_str(), "replied" | "done")));
+        if matches!(result, Err(TurnError::Cancelled)) {
+            self.questions.clear();
+        }
         if let Some(seen) = seen {
             self.seen = if missed { follow::Seen::stale() } else { seen };
         }
@@ -938,6 +1007,7 @@ impl Repl {
                 }
             }
             "/mcp" => self.mcp(arg),
+            "/add-dir" | "/remove-dir" => self.additional_directory(arg, name == "/remove-dir"),
             "/skills" => self.renderer.lock().unwrap().skills(&self.cwd, self.trusted()),
             _ => unknown(&mut self.renderer.lock().unwrap(), name),
         }
@@ -970,6 +1040,17 @@ impl Repl {
         };
         self.report(note, "dim");
     }
+}
+
+fn facts(cfg: &Map<String, Value>, meta: &Map<String, Value>, dir: &Path, cwd: &Path) -> (Value, PathBuf) {
+    let m = |k: &str| meta.get(k).cloned().unwrap_or(json!(0));
+    let elapsed = meta.get("t0").and_then(Value::as_f64).map(|t| (crate::util::now() - t).max(0.0));
+    let payload = json!({"session":dir.file_name().unwrap_or_default().to_string_lossy(),"cwd":cwd,
+        "model":cfg.get("model"),"provider":cfg.get("provider"),"effort":cfg.get("reasoning_effort"),
+        "last_context_tokens":m("last_context_tokens"),"context_window":cfg.get("context_window"),
+        "input_tokens":m("input_tokens"),"output_tokens":m("output_tokens"),"cost_usd":m("cost_usd"),
+        "elapsed_s":elapsed.map(|t| crate::util::round(t, 1)),"status":meta.get("status")});
+    (payload, cwd.into())
 }
 
 fn vim(input: &mut tui::Input, renderer: &Mutex<Renderer>, arg: &str) {
@@ -1076,7 +1157,8 @@ fn unknown(r: &mut Renderer, name: &str) {
 
 fn expand_message(cwd: &Path, trusted: bool, line: &str) -> Option<String> {
     if !is_command(line) {
-        return None;
+        // Skills named in the middle of a message. A leading space sends a command's name as text.
+        return (!line.trim_start().starts_with('/')).then(|| crate::usercommands::expand(cwd, line, trusted))?;
     }
     let name = line.split_whitespace().next().unwrap_or("");
     if HELP.iter().any(|(key, _)| *key == canonical(name)) {
@@ -1167,6 +1249,7 @@ struct Snapshot {
     dir: PathBuf,
     snapshots: Snapshots,
     trusted: bool,
+    questions: Asked,
 }
 
 /// A turn under way: where it ends, its agent's cancel flag and inbox, and the session as it started.
@@ -1195,6 +1278,7 @@ struct Live {
     stage: Arc<Staging>,
     input: tui::Input,
     turn: Option<Running>,
+    status: crate::hooks::StatusLine,
 }
 
 impl Live {
@@ -1203,7 +1287,7 @@ impl Live {
         let mut r = Renderer::screen(log.clone());
         r.thinking = thinking_setting();
         *repl.renderer.lock().unwrap() = r;
-        repl.log = Some(log.clone());
+        repl.on_screen(log.clone());
         let mut screen = match tui::FullScreen::enter() {
             Ok(s) => s,
             Err(e) => {
@@ -1234,7 +1318,10 @@ impl Live {
             repl: Some(repl),
             input,
             turn: None,
+            status: Default::default(),
         };
+        live.status.trigger();
+        session::sync_catalog_later();
         if let Err(e) = live.keys(&mut screen, first) {
             live.renderer.lock().unwrap().error(&e.to_string());
         }
@@ -1266,6 +1353,8 @@ impl Live {
             let now = Instant::now();
             self.input.busy = self.turn.is_some();
             self.queued.lock().unwrap().sync_visible(&mut self.input.queued);
+            self.sync_questions();
+            self.sync_status();
             let (width, height) = screen.size();
             self.log.reflow(width);
             self.input.height = height;
@@ -1305,6 +1394,12 @@ impl Live {
                     self.input.flash(msg, Duration::from_secs(4), Instant::now());
                     continue;
                 }
+            }
+            if let Some(outcome) = self.input.answer_key(&key, Instant::now()) {
+                if let tui::Outcome::Answer(id, answers) = outcome {
+                    self.answer(&id, answers);
+                }
+                continue;
             }
             if self.input.navigate(&key, &self.log, Instant::now()) {
                 continue;
@@ -1357,6 +1452,46 @@ impl Live {
                     }
                 }
                 tui::Outcome::TakeBack => self.take_back(),
+                tui::Outcome::Answer(..) => {}
+            }
+        }
+    }
+
+    fn questions(&self) -> Option<&Asked> {
+        self.repl.as_ref().map(|r| &r.questions).or_else(|| self.turn.as_ref().map(|t| &t.was.questions))
+    }
+
+    fn sync_questions(&mut self) {
+        let Some(questions) = self.questions().cloned() else { return };
+        self.input.sync_asks(questions.snapshot());
+        if let Some((id, drafted)) = self.input.answer_draft() {
+            questions.draft(id, drafted);
+        }
+    }
+
+    fn sync_status(&mut self) {
+        let (repl, turn) = (&self.repl, &self.turn);
+        self.status.tick(turn.is_none(), || match (repl, turn) {
+            (Some(r), _) => r.facts(),
+            (_, Some(t)) => facts(&t.was.cfg, &t.was.meta, &t.was.dir, &t.was.cwd),
+            _ => (Value::Null, PathBuf::from(".")),
+        });
+        self.input.status_line = self.status.line();
+    }
+
+    /// Give the model its answers: to the call that waits for them, or as the person's message. An answer is plain
+    /// text, not a slash command, a shell command or a file mention.
+    fn answer(&mut self, id: &str, answers: Option<Vec<String>>) {
+        let Some(questions) = self.questions().cloned() else { return };
+        if let Err(e) = questions.answer(id, answers) {
+            self.input.flash(&e, Duration::from_secs(4), Instant::now());
+        }
+        for text in std::mem::take(&mut *questions.host.0.lock().unwrap()) {
+            let message = Message::plain(&text);
+            if self.repl.is_some() {
+                self.start(message);
+            } else {
+                self.queue(message);
             }
         }
     }
@@ -1501,9 +1636,10 @@ impl Live {
                 Some(repl) => {
                     let before = repl.dir.clone();
                     let flow = repl.command(text);
-                    if repl.dir != before {
+                    if repl.dir != before || matches!(name, "/add-dir" | "/remove-dir") {
                         self.input = repl.input();
                     }
+                    self.status.trigger();
                     flow
                 }
                 None => self.command_meanwhile(text),
@@ -1609,6 +1745,7 @@ impl Live {
             dir: repl.dir.clone(),
             snapshots: repl.snapshots.clone(),
             trusted: repl.trusted(),
+            questions: repl.questions.clone(),
         };
         self.queued.lock().unwrap().open = true;
         {
@@ -1663,6 +1800,12 @@ impl Live {
         }
         drop(q);
         match back {
+            // An answer is not a message to edit: its questions are open again, as they were answered.
+            Some(text) if t.was.questions.reopen(&text) => {
+                let id = text.strip_prefix("Reply to ").and_then(|t| t.split(':').next()).map(str::to_string);
+                self.input.sync_asks(t.was.questions.snapshot());
+                self.input.open_card(id.as_deref());
+            }
             Some(text) => self.input.put(&text),
             None => self.input.flash("The model has read it already", tui::READ_ALREADY_FOR, Instant::now()),
         }
@@ -1688,6 +1831,7 @@ impl Live {
         self.input.queued.clear();
         self.input.activity.clear();
         self.repl = Some(ended.repl);
+        self.status.trigger();
         if !ended.unsent.is_empty() {
             self.input.give_back(&ended.unsent.join("\n\n"));
         }
@@ -1712,6 +1856,9 @@ impl Live {
         let goodbye = goodbye
             .or_else(|| self.repl.as_ref().map(|r| render::goodbye_text(&r.agent.meta, &r.name())))
             .unwrap_or_default();
+        if let Some(r) = &self.repl {
+            crate::hooks::session_end(&r.dir, &r.cwd);
+        }
         drop(screen);
         let mut out = std::io::stdout();
         let _ = out.write_all(self.log.scrollback(tui::SCROLLBACK_LINES).as_bytes());
@@ -1773,6 +1920,7 @@ mod tests {
             repl: None,
             input: tui::Input::new(vec![]),
             turn: None,
+            status: Default::default(),
         };
         live.input.busy = true;
         live.input.queued.push("previously queued".into());

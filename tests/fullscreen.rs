@@ -87,6 +87,7 @@ impl Pty {
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("HOME", &home)
             .env("FREEHAND_HOME", &freehand_home)
+            .env("FREEHAND_CATALOG_SYNC", "off")
             .env("SSH_TTY", "test")
             .env("TERM", "xterm-256color")
             .env("LANG", "en_US.UTF-8")
@@ -765,7 +766,8 @@ fn queued_pastes_can_be_taken_back_and_images_wait_for_their_own_turn() {
     pty.wait_for("Worked for", 2);
     assert_eq!(last_user_text(&fake.requests.lock().unwrap()[1]), format!("{body} question again"));
     pty.send("\r");
-    pty.wait_for("Worked for", 3);
+    // A redraw repeats lines, so the screen alone does not say that the last turn has run.
+    wait_until(|| fake.requests.lock().unwrap().len() == 3, "the third request", &pty);
     let requests = fake.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests[2].body["input"].to_string().contains("data:image/png;base64,"));
@@ -1768,4 +1770,31 @@ fn a_terminal_opened_while_another_window_works_shows_the_finished_turn_once() {
     std::thread::sleep(Duration::from_millis(2500));
     let shown = quit_and_read(&mut pty);
     assert_once_in_order(&shown, &["› from terminal", "terminal reply", "› from browser", "browser reply"]);
+}
+
+#[test]
+fn a_question_is_answered_above_the_input_and_the_status_line_stays_with_the_person() {
+    let questions = json!([{"title": "Which colour?", "options": ["Red", "Blue"]}, {"title": "What size?"}]);
+    let fake =
+        serve(vec![responses_ask("q1", json!({"wait": true, "questions": questions})), responses_text("Noted.")]);
+    let status = json!({"status_line": {"command": "cat >/dev/null; echo my status"}});
+    let mut pty = Pty::start_config(&fake.base, false, &[], status);
+    pty.wait_for("for shortcuts", 1);
+    pty.wait_for("my status", 1);
+    pty.send("choose for me\r");
+    pty.wait_for("Which colour?", 1);
+    pty.wait_for("F2 to answer", 1);
+    pty.send("\x1bOQ"); // F2
+    pty.wait_for("esc returns to your message", 1);
+    pty.send("\x1b[B\x1b[B\r"); // the second choice, then on to the next question
+    pty.wait_for("What size?", 1);
+    pty.send("Large\r");
+    pty.wait_for("Noted.", 1);
+    let reqs = fake.requests.lock().unwrap();
+    let sent = reqs[1].body["input"].to_string();
+    assert!(sent.contains("Blue") && sent.contains("Large") && !sent.contains("my status"), "{sent}");
+    drop(reqs);
+    pty.wait_input("Noted.", "Ask anything");
+    let shown = quit_and_read(&mut pty);
+    assert_once_in_order(&shown, &["Asked 2 questions", "Which colour?", "Blue", "What size?", "Large", "Noted."]);
 }

@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `67a968330f376e5b3791e2778caf27cd908c5781` (2026-12-11, version 0.1.5) |
+| Ported from commit | `7c4062ad8fdabfbacd193c93e787636c29373d66` (2026-12-28, version 0.2.1) |
 
 The `main` branch holds the Rust port, including the shared web assets, optional desktop shell and
 Python adapters for the Copilot SDK and Harbor. Use `Upstream` to read the original and compare changes.
@@ -20,8 +20,8 @@ the bundled page, keep these changes and run the [mobile layout checks](docs/des
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 67a9683..Upstream -- src/freehand desktop`
-3. `git diff 67a9683 Upstream -- src/freehand/runtime`
+2. `git log --oneline 7c4062a..Upstream -- src/freehand desktop`
+3. `git diff 7c4062a Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -32,12 +32,13 @@ To read a Python file without a checkout: `git show Upstream:src/freehand/runtim
 Both programs use the same files. A session that one program writes, the other can list, resume, export and
 trace. Both read the same sign-in and settings in `$FREEHAND_HOME` (default `~/.freehand`).
 
-Persistent effort is a FreehandR extension based on [Codex 0.177.3](https://github.com/openai/codex/tree/rust-v0.177.3/codex-rs).
+Persistent effort has two forms. Where `supports_persistent` is true upstream (GPT-6.3 Astra with an API key at
+OpenAI's own address), the request, the clock tool and the deadline are upstream's. Everywhere else it is a FreehandR extension based on [Codex 0.177.3](https://github.com/openai/codex/tree/rust-v0.177.3/codex-rs).
 The session saves `reasoning_effort` as `persistent`. The Responses request uses `disabled`, following
 [Codex's effort mapping](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/protocol/src/openai_models/reasoning_effort.rs).
 [FreehandR's runtime](src/runtime/persistent.rs) supplies the guidance, UTC clock and renewable deadline in
 the request and trace. The saved prompt and editable transcript stay unchanged. Choose a standard effort
-before continuing a Persistent session in Python Freehand 0.1.5.
+before continuing such a session in Python Freehand.
 
 The JSON files are byte-identical to Python's `json.dumps`. [src/pyjson.rs](src/pyjson.rs) does this:
 
@@ -112,6 +113,21 @@ Earlier interoperability checks on 2026-12-07 confirmed that Python could list, 
 Rust-created session. Its `transcript.json`, `meta.json`, `session.json` and `config.json` survived a Python
 JSON round trip byte for byte. The transcript hash matched, and both programs rebuilt both requests.
 
+### Verification on 2026-12-29
+
+These checks used Rust 1.100.1, macOS on Apple Silicon and Python Freehand 0.2.1 at the commit above. Local test
+servers simulated the providers. No live provider, sign-in or billing was tested.
+
+- The debug build passed 794 tests, and the build without the native window 717, and Clippy reported no warnings.
+- All 1,214 provider cases, 53 service setup cases and 32 model-list cases matched. The prompt, the tool
+  definitions, the question tool and the default configuration matched.
+- Session handoff passed in both directions for all three providers, with the Markdown export and the HTML export
+  apart from syntax colors.
+- The bundled page was driven in headless Chromium against a fake model: questions, Try again, file changes, paged
+  history, the model picker, the Git panel, settings and a phone-sized window.
+- The 121 terminal captures all differ, at least in the FreehandR name. The larger differences that were inspected
+  come from FreehandR’s own services, commands and mouse mode.
+
 ### Verification on 2026-12-13
 
 These checks used Rust 1.100.1 and the Python reference above. Local test servers simulated the providers.
@@ -156,6 +172,10 @@ Live account sign-in, subscription limits and billing remain untested.
 | `src/freehand/hooks.py`, `usercommands.py` | [lifecycle hooks](src/hooks.rs), [slash commands](src/usercommands.rs) |
 | `src/freehand/acp.py`, `acp_mcp.py`, `control.py` | [ACP](src/acp.rs), [frames](src/acp/wire.rs), [content and replay](src/acp/content.rs), [private connections](src/acp/broker.rs), [sessions](src/control.rs), [events](src/control/events.rs) |
 | `src/freehand/mcp.py` | [client and results](src/mcp.rs), [stdio and HTTP](src/mcp/transport.rs), [persistent proxy](src/mcp/proxy.rs), [commands](src/mcp/command.rs), [terminal](src/repl/mcp.rs) |
+| `src/freehand/mcp_oauth.py` | [sign-in to MCP servers](src/mcp/oauth.rs) |
+| `src/freehand/questions.py` | [questions](src/questions.rs), [terminal card](src/tui/ask.rs), [page](src/web/live/ask.rs), [native form](src/chat/ask.rs) |
+| `src/freehand/runtime/imagefiles.py` | [image snapshots](src/runtime/imagefiles.rs) |
+| `HistoryIndex` in `src/freehand/control.py` | [paged history](src/control/history.rs) |
 | `src/freehand/suggestions.py`, `session.auto_title` | [isolated model calls](src/background.rs), [shared per-turn cache](src/background/suggestion.rs), [browser delivery](src/web/live/suggestions.rs) and [native suggestions](src/chat/suggestion.rs) |
 | `src/freehand/session.py`, `connections.py` | [sessions and profiles](src/session.rs), [connection routes](src/web/workbench/connections.rs) |
 | `src/freehand/export.py` (timeline and HTML), `ui.py` (replay and recovery) | [timeline](src/export.rs), [HTML](src/export/html.rs), [styles](assets/export.css), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
@@ -188,6 +208,10 @@ Live account sign-in, subscription limits and billing remain untested.
 | The agent loop: one `bash` tool, status line, harness notes, `transcript.json` edits, repair of unanswered calls, cancel | ported |
 | Providers: OpenAI Responses, Chat Completions (OpenRouter, DeepSeek, Kimi, Qwen, GLM, …), Anthropic Messages | ported, HTTP + SSE |
 | Responses over WebSocket | Interactive OpenAI GPT-6 and later by default. `mid_turn_steering` can opt a session in or out. Accepted messages stay queued until a continuation carries them. Tool calls and images preserve queue order. A refused upgrade or exhausted stream retry budget switches to HTTP for the session. Headless runs use HTTP. |
+| `request_user_input`, the model's questions to the person | ported for the terminal, the browser and the native app. ACP and headless runs do not offer it, as upstream. |
+| Try again after a failed request | ported for the browser. The terminal has no such action upstream either. |
+| Prompt cache refresh during long commands, resumable turns, rollback of rejected edits and summaries, local images kept as snapshots | ported |
+| Fixed instructions as the first message for GPT-6.3 Astra at OpenAI, so the prompt cache covers them | ported. A Codex sign-in keeps the usual layout, because it uses another endpoint. |
 | Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
 | Model capabilities, reasoning effort per service, saved model lists, `models --sync` | ported, with the upstream catalog bundled for offline use |
@@ -264,14 +288,36 @@ messages to the draft on Stop. After a normal reply, remaining messages start th
 regular command output files so replay survives moving the original to trash. HTML export escapes literal
 HTML and omits images reached through symbolic links or viewed outside the project.
 
+## Not ported from 0.1.6 to 0.2.1
+
+- **Windows.** `osutil.py`, `winpty.py`, `safepath.py`'s junction checks, `install.ps1`, the Windows parts of the
+  desktop shell and `docs/windows.md`. FreehandR builds for macOS and Linux.
+- **Automatic updates.** `managed.py`, `pip_updates.py`, `updates.py`, `tool_updates.py`, `freehand update --rollback`
+  and the desktop's `background-updates.js`. They install Microsoft's Python releases.
+- **The search index** (`session_search.py`). Search reads the journals directly.
+- **Resizing large images in the terminal** (`attachments.py`). The browser resizes them before sending. The terminal
+  and the native app refuse an image over the limit and say so.
+- **Prices beside the names in the terminal's model picker**, and its tabs per connection. The models of other
+  connections are listed below the session's own.
+- **Completion of a skill's name in the middle of a message.** A skill named there is still used.
+- **The daily check for a newer release** in the terminal, for the same reason as automatic updates.
+- **Syntax colors in exported HTML.** Code blocks keep their language label.
+
 ## Known differences
+
+- **Fixes that Python 0.2.1 does not have.** Undo leaves what the person did to files while a question
+  waited: `snapshots.json` gets a `pauses` list for such a turn, which Python ignores. A damaged transcript keeps the
+  message sent after an edit. A failed request that another window went past is not sent again. Unsent messages stay in
+  `.state/returns.json` until a draft with them is saved. A push or pull
+  request is confirmed with its branch, destination and address, and refused if one of them changes. A branch that
+  follows the base branch cannot be pushed into it for a pull request.
 
 1. Vim input covers insert and normal modes, counts, named registers, word and line operations and undo.
    Some prompt_toolkit bindings differ. Rust also reports a panic and its location after leaving the screen.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).
-3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.1.5-r1 (Rust)`
-   (see [AGENTS.md](AGENTS.md)). `meta.json` keeps `"version": "0.1.5"`, as in Python.
+3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.2.1-r1 (Rust)`
+   (see [AGENTS.md](AGENTS.md)). `meta.json` keeps `"version": "0.2.1"`, as in Python.
 4. The renderer removes the 8-bit terminal controls (U+0080 to U+009F) too; the Python `ui.clean` removes only the
    7-bit ones.
 5. A message stopped before the session takes it (the first of a turn, or queued ones that were to start the next

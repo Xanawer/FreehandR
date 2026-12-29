@@ -3,6 +3,7 @@
 
 use super::{chat::Chat, data_url, plain, Provider, ANTHROPIC, CHAT, RESPONSES};
 use crate::pyjson;
+use crate::runtime::imagefiles::PREFIX;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -65,6 +66,10 @@ fn anthropic_parts(content: &Value) -> Vec<Value> {
                             Some(Value::String(u)) => u.clone(),
                             _ => String::new(),
                         };
+                        if url.starts_with(PREFIX) {
+                            out.push(json!({"type": "image", "source": {"type": "url", "url": url}}));
+                            continue;
+                        }
                         out.push(match data_url(&url) {
                             Some((m, d)) => {
                                 json!({"type": "image", "source": {"type": "base64", "media_type": m, "data": d}})
@@ -153,6 +158,11 @@ fn responses_parts(blocks: &[Value]) -> Vec<Value> {
             }
             "image" => {
                 let src = b.get("source").cloned().unwrap_or(json!({}));
+                let url = src.get("url").and_then(Value::as_str).filter(|u| u.starts_with(PREFIX));
+                if let (Some("url"), Some(url)) = (src.get("type").and_then(Value::as_str), url) {
+                    out.push(json!({"type": "input_image", "image_url": url}));
+                    continue;
+                }
                 out.push(if src.get("type").and_then(Value::as_str) == Some("base64") {
                     let media = src
                         .get("media_type")

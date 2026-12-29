@@ -33,6 +33,8 @@ pub struct FileIndex {
     loaded: Option<Instant>,
     entries: Vec<Entry>,
     refreshing: Option<mpsc::Receiver<Vec<Entry>>>,
+    /// Folders the person added. Their files go by their whole path.
+    more: Vec<FileIndex>,
 }
 
 fn generated(path: &str) -> bool {
@@ -46,7 +48,11 @@ fn generated(path: &str) -> bool {
 
 impl FileIndex {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.to_owned(), loaded: None, entries: Vec::new(), refreshing: None }
+        Self { root: root.to_owned(), loaded: None, entries: Vec::new(), refreshing: None, more: vec![] }
+    }
+
+    pub fn add_roots(&mut self, roots: impl Iterator<Item = PathBuf>) {
+        self.more.extend(roots.map(|root| Self::new(&root)));
     }
 
     pub(crate) fn scan(&self) -> Vec<String> {
@@ -185,7 +191,16 @@ impl FileIndex {
             scored.truncate(30);
         }
         scored.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
-        scored.into_iter().map(|(_, _, p, is_dir)| (p.to_owned(), if is_dir { "folder" } else { "" }.into())).collect()
+        let detail = |is_dir| if is_dir { "folder" } else { "" }.to_string();
+        let mut found: Vec<_> = scored.into_iter().map(|(_, _, p, is_dir)| (p.to_owned(), detail(is_dir))).collect();
+        for folder in &mut self.more {
+            let base = format!("{}/", folder.root.display());
+            let short = folder.root.file_name().map(|n| format!("{}/", n.to_string_lossy())).unwrap_or_default();
+            let asked = query.strip_prefix(&base).or_else(|| query.strip_prefix(&short)).unwrap_or(query).to_string();
+            found.extend(folder.matches(&asked).into_iter().map(|(p, detail)| (base.clone() + &p, detail)));
+        }
+        found.truncate(30);
+        found
     }
 }
 

@@ -20,6 +20,7 @@ pub(crate) struct Timeline {
 }
 impl Timeline {
     pub fn read(dir: &Path) -> Self {
+        snapshots::settle(&dir.join("snapshots.json"));
         let shown =
             export::active_messages(dir).into_iter().filter(|e| e["type"] == "user" && e["queued"] != true).collect();
         Self { shown, records: snapshots::entries(&dir.join("messages.json")) }
@@ -66,11 +67,15 @@ impl Timeline {
     ) -> std::io::Result<()> {
         let names = control::listing(changes);
         if let Some(cut) = cut {
-            let removed = agent.items.split_off(cut);
+            let before = agent.items.clone();
+            agent.cut_items(cut);
             if let Err(e) = agent.save_transcript(true) {
-                agent.items.extend(removed);
+                agent.items = before;
                 return Err(e);
             }
+            // What failed is taken back with the rest: there is nothing to try again.
+            agent.meta.insert("status".into(), json!("idle"));
+            agent.meta.insert("finish_summary".into(), Value::Null);
             agent.journal("rewind", json!({"users":n}));
             agent.save_meta();
             agent.context_est = None;

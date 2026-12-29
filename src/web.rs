@@ -220,6 +220,8 @@ impl Hub {
         }
     }
     fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        // A service stays up for days, so opening a page asks again (see `overview`).
+        crate::session::sync_catalog_later();
         listener.set_nonblocking(true)?;
         let idle = self.idle;
         let mut sweep = Instant::now();
