@@ -36,13 +36,18 @@ pub(crate) fn native(cfg: &Obj) -> bool {
 
 pub(crate) fn supports_native(cfg: &Obj) -> bool {
     let text = |k: &str| cfg.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-    let (base, _) = providers::defaults(providers::RESPONSES);
     text("provider").unwrap_or(providers::RESPONSES) == providers::RESPONSES
         && text("model").is_some_and(|m| HOSTED.contains(&m))
-        && !truthy(cfg.get("gateway"))
-        && text("api_base").unwrap_or(base).trim_end_matches('/') == base
+        && at_openai(cfg)
         && matches!(text("auth").unwrap_or("auto"), "auto" | "api_key")
         && !plan_signs(cfg)
+}
+
+/// Whether a Responses request goes to OpenAI's own address, not through a gateway.
+pub(super) fn at_openai(cfg: &Obj) -> bool {
+    let (base, _) = providers::defaults(providers::RESPONSES);
+    let at = cfg.get("api_base").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(base);
+    !truthy(cfg.get("gateway")) && at.trim_end_matches('/') == base
 }
 
 fn selected(cfg: &Obj) -> bool {

@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `0ef47a98cd0b1b3f24fe3583888bc13e0ad00c26` (2026-12-28, version 0.2.1) |
+| Ported from commit | `7c4062ad8fdabfbacd193c93e787636c29373d66` (2026-12-28, version 0.2.1) |
 
 The `main` branch holds the Rust port, including the shared web assets, optional desktop shell and
 Python adapters for the Copilot SDK and Harbor. Use `Upstream` to read the original and compare changes.
@@ -20,8 +20,8 @@ the bundled page, keep these changes and run the [mobile layout checks](docs/des
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 0ef47a9..Upstream -- src/freehand desktop`
-3. `git diff 0ef47a9 Upstream -- src/freehand/runtime`
+2. `git log --oneline 7c4062a..Upstream -- src/freehand desktop`
+3. `git diff 7c4062a Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -118,8 +118,8 @@ JSON round trip byte for byte. The transcript hash matched, and both programs re
 These checks used Rust 1.100.1, macOS on Apple Silicon and Python Freehand 0.2.1 at the commit above. Local test
 servers simulated the providers. No live provider, sign-in or billing was tested.
 
-- The debug build passed 777 tests, and Clippy reported no warnings.
-- All 1,198 provider cases, 53 service setup cases and 32 model-list cases matched. The prompt, the tool
+- The debug build passed 778 tests, and the build without the native window 702, and Clippy reported no warnings.
+- All 1,214 provider cases, 53 service setup cases and 32 model-list cases matched. The prompt, the tool
   definitions, the question tool and the default configuration matched.
 - Session handoff passed in both directions for all three providers, with the Markdown export and the HTML export
   apart from syntax colors.
@@ -211,6 +211,7 @@ Live account sign-in, subscription limits and billing remain untested.
 | `request_user_input`, the model's questions to the person | ported for the terminal, the browser and the native app. ACP and headless runs do not offer it, as upstream. |
 | Try again after a failed request | ported for the browser. The terminal has no such action upstream either. |
 | Prompt cache refresh during long commands, resumable turns, rollback of rejected edits and summaries, local images kept as snapshots | ported |
+| Fixed instructions as the first message for GPT-6.3 Astra at OpenAI, so the prompt cache covers them | ported. A Codex sign-in keeps the usual layout, because it uses another endpoint. |
 | Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
 | Model capabilities, reasoning effort per service, saved model lists, `models --sync` | ported, with the upstream catalog bundled for offline use |

@@ -113,6 +113,20 @@ impl Responses {
         body.insert("instructions".into(), json!(req.prompt));
         let mut input = sendable(req.items);
         input.retain(|it| native || !TIMING.contains(&ty(it)));
+        // Astra renders top-level instructions after the last cacheable message. Sent as the first message instead,
+        // they are part of the prefix that later requests reuse. The transcript does not change. A Codex sign-in goes
+        // to an endpoint of its own.
+        let persistent = cfg.get("reasoning_effort").is_some_and(|v| v == crate::modelmetadata::PERSISTENT);
+        if body["model"] == "gpt-6.3-astra"
+            && !req.prompt.is_empty()
+            && persistent::at_openai(cfg)
+            && cfg.get("auth").is_none_or(|v| v != "codex")
+            && !persistent
+            && !req.summary
+        {
+            input.insert(0, self.note(req.prompt));
+            body["instructions"] = json!("");
+        }
         body.insert("input".into(), Value::Array(input));
         let mut tools = req.tools.to_vec();
         tools.extend((native && !req.summary).then(|| json!({"type": "clock"})));
@@ -557,6 +571,50 @@ mod tests {
         let gateway = body("https://gateway.example/v1", false);
         assert_eq!(gateway["reasoning"]["effort"], "disabled");
         assert_eq!(gateway["input"], json!([]));
+    }
+
+    #[test]
+    fn astra_at_openai_gets_its_instructions_as_a_cacheable_first_message() {
+        let items =
+            [Responses.user(&[json!({"type": "input_text", "text": "hi"})]), Responses.note("[harness] turn 1")];
+        let body = |extra: Value, summary: bool, plan: bool| {
+            let mut cfg = json!({"model": "gpt-6.3-astra", "reasoning_effort": "medium"});
+            cfg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let req = Request {
+                cfg: cfg.as_object().unwrap(),
+                prompt: "fixed",
+                items: &items,
+                tools: &[],
+                session_id: "s",
+                request_ends: &mut vec![],
+                no_stream_options: &mut false,
+                summary,
+                cache_wire: &mut None,
+            };
+            Responses.body(&req, plan)
+        };
+        let first = [vec![Responses.note("fixed")], items.to_vec()].concat();
+        for (extra, plan) in [
+            (json!({}), true),
+            (json!({"api_base": "https://api.openai.com/v1/"}), false),
+            (json!({"cache_instructions": false}), false), // a setting that upstream had for a few hours
+        ] {
+            let sent = body(extra, false, plan);
+            assert_eq!((&sent["instructions"], &sent["input"]), (&json!(""), &json!(first)));
+        }
+        for (extra, summary) in [
+            (json!({"model": "gpt-6.2-astra"}), false),
+            (json!({"model": "custom/gpt-6.3-astra"}), false),
+            (json!({"reasoning_effort": "persistent"}), false),
+            (json!({"api_base": "https://gateway.example/v1"}), false),
+            (json!({"api_base": "https://api.openai.com/v1/custom"}), false),
+            (json!({"gateway": {"api_base": "https://api.openai.com/v1"}}), false),
+            (json!({"auth": "codex"}), false),
+            (json!({}), true),
+        ] {
+            let sent = body(extra.clone(), summary, true);
+            assert_eq!((&sent["instructions"], &sent["input"]), (&json!("fixed"), &json!(items)), "{extra}");
+        }
     }
 
     #[test]
