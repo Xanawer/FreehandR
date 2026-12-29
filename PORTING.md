@@ -118,7 +118,7 @@ JSON round trip byte for byte. The transcript hash matched, and both programs re
 These checks used Rust 1.100.1, macOS on Apple Silicon and Python Freehand 0.2.1 at the commit above. Local test
 servers simulated the providers. No live provider, sign-in or billing was tested.
 
-- The debug build passed 792 tests, and the build without the native window 715, and Clippy reported no warnings.
+- The debug build passed 794 tests, and the build without the native window 717, and Clippy reported no warnings.
 - All 1,214 provider cases, 53 service setup cases and 32 model-list cases matched. The prompt, the tool
   definitions, the question tool and the default configuration matched.
 - Session handoff passed in both directions for all three providers, with the Markdown export and the HTML export
