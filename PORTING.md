@@ -119,6 +119,11 @@ Upstream #1200, #1206, #1210, #1211 and #1212 were ported after the checks below
 and history limits, cleanup of shared stores, stores that the previous version made, rewinding during a slow
 checkpoint, and HTTP 413. The rewind dialog and the reply links were checked in headless Chromium.
 
+At this commit the debug build passed 816 tests, and the build without the native window 739. All 1,214 provider cases,
+53 service setup cases and 32 model-list cases matched Python again, as did the prompt, the `bash` tool and the default
+configuration. Session handoff passed with a release build: a debug build hashes its own executable too slowly for the
+check that switches between the two background services.
+
 ### Verification on 2026-12-29
 
 These checks used Rust 1.100.1, macOS on Apple Silicon and Python Freehand 0.2.1 at the commit above. Local test
