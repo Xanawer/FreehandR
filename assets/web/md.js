@@ -859,7 +859,7 @@ function fileLabel(key, escapedValue) {
 
 function inline(source) {
   // code first, then math: a $ in `code` is code; both are put back once the rest is marked up
-  const codes = [], maths = [];
+  const codes = [], maths = [], sources = [];
   let s = String(source).replace(/[\u0000-\u0003]/g, "").replace(/`([^`\n]+)`/g, (_, code) => {
     codes.push(esc(code));
     return `\u0000${codes.length - 1}\u0000`;
@@ -869,6 +869,7 @@ function inline(source) {
       const body = paren ?? bracket ?? double ?? dollar;
       if (dollar !== undefined && !looksLikeMath(dollar)) return whole;
       maths.push(mathHtml(body, double !== undefined || bracket !== undefined));
+      sources.push(esc(whole));
       return `\u0002${maths.length - 1}\u0002`;
     });
   }
@@ -876,6 +877,9 @@ function inline(source) {
   // A picture may be a link's label. Keep its path out of emphasis and wait for the enclosing link
   // before deciding whether a remote image needs a link of its own.
   const images = [];
+  // An attribute holds text: math and code in it stay as they were written.
+  const plain = (text) => text.replace(/\u0002(\d+)\u0002/g, (_, i) => sources[i])
+    .replace(/\u0000(\d+)\u0000/g, (_, i) => codes[i]);
   s = s.replace(/!\[([^\]\n]*)\]\(([^\s)]+)\)/g, (_, alt, src) => {
     images.push({ alt, src });
     return `\u0003${images.length - 1}\u0003`;
@@ -887,9 +891,9 @@ function inline(source) {
     .replace(/(^|[^_\w])_([^_\s][^_\n]*)_(?![_\w])/g, "$1<em>$2</em>")
     .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
     .replace(/\u0003(\d+)\u0003/g, (_, i) => {
-      const { alt, src } = images[i];
+      const { alt } = images[i], src = plain(images[i].src);
       if (/^https?:\/\//i.test(src)) return inLink ? alt || src : webLink(src, alt || src);
-      return `<img class="md-img" alt="${alt}" data-path="${src}">`;
+      return `<img class="md-img" alt="${plain(alt)}" data-path="${src}">`;
     });
   const links = [];
   const hold = (html) => { links.push(html); return `\u0001${links.length - 1}\u0001`; };

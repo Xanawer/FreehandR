@@ -325,6 +325,12 @@ HTML and omits images reached through symbolic links or viewed outside the proje
   `.state/returns.json` until a draft with them is saved. A push or pull
   request is confirmed with its branch, destination and address, and refused if one of them changes. A branch that
   follows the base branch cannot be pushed into it for a pull request.
+- **Images in replies.** Math or code in an image's description or path stays plain text there. Upstream puts its markup
+  into the attribute, which breaks the image.
+- **Cleanup of missing projects.** `freehand gc` keeps the undo data of a folder under `/Volumes`, `/media`, `/mnt` and
+  the like: its disk may only be unplugged.
+- **A file ignored later.** Once in a snapshot it stays covered, as in Git and in Python. Leaving it out halfway through
+  a turn would let an undo overwrite it.
 - **Interface languages.** The packs are upstream's. A text that differs from upstream's only in the program's name
   uses its translation. Text that only FreehandR has is in English and Simplified Chinese.
 - **Snapshot staging.** Both versions read each changed file once, within the same limits. Python copies the files

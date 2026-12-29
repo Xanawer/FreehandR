@@ -2030,8 +2030,10 @@ exec REAL "$@""#;
     let gh_script = r#"[ "$2" = create ] && echo "gh $*" >> BIN/log
 [ -e BIN/gh-fails ] && [ "$2" = create ] && { echo "gh failed" >&2; exit 1; }
 echo https://github.com/team/project/pull/1"#;
-    let ssh_script =
-        r#"case "$1 $3" in "-G git@work"|"-G git@work.alias") echo "hostname $(cat BIN/host)";; *) exit 1;; esac"#;
+    let ssh_script = r#"echo x >> BIN/lookups
+host=$(cat BIN/host)
+if mv BIN/slow BIN/slowed 2>/dev/null; then while [ ! -e BIN/go ]; do sleep 0.02; done; fi
+case "$1 $3" in "-G git@work"|"-G git@work.alias") echo "hostname $host";; *) exit 1;; esac"#;
     std::fs::write(bin.join("host"), "ssh.github.com").unwrap();
     for (name, script) in [("git", git_script), ("gh", gh_script), ("ssh", ssh_script)] {
         let path = bin.join(name);
@@ -2181,6 +2183,8 @@ echo https://github.com/team/project/pull/1"#;
         refused("create-pr", &shown["pr_id"], "", "at other.example/team/project");
         refused("push-auto", &shown["push_id"], "", "at other.example/team/project");
         std::fs::write(bin.join("host"), "ssh.github.com").unwrap();
+        // The state still names the host it was told a moment ago. That is refused, and the next one is right.
+        refused("create-pr", &summary()["pr_id"], "", "at github.com/team/project");
         assert!(create().contains("gh pr create --repo github.com/team/project --head topic"));
     }
     // The address changes while it is being read: what is shown is still what is confirmed.
@@ -2221,6 +2225,28 @@ echo https://github.com/team/project/pull/1"#;
         committed(action, id, &["The commit was made, but nothing was pushed.", "Add a remote"]);
         git(&["remote", "add", "origin", "https://github.com/team/project.git"]);
     }
+    // The page asks for the state again and again; the SSH configuration is not read each time.
+    git(&["remote", "set-url", "origin", "git@work:team/project.git"]);
+    let lookups = || std::fs::read_to_string(bin.join("lookups")).unwrap_or_default().lines().count();
+    summary();
+    let before = lookups();
+    (0..4).for_each(|_| drop(summary()));
+    assert_eq!(lookups(), before);
+    // Another page's question about the host is answered late, just when a push looks for it. It does not count.
+    let plan = || app.get(&format!("/api/workbench/git-push-plan?session={session}"));
+    std::fs::write(bin.join("host"), "one.example").unwrap();
+    git(&["config", "branch.topic.pushRemote", "origin"]);
+    let shown = plan();
+    assert_eq!(shown["repo"], "one.example/team/project");
+    std::fs::write(bin.join("slow"), "").unwrap();
+    std::thread::scope(|scope| {
+        let late = scope.spawn(plan);
+        wait_for("the other question", || bin.join("slowed").exists());
+        std::fs::write(bin.join("host"), "two.example").unwrap();
+        std::fs::write(bin.join("race"), format!("touch {}; sleep 0.5", bin.join("go").display())).unwrap();
+        refused("push-auto", &shown["id"], "", "at two.example/team/project");
+        assert_eq!(late.join().unwrap()["repo"], "one.example/team/project");
+    });
 }
 
 #[test]

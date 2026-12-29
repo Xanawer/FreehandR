@@ -95,13 +95,17 @@
       ...(view.session ? ["-", editorRow()] : []),
       ...(summary?.repo && view.session ? ["-",
         ...(quick?.action ? [overviewRow(tr(quick.label),
-          () => guard(runGit)(quick.action), "git", "", "git-action")] : []),
+          () => guard(runGit)(quick.action), "git", "", "git-action")]
+          : quick?.hint ? [overviewRow(tr(quick.label), () => toast(tr(quick.hint)), "git", "", "git-reason")] : []),
         overviewRow("Git actions…", showGitMenu, "more")] : []),
       ...(project ? ["-", overviewRow("Project scripts…", showScriptsMenu, "terminal")] : []),
     ], "workspace-overview");
     drawChangeCount();
     const quickButton = document.querySelector(".workspace-overview .git-action");
     if (quickButton) quickButton.title = describe(quick.action);
+    // Nothing to do here now: the row says why, on hover and when it is chosen.
+    const reason = document.querySelector(".workspace-overview .git-reason");
+    if (reason) reason.title = tr(quick.hint);
   });
   function showScriptsMenu() {
     popMenu(workspaceButton, [

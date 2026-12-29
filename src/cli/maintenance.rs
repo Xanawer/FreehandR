@@ -232,7 +232,8 @@ impl Sweep {
             if work.is_file() && !work.is_symlink() {
                 let target = fs::read_to_string(&work).unwrap_or_default();
                 let target = Path::new(target.trim());
-                if target.is_absolute() && !target.try_exists()? && modified(&repo).is_some_and(|t| t < cutoff) {
+                let looked_for = target.is_absolute() && !on_removable(target);
+                if looked_for && !target.try_exists()? && modified(&repo).is_some_and(|t| t < cutoff) {
                     self.remove(&repo, &format!("snapshots/{} (missing workdir)", name(&repo)))?;
                     continue;
                 }
@@ -254,6 +255,11 @@ impl Sweep {
         }
         Ok(())
     }
+}
+
+/// Whether a folder is where disks and network shares appear. One that is missing there may only be unplugged.
+fn on_removable(folder: &Path) -> bool {
+    ["/Volumes", "/media", "/mnt", "/run/media", "/net", "/Network"].iter().any(|mounts| folder.starts_with(mounts))
 }
 
 pub(super) fn gc(days: f64, dry: bool) -> i32 {
