@@ -225,6 +225,22 @@ fn safe_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// The parts of a finished turn in which only it changed files, oldest first.
+fn spans(entry: &Value) -> Result<Vec<(&str, &str)>> {
+    let mut from = entry["commit"].as_str().unwrap_or("");
+    let mut spans = vec![];
+    for pause in entry["pauses"].as_array().into_iter().flatten() {
+        spans.push((from, pause[0].as_str().unwrap_or("")));
+        from = pause[1].as_str().unwrap_or("");
+    }
+    spans.push((from, entry["end"].as_str().unwrap_or("")));
+    for (from, to) in &spans {
+        check_id(from)?;
+        check_id(to)?;
+    }
+    Ok(spans)
+}
+
 pub fn entries(path: &Path) -> Vec<Value> {
     util::read_json(path).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
@@ -553,7 +569,32 @@ impl Snapshots {
         Ok(())
     }
 
-    fn finish_locked(&self, commit: &str) -> Result<String> {
+    /// The files while a turn waits, or None once the person has stopped it. Bounded like the first command's wait.
+    fn boundary(&self, stopped: &dyn Fn() -> bool) -> Result<Option<String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = self.clone();
+        std::thread::Builder::new().name("freehand-snapshot-pause".into()).spawn(move || {
+            let _ = tx.send(store.lock().and_then(|_lock| store.commit_listing("question", true)));
+        })?;
+        let end = std::time::Instant::now() + TOOL_WAIT;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(id) => return id.map(Some),
+                Err(_) if stopped() => return Ok(None),
+                Err(_) if std::time::Instant::now() >= end => return Err(Error::Timeout),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn forget(&self, commit: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut list = self.entries();
+        list.retain(|entry| entry["commit"] != commit);
+        self.save(list)
+    }
+
+    fn finish_locked(&self, commit: &str, pauses: &[(String, String)], end: Option<String>) -> Result<String> {
         let mut list = self.entries();
         let entry = list
             .iter_mut()
@@ -562,7 +603,13 @@ impl Snapshots {
         if let Some(id) = entry["end"].as_str() {
             return Ok(id.into());
         }
-        let id = self.commit("now")?;
+        let id = match end {
+            Some(id) => id,
+            None => self.commit("now")?,
+        };
+        if !pauses.is_empty() {
+            entry["pauses"] = json!(pauses);
+        }
         entry["end"] = json!(id);
         entry["end_time"] = util::float(util::now());
         self.save(list)?;
@@ -570,15 +617,24 @@ impl Snapshots {
     }
 
     pub fn finish(&self, commit: &str) -> Result<String> {
+        self.finish_turn(commit, &[], None)
+    }
+
+    fn finish_turn(&self, commit: &str, pauses: &[(String, String)], end: Option<String>) -> Result<String> {
         let _lock = self.lock()?;
-        self.finish_locked(commit)
+        self.finish_locked(commit, pauses, end)
     }
 
     /// Finish a checkpoint and compute its diff under a single snapshot lock.
-    pub(crate) fn finish_and_diff(&self, commit: &str, max_chars: usize, paths: &[String]) -> Result<(String, Value)> {
+    fn finish_and_diff(
+        &self,
+        commit: &str,
+        pauses: &[(String, String)],
+        end: Option<String>,
+    ) -> Result<(String, Value)> {
         let _lock = self.lock()?;
-        let end = self.finish_locked(commit)?;
-        let diff = self.diff_locked(commit, &end, max_chars, paths)?;
+        let end = self.finish_locked(commit, pauses, end)?;
+        let diff = self.diff_locked(commit, &end, 0, &[])?;
         Ok((end, diff))
     }
 
@@ -614,6 +670,16 @@ impl Snapshots {
         if !pairs.is_empty() {
             let before = self.left_out(id)?;
             pairs.retain(|(status, path)| status != "A" || !before.has(path));
+            // A turn is shown with its own files, without those that only the person changed while it waited.
+            let list = self.entries();
+            let turn = list.iter().find(|e| e["commit"] == id && e["end"] == to && e["pauses"].is_array());
+            if let Some(turn) = turn {
+                let mut own = std::collections::HashSet::new();
+                for (from, to) in spans(turn)? {
+                    own.extend(self.pairs(from, to, paths)?.into_iter().map(|(_, path)| path));
+                }
+                pairs.retain(|(_, path)| own.contains(path));
+            }
         }
         Ok(pairs)
     }

@@ -169,7 +169,8 @@ pub struct Chat {
     pub queued: Vec<String>,
     /// Put messages that a stop or error left unsent back in the composer.
     pub unsent: Vec<String>,
-    pending: std::collections::VecDeque<Draft>,
+    /// Messages the model has not read yet, each with the service's ID for it, or "" in a turn of this process.
+    pending: std::collections::VecDeque<(String, Draft)>,
     returned: Vec<Attachment>,
     /// When the running turn started (seconds since the epoch).
     pub started: Option<f64>,
@@ -434,7 +435,7 @@ impl Chat {
             let shared = self.shared.as_ref().ok_or("the session is not open")?;
             shared.queue_message(&asked, parts);
             self.queued.push(draft.label());
-            self.pending.push_back(draft.clone());
+            self.pending.push_back((String::new(), draft.clone()));
             return Ok(());
         }
         self.ensure_session()?;
@@ -655,7 +656,7 @@ impl Chat {
                     if replied {
                         self.reload_question();
                     }
-                    for draft in pending {
+                    for (_, draft) in pending {
                         if !replied || self.send_draft(&draft, notify.clone()).is_err() {
                             self.give_back(draft);
                         }

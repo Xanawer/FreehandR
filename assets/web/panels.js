@@ -160,7 +160,7 @@
   async function runGit(action) {
     const s = summary;
     if (!s?.repo) return;
-    const to = s.push_to || s.upstream || `${s.remote}/${s.branch}`;
+    const to = (s.push_to || s.upstream || `${s.remote}/${s.branch}`) + (s.push_repo ? ` (${s.push_repo})` : "");
     // The target the person confirms is sent back: the server pushes only if it is still where the branch goes.
     const expect = s.push_to || undefined;
     const sure = (title, detail, act) => confirmDialog(title, detail, act);
@@ -185,7 +185,8 @@
       if (!await sure(tr("Open a pull request?", "发起 PR？"), pushes
         ? tr(`${s.branch} is pushed to ${to} and a pull request into ${into} is opened ${how}.`,
           `${s.branch} 将推送到 ${to}，并${how}向 ${into} 发起 PR。`)
-        : tr(`A pull request from ${to} into ${into} is opened ${how}.`, `将${how}从 ${to} 向 ${into} 发起 PR。`),
+        : tr(`A pull request from ${s.upstream} into ${into} is opened ${how}.`,
+          `将${how}从 ${s.upstream} 向 ${into} 发起 PR。`),
       tr("Continue", "继续"))) return;
       result = await post("git", { action: "create-pr", message, confirm: true, expect });
       if (result.url) openUrl(result.url);

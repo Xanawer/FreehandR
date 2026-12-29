@@ -81,6 +81,17 @@ fn web_url(remote: &str) -> Option<String> {
     Some(format!("https://{host}/{path}"))
 }
 
+/// The "owner/name" a remote stands for, in lower case. A push can go to another address than a fetch.
+fn repository(root: &Path, remote: &str, push: bool) -> Option<String> {
+    let mut args = vec!["remote", "get-url"];
+    if push {
+        args.push("--push");
+    }
+    args.extend(["--", remote]);
+    let url = web_url(&peek(root, &args))?;
+    Some(url.strip_prefix("https://")?.split_once('/')?.1.to_lowercase())
+}
+
 fn main_tree(root: &Path) -> Result<PathBuf> {
     if root.join(".git").symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Ok(root.to_path_buf());
@@ -205,6 +216,9 @@ pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> 
         push_target(root, &branch)
     };
     data["push_to"] = json!(target.map(|(r, b)| format!("{r}/{b}")).unwrap_or_default());
+    // Named when it is not the repository that the branch's remote is read from.
+    let to = data["push_to"].as_str().and_then(|to| to.split_once('/')).and_then(|(r, _)| repository(root, r, true));
+    data["push_repo"] = json!(to.filter(|to| Some(to) != repository(root, remote, false).as_ref()));
     data["quick"] = quick(&data);
     Ok(data)
 }
@@ -310,19 +324,26 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
             ),
         ));
     }
-    if s(&state, "upstream").is_empty() || state["ahead"] != 0 {
-        push(root, None, d["expect"].as_str())?;
-    }
+    // Either the push puts the commits somewhere, or they are already where the branch's upstream says.
+    let upstream = s(&state, "upstream").split_once('/');
+    let (at, head) = match upstream.filter(|_| state["ahead"] == 0) {
+        Some((_, into)) if into == base => {
+            return Err(problem(409, "This branch has no commits of its own to open a pull request for."));
+        }
+        Some((remote, into)) => (repository(root, remote, false), into.to_string()),
+        None => {
+            let (_, remote, into, _) = push_plan(root, None)?;
+            push(root, None, d["expect"].as_str())?;
+            (repository(root, &remote, true), into)
+        }
+    };
     hub.pull_requests.cache.lock().unwrap().0.remove(&(root.into(), branch.into()));
-    // The branch can be pushed to a fork, under a name of its own. The pull request still goes to `remote`.
-    let (to, into) = push_target(root, branch)
-        .filter(|_| !s(&state, "upstream").is_empty())
-        .unwrap_or_else(|| (s(&state, "remote").into(), branch.into()));
-    let owner = (to != s(&state, "remote")).then(|| web_url(&query(root, &["remote", "get-url", &to]))).flatten();
-    let owner = owner.as_deref().and_then(|url| url.split('/').nth(3)).unwrap_or_default();
-    let head = if owner.is_empty() { into.clone() } else { format!("{owner}:{into}") };
+    // Commits in a fork are named by its owner. The pull request itself goes to `remote`.
+    let owner = at.filter(|at| Some(at) != repository(root, s(&state, "remote"), false).as_ref());
+    let owner = owner.as_deref().and_then(|path| path.split('/').next()).unwrap_or_default().to_string();
     if state["gh"] == true {
-        let mut args = vec!["pr", "create", "--head", &head];
+        let from = if owner.is_empty() { head } else { format!("{owner}:{head}") };
+        let mut args = vec!["pr", "create", "--head", &from];
         if !base.is_empty() {
             args.extend(["--base", base]);
         }
@@ -339,9 +360,9 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
     let web = state["web"].as_str().ok_or_else(|| {
         problem(400, "Install the GitHub CLI (gh), or add a GitHub remote, to open a pull request from here.")
     })?;
-    let mut head = files::encoded(&into);
+    let mut head = files::encoded(&head);
     if !owner.is_empty() {
-        head = format!("{}:{head}", files::encoded(owner));
+        head = format!("{}:{head}", files::encoded(&owner));
     }
     let base = files::encoded(if base.is_empty() { "main" } else { base });
     Ok(json!({"url":format!("{web}/compare/{base}...{head}?expand=1"),"created":false}))

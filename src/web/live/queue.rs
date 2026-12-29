@@ -9,14 +9,28 @@ use std::{thread, time::Instant};
 
 /// What starts a turn: a message, or a failed model call to send again.
 enum Input {
-    Message(String, Images),
+    Message { id: String, text: String, images: Images },
     Resume(i64),
+}
+
+/// What became of a message: "started" or "queued", the last event before it, and its ID until it is delivered or
+/// returned.
+pub struct Sent {
+    pub result: &'static str,
+    pub after: u64,
+    pub id: String,
 }
 
 pub(super) struct FollowUp {
     pub entry: Value,
     pub text: String,
     images: Images,
+}
+
+impl FollowUp {
+    fn parts(self) -> (String, String, Images) {
+        (s(&self.entry, "id").into(), self.text, self.images)
+    }
 }
 
 const ELSEWHERE: &str = "The model is working on this session in another Freehand window or terminal. \
@@ -97,7 +111,7 @@ impl Conversation {
         v.asked = Some(n);
         n
     }
-    pub fn send(self: &Arc<Self>, text: &str, images: Images, mode: &str, native: bool) -> Result<(&'static str, u64)> {
+    pub fn send(self: &Arc<Self>, text: &str, images: Images, mode: &str, native: bool) -> Result<Sent> {
         let text = text.trim();
         if text.is_empty() && images.is_empty() {
             return Err(Error::refused("The message is empty."));
@@ -110,7 +124,8 @@ impl Conversation {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::missing());
         }
-        let before = v.seq;
+        let after = v.seq;
+        let id = uuid::Uuid::new_v4().simple().to_string();
         if v.pending.contains_key("connection_model") {
             return Err(Error::refused("Wait for the connection switch before sending your next message."));
         }
@@ -120,14 +135,14 @@ impl Conversation {
                 let path = inputs::store_image(&self.dir.join(".state/queue"), raw)?;
                 stored.push(json!({"name":name,"picture":path.file_name().unwrap().to_string_lossy()}));
             }
-            let entry = json!({"id":uuid::Uuid::new_v4().simple().to_string(),"text":text,"mode":mode,"images":stored});
+            let entry = json!({"id":id,"text":text,"mode":mode,"images":stored});
             if mode == "steer" {
                 self.shared.queue_message(&text, parts(&images));
             }
             v.queue.push(FollowUp { entry, text, images });
             let state = self.state_of(&v);
             self.emit(&mut v, json!({"type":"queue_changed","state":state}));
-            return Ok(("queued", before));
+            return Ok(Sent { result: "queued", after, id });
         };
         if locked(&self.dir) {
             return Err(Error::refused(ELSEWHERE));
@@ -149,8 +164,9 @@ impl Conversation {
         }
         self.emit(&mut v, json!({"type":"user","text":text,"images":images.len(),"n":n}));
         let c = self.clone();
-        *self.worker.lock().unwrap() = Some(thread::spawn(move || c.work(session, Input::Message(text, images))));
-        Ok(("started", before))
+        let input = Input::Message { id: id.clone(), text, images };
+        *self.worker.lock().unwrap() = Some(thread::spawn(move || c.work(session, input)));
+        Ok(Sent { result: "started", after, id })
     }
 
     fn begin(&self, v: &mut Inner) -> Session {
@@ -225,9 +241,9 @@ impl Conversation {
             });
             let end = |dir: &Path, result: &control::Outcome| suggestion = control::record_outcome(dir, result);
             let (sent, result) = match input {
-                Input::Message(text, images) => {
+                Input::Message { id, text, images } => {
                     let result = session.turn(&text, images.clone(), emit, end);
-                    (Some((text, images)), result)
+                    (Some((id, text, images)), result)
                 }
                 Input::Resume(turn) => (None, session.resume(turn, emit, end)),
             };
@@ -259,10 +275,10 @@ impl Conversation {
             };
             let interrupted = event["status"] == "interrupted";
             if interrupted {
-                unsent.extend(v.queue.drain(..).map(|q| (q.text, q.images)));
+                unsent.extend(v.queue.drain(..).map(FollowUp::parts));
             }
             if !unsent.is_empty() {
-                event["not_sent"] = unsent.iter().map(|(text, _)| text.clone()).collect();
+                event["not_sent"] = unsent.iter().map(|(_, text, _)| text.clone()).collect();
             }
             v.suggestion = suggestion;
             let mut problem = None;
@@ -284,16 +300,19 @@ impl Conversation {
                         json!({"type":"user","text":text,"images":images.len(),"n":n,
                         "pics":pics,"queue_id":next.entry["id"]}),
                     );
-                    input = Input::Message(text, images);
+                    input = Input::Message { id: s(&next.entry, "id").into(), text, images };
                     continue;
                 }
             }
-            unsent.extend(v.queue.drain(..).map(|q| (q.text, q.images)));
+            unsent.extend(v.queue.drain(..).map(FollowUp::parts));
             if !unsent.is_empty() {
                 // Kept until a draft with them is saved: the page may have been closed when the turn ended.
-                let texts = unsent.iter().map(|(text, _)| text).collect::<Vec<_>>();
-                let imgs = unsent.iter().flat_map(|(_, images)| returned(images)).collect::<Vec<_>>();
-                let back = json!({"type":"returned","texts":texts,"images":imgs});
+                // `messages` says whose they are: each ID, and how many of the images are its own.
+                let texts = unsent.iter().map(|(_, text, _)| text).collect::<Vec<_>>();
+                let imgs = unsent.iter().flat_map(|(_, _, images)| returned(images)).collect::<Vec<_>>();
+                let messages =
+                    unsent.iter().map(|(id, _, images)| json!({"id":id,"images":images.len()})).collect::<Vec<_>>();
+                let back = json!({"type":"returned","texts":texts,"images":imgs,"messages":messages});
                 self.emit(&mut v, back);
             }
             self.shared.take_pending();

@@ -473,6 +473,15 @@ pub enum CallFail {
     Cancelled,
 }
 
+/// Where a turn's own changes to files stop and start again.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Step {
+    Asking,
+    Running,
+}
+/// Gets the commands started so far, and whether the person has stopped the turn.
+pub(crate) type Boundary = Arc<dyn Fn(Step, u64, &dyn Fn() -> bool) + Send + Sync>;
+
 /// Why a turn could not run.
 #[derive(Debug)]
 pub enum TurnError {
@@ -742,6 +751,8 @@ pub struct Agent {
     pub submitted: bool,
     /// Work that overlaps the first request but should finish before a command can change files.
     pub tools_gate: Option<ToolsGate>,
+    /// Told when a question starts to wait for the person, and before each command.
+    pub(crate) boundary: Option<Boundary>,
     req: Option<i64>,
     summary: String,
     pending_summaries: Vec<String>,
@@ -946,6 +957,7 @@ impl Agent {
             provider: providers::get(None).expect("the default provider"),
             submitted: false,
             tools_gate: None,
+            boundary: None,
             req: None,
             summary: String::new(),
             pending_summaries: vec![],
@@ -1351,26 +1363,26 @@ each got an error result. Re-run them if still needed."
 
     /// Between turns: take up what another Freehand process did with this session since this one last saved it.
     pub fn sync(&mut self) -> bool {
-        let disk = util::read_json(&self.state_dir.join("meta.json")).ok();
-        let theirs =
-            disk.as_ref().and_then(|d| d.get("transcript_sha")).and_then(Value::as_str).unwrap_or("").to_string();
+        let Ok(Value::Object(disk)) = util::read_json(&self.state_dir.join("meta.json")) else { return false };
+        let theirs = disk.get("transcript_sha").and_then(Value::as_str).unwrap_or("").to_string();
         if theirs.is_empty() {
             return false;
         }
-        if theirs == self.transcript_sha {
-            // A request that failed again leaves the conversation as it was, but not the turn. Taken without reading
-            // the transcript, whose edits are reported where they are loaded.
-            if let Some(Value::Object(disk)) = disk {
-                if ["turn", "status"].iter().any(|key| disk.get(*key) != self.meta.get(*key)) {
+        // A request that failed again leaves the conversation as it was, but not the turn.
+        let moved = ["turn", "status"].iter().any(|key| disk.get(*key) != self.meta.get(*key));
+        let raw = if theirs == self.transcript_sha { None } else { std::fs::read(self.h.join("transcript.json")).ok() };
+        match raw {
+            Some(raw) if sha_hex(&raw) == theirs => {}
+            // Damaged since: the good copy has what the other process saved, and this one's items do not.
+            Some(raw) if moved && transcript_items(&raw).is_err() => {}
+            // The same conversation, or an edit of theirs. An edit is reported where it is loaded, not here.
+            _ => {
+                if moved {
                     self.meta.extend(disk);
                     self.take_pending_edit();
                 }
+                return false;
             }
-            return false;
-        }
-        match std::fs::read(self.h.join("transcript.json")) {
-            Ok(raw) if sha_hex(&raw) == theirs => {}
-            _ => return false,
         }
         if self.load_state().is_err() {
             return false;
@@ -1440,6 +1452,12 @@ each got an error result. Re-run them if still needed."
         };
         match transcript_items(&raw) {
             Ok(items) => {
+                // Stopped between saving the transcript and its marks: a transcript that is the good copy has no edit.
+                let good = || std::fs::read(self.state_dir.join("transcript.last_good.json"));
+                if self.edited_pending && good().is_ok_and(|good| good == raw) {
+                    self.edited_pending = false;
+                    self.edit_tail.clear();
+                }
                 self.items = items;
                 self.transcript_sha = sha_hex(&raw);
                 self.saved_stamp = util::FileStamp::path(&p);
@@ -1451,10 +1469,10 @@ each got an error result. Re-run them if still needed."
                 self.items = transcript_items(&good)
                     .map_err(|_| format!("transcript.json and {} hold no transcript", path.display()))?;
                 // The good copy is from before the edit: the messages that followed it are kept apart. Together they
-                // are the conversation again, so the next save makes them the good copy.
+                // are the conversation again, so the next save makes them the good copy. `meta` keeps both marks until
+                // then: it can be saved without the transcript, and the next recovery needs them.
                 self.items.append(&mut self.edit_tail);
                 self.edited_pending = false;
-                self.meta.insert("transcript_edit_pending".into(), json!(false));
                 self.transcript_sha = String::new();
                 self.saved_stamp = None;
                 self.saved_bytes = 0;
@@ -3309,6 +3327,15 @@ because waiting does not start a server"),
                     while !gate(Duration::from_millis(50)) {
                         self.check_cancel()?;
                     }
+                    self.check_cancel()?;
+                }
+                let step = match name.as_str() {
+                    "bash" => Some(Step::Running),
+                    "request_user_input" if args["wait"] == true => Some(Step::Asking),
+                    _ => None,
+                };
+                if let (Some(step), Some(boundary)) = (step, self.boundary.clone()) {
+                    boundary(step, self.commands_started, &|| self.shared.is_cancelled());
                     self.check_cancel()?;
                 }
                 self.observe_with("tool_start", || json!({"name": &name, "args": &args, "output": &output}));

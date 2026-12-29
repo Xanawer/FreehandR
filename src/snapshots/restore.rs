@@ -1,6 +1,6 @@
 //! Reverse only the changes between each turn's recorded start and end. The preview is also the restore plan.
 //! A later edit is merged, or an explicit conflict. The folder is checked again after a confirmation.
-use super::{check_id, entries, git, name, run, safe_path, Changes, Error, Result, Snapshots};
+use super::{check_id, entries, git, name, run, safe_path, spans, Changes, Error, Result, Snapshots};
 use crate::util;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -362,28 +362,30 @@ impl Snapshots {
         let now = self.commit("before safe restore")?;
         let mut paths = BTreeSet::new();
         let mut ids = BTreeSet::from([now.as_str()]);
+        let mut turns = vec![];
         for entry in rows {
-            let (before, after) = (id(entry, "commit")?, id(entry, "end")?);
+            turns.extend(spans(entry)?);
+        }
+        for &(before, after) in &turns {
             ids.extend([before, after]);
             paths.extend(self.pairs(before, after, &[])?.into_iter().map(|(_, p)| p));
         }
         let paths: Vec<_> = paths.into_iter().collect();
         let trees = ids.into_iter().map(|id| Ok((id, self.tree(id, &paths)?))).collect::<Result<BTreeMap<_, _>>>()?;
         let blobs = self.load_blobs(trees.values());
-        let left_out = rows
+        let left_out = turns
             .iter()
-            .map(|e| Ok((id(e, "commit")?, self.left_out(id(e, "commit")?)?)))
+            .map(|(before, _)| Ok((*before, self.left_out(before)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let mut steps = vec![];
         for path in paths {
             let current = self.version_with(&trees[now.as_str()], &path, &blobs)?;
             let mut result = current.clone();
             let (mut kept, mut conflict) = (false, false);
-            for entry in rows.iter().rev() {
-                let t0 = &trees[id(entry, "commit")?];
-                let t1 = &trees[id(entry, "end")?];
+            for (before, after) in turns.iter().rev() {
+                let (t0, t1) = (&trees[before], &trees[after]);
                 // Ignored when the turn began, so not a file the turn added.
-                let ignored = !t0.contains_key(&path) && left_out[id(entry, "commit")?].has(&path);
+                let ignored = !t0.contains_key(&path) && left_out[before].has(&path);
                 if t0.get(&path) == t1.get(&path) || ignored {
                     continue;
                 }

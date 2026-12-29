@@ -88,6 +88,22 @@ struct Inner {
 }
 
 const EVENT_RING_CAP: usize = 2048;
+const RETURNS: &str = ".state/returns.json";
+
+/// Take one message out of a returned event, with its text and its images.
+fn take_message(back: &mut Value, id: &str) {
+    let Some(messages) = back["messages"].as_array_mut() else { return };
+    let Some(at) = messages.iter().position(|m| m["id"] == id) else { return };
+    let count = |m: &Value| m["images"].as_u64().unwrap_or(0) as usize;
+    let first = messages[..at].iter().map(count).sum::<usize>();
+    let own = count(&messages.remove(at));
+    if let Some(texts) = back["texts"].as_array_mut().filter(|texts| at < texts.len()) {
+        texts.remove(at);
+    }
+    if let Some(images) = back["images"].as_array_mut().filter(|images| first + own <= images.len()) {
+        images.drain(first..first + own);
+    }
+}
 
 fn format_sse_frame(seq: u64, event: &Value) -> Arc<String> {
     let mut frame = String::with_capacity(128);
@@ -307,7 +323,10 @@ impl Conversation {
                 said: String::new(),
                 said_turn: Value::Null,
                 reply_start: 0,
-                returns: Obj::new(),
+                returns: util::read_json(&dir.join(RETURNS))
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default(),
                 windows: BTreeMap::new(),
             };
             Self {
@@ -493,9 +512,30 @@ impl Conversation {
         Ok(self.index.lock().unwrap().page(&self.dir, Some(before), sent)?)
     }
 
-    /// The draft that holds this returned follow-up was saved.
-    pub fn received(&self, return_id: &str) {
-        self.inner.lock().unwrap().returns.shift_remove(return_id);
+    /// A draft with this returned event was saved: all of it, or only some of its messages, by their IDs.
+    pub fn received(&self, return_id: &str, messages: Option<&[String]>) {
+        let mut v = self.inner.lock().unwrap();
+        let Some(back) = v.returns.get_mut(return_id) else { return };
+        let left = messages.is_some_and(|ids| {
+            for id in ids {
+                take_message(back, id);
+            }
+            back["texts"].as_array().is_some_and(|texts| !texts.is_empty())
+        });
+        if !left {
+            v.returns.shift_remove(return_id);
+        }
+        self.save_returns(&v);
+    }
+
+    /// The service can end, or be replaced, before a page comes back for them.
+    fn save_returns(&self, v: &Inner) {
+        let path = self.dir.join(RETURNS);
+        if v.returns.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else {
+            let _ = util::write_json(&path, &Value::Object(v.returns.clone()));
+        }
     }
 
     pub fn state(&self) -> Value {
@@ -507,7 +547,11 @@ impl Conversation {
         self.state_from_snap(&snap)
     }
     fn emit(&self, v: &mut Inner, event: Value) {
+        let returned = event["type"] == "returned";
         v.remember(event);
+        if returned {
+            self.save_returns(v);
+        }
         self.changed.notify_all();
     }
     pub fn signal(&self, event: Value) {

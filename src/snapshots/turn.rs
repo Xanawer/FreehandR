@@ -4,7 +4,7 @@
 //! A first command waits a short time for the snapshot, then runs without one. A reply that ran nothing does not wait
 //! for it at all: the worker closes the checkpoint itself, and whoever needs it next calls `settle`.
 use super::{entries, Snapshots, SKIPPED, TOOL_WAIT};
-use crate::runtime::agent::{Agent, TurnError};
+use crate::runtime::agent::{Agent, Step, TurnError};
 use crate::util::{self, FileLock};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -119,10 +119,58 @@ impl Turn {
     }
 }
 
+/// The stretches of a turn in which a question waited. What the person did to the files meanwhile is not the turn's,
+/// whatever it runs before and after.
+#[derive(Default)]
+struct Pauses {
+    /// The files when the question came and when the next command started.
+    closed: Vec<(String, String)>,
+    /// A question since the last command. Its first commit is None when nothing had run since the last boundary.
+    open: Option<Option<String>>,
+    /// The commands started up to the last boundary.
+    commands: u64,
+    failed: bool,
+}
+
+impl Pauses {
+    fn last(&self, start: &str) -> String {
+        self.closed.last().map_or(start, |(_, after)| after).to_string()
+    }
+
+    fn step(&mut self, step: Step, commands: u64, store: &Snapshots, turn: &Turn, stopped: &dyn Fn() -> bool) {
+        if self.failed || self.open.is_some() == (step == Step::Asking) {
+            return;
+        }
+        if step == Step::Asking && commands == self.commands {
+            self.open = Some(None);
+            return;
+        }
+        // Without a checkpoint there is nothing to keep apart. A command has waited for it already.
+        let Some(start) = turn.progress.lock().unwrap().commit.clone().flatten() else { return };
+        match store.boundary(stopped) {
+            Ok(None) => {} // stopped: no command follows
+            Ok(Some(now)) if step == Step::Asking => self.open = Some(Some(now)),
+            Ok(Some(now)) => {
+                let before = self.open.take().flatten().unwrap_or_else(|| self.last(&start));
+                self.closed.push((before, now));
+                self.commands = commands;
+            }
+            Err(e) => {
+                // The person's files could no longer be told from the turn's, so it is not offered for undo. Its
+                // checkpoint goes with the end of the turn: a slow snapshot still holds the store now.
+                self.failed = true;
+                store.state.lock().unwrap().disabled =
+                    Some(format!("undo is off until the next checkpoint succeeds: {e}"));
+            }
+        }
+    }
+}
+
 pub struct Checkpoint {
     snapshots: Snapshots,
     turn: Arc<Turn>,
     commands: u64,
+    pauses: Arc<Mutex<Pauses>>,
 }
 
 impl Checkpoint {
@@ -162,12 +210,19 @@ impl Checkpoint {
         SAVING.lock().unwrap().insert(snapshots.index.clone(), worker);
         let (store, gate, deadline) = (snapshots.clone(), turn.clone(), Mutex::new(None));
         agent.tools_gate = Some(Box::new(move |wait| gate.ready(&store, &deadline, wait)));
-        Ok(Self { snapshots, turn, commands: agent.commands_started })
+        let commands = agent.commands_started;
+        let pauses = Arc::new(Mutex::new(Pauses { commands, ..Default::default() }));
+        let (store, work, seen) = (snapshots.clone(), turn.clone(), pauses.clone());
+        agent.boundary = Some(Arc::new(move |step, commands, stopped| {
+            seen.lock().unwrap().step(step, commands, &store, &work, stopped);
+        }));
+        Ok(Self { snapshots, turn, commands, pauses })
     }
 
     /// The checkpoint of a turn that ran something. Any other turn is closed here, or by its worker later.
     fn ended(&self, agent: &mut Agent) -> Option<String> {
         agent.tools_gate = None;
+        agent.boundary = None;
         let mut progress = self.turn.progress.lock().unwrap();
         // Only a command changes files. What the person did while a question waited is not this turn's.
         let ran = agent.commands_started != self.commands && progress.commit.is_some();
@@ -190,22 +245,43 @@ impl Checkpoint {
         }
     }
 
+    /// The checkpoint, unless what the person did in this turn could not be kept apart.
+    fn offered(&self, agent: &mut Agent) -> Option<String> {
+        let id = self.ended(agent)?;
+        if self.pauses.lock().unwrap().failed {
+            let _ = self.snapshots.forget(&id);
+            return None;
+        }
+        Some(id)
+    }
+
+    /// The turn's pauses, and its end when that is not now: nothing ran after the last question.
+    fn paused(&self, start: &str) -> (Vec<(String, String)>, Option<String>) {
+        let mut pauses = self.pauses.lock().unwrap();
+        let end = pauses.open.take().map(|before| before.unwrap_or_else(|| pauses.last(start)));
+        (std::mem::take(&mut pauses.closed), end)
+    }
+
     fn off(&self, e: super::Error) {
         let mut state = self.snapshots.state.lock().unwrap();
         state.disabled = Some(format!("undo is off until the next checkpoint succeeds: {e}"));
     }
 
     pub fn finish(self, agent: &mut Agent) {
-        if let Some(Err(e)) = self.ended(agent).map(|id| self.snapshots.finish(&id)) {
-            self.off(e);
+        if let Some(id) = self.offered(agent) {
+            let (pauses, end) = self.paused(&id);
+            if let Err(e) = self.snapshots.finish_turn(&id, &pauses, end) {
+                self.off(e);
+            }
         }
     }
 
     /// Save the same per-turn changes for a live listener and for a conversation reopened later. Returns a warning
     /// when a command went ahead of the snapshot.
     pub(crate) fn record(self, agent: &mut Agent, emit: impl FnOnce(Value)) -> Option<String> {
-        if let Some(id) = self.ended(agent) {
-            match self.snapshots.finish_and_diff(&id, 0, &[]) {
+        if let Some(id) = self.offered(agent) {
+            let (pauses, end) = self.paused(&id);
+            match self.snapshots.finish_and_diff(&id, &pauses, end) {
                 Ok((end, diff)) => {
                     if let Some(files) = diff["files"].as_array().filter(|a| !a.is_empty()) {
                         let mut record = json!({"files":&files[..files.len().min(200)],"commit":id,"to":end});
@@ -217,6 +293,7 @@ impl Checkpoint {
                 Err(e) => self.off(e),
             }
         }
-        self.turn.progress.lock().unwrap().expired.then(|| SKIPPED.into())
+        let lost = self.pauses.lock().unwrap().failed || self.turn.progress.lock().unwrap().expired;
+        lost.then(|| SKIPPED.into())
     }
 }

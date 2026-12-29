@@ -303,3 +303,52 @@ fn a_failed_request_that_another_window_sent_again_is_not_sent_twice() {
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
     assert_eq!(b.submit(Prompt::resume(now), vec![], true).unwrap().1, "recovered");
 }
+
+#[test]
+fn saving_only_the_counters_after_a_recovery_keeps_what_the_next_one_needs() {
+    test_home!();
+    let refused = Reply::Status(403, r#"{"error": {"message": "not now"}}"#.into());
+    let fake = serve(vec![responses_text("first"), refused, responses_text("recovered")]);
+    let (_tmp, root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    a.submit("hello", vec![], true).unwrap();
+    let path = root.join("transcript.json");
+    let edited = json!({"items": [{"type": "message", "role": "user", "content": "rewritten"}]});
+    std::fs::write(&path, edited.to_string()).unwrap();
+    a.submit("the new question", vec![], true).unwrap();
+    let turn = a.meta["turn"].as_i64().unwrap();
+    drop(a);
+    std::fs::write(&path, "{ damaged").unwrap();
+    let mut a = open(&root);
+    a.switch_api("gpt-6.1-sol", "openai-responses", Default::default()).unwrap();
+    a.save_meta();
+    drop(a);
+    let mut a = open(&root);
+    assert_eq!(a.submit(Prompt::resume(turn), vec![], true).unwrap().1, "recovered");
+    let sent = fake.requests.lock().unwrap()[2].body["input"].to_string();
+    assert!(sent.contains("hello"));
+    assert_eq!(sent.matches("the new question").count(), 1, "{sent}");
+}
+
+#[test]
+fn a_stale_window_cannot_send_again_what_another_one_went_past_even_after_an_edit() {
+    test_home!();
+    let refused = || Reply::Status(403, r#"{"error": {"message": "not now"}}"#.into());
+    for damaged in [false, true] {
+        let fake = serve(vec![refused(), refused(), responses_text("went on")]);
+        let (_tmp, root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+        a.submit("one", vec![], true).unwrap();
+        let old = a.meta["turn"].as_i64().unwrap();
+        let mut b = open(&root);
+        b.submit("two", vec![], true).unwrap();
+        let now = b.meta["turn"].as_i64().unwrap();
+        let path = root.join("transcript.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, if damaged { "{".into() } else { text.replace("one", "one, edited") }).unwrap();
+        assert!(a.submit(Prompt::resume(old), vec![], true).is_err());
+        assert_eq!(fake.requests.lock().unwrap().len(), 2);
+        // The current one can be sent from here, with what the other window added.
+        assert_eq!(a.submit(Prompt::resume(now), vec![], true).unwrap().1, "went on");
+        let sent = fake.requests.lock().unwrap()[2].body["input"].to_string();
+        assert_eq!((sent.matches("two").count(), sent.contains("one, edited")), (1, !damaged), "{sent}");
+    }
+}

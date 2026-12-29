@@ -6,7 +6,7 @@ use crate::{conversation::Entry, util::s, web::DesktopSession};
 pub(super) struct Background {
     pub client: DesktopSession,
     events: Receiver<Value>,
-    initial: Option<Draft>,
+    initial: Option<(String, Draft)>,
     error: Option<String>,
 }
 
@@ -53,7 +53,7 @@ impl Chat {
         // Do not clear the draft or show 'Working' until the service has actually taken ownership.
         let reply = client.post("message", body)?;
         if reply["result"] == "queued" {
-            self.pending.push_back(draft.clone());
+            self.pending.push_back((s(&reply, "id").into(), draft.clone()));
             self.queued.push(draft.label());
             if self.background.is_some() {
                 return Ok(());
@@ -67,7 +67,12 @@ impl Chat {
             }
         }
         let events = client.watch(reply["after"].as_u64(), notify);
-        self.background = Some(Background { client, events, initial: started.then(|| draft.clone()), error: None });
+        self.background = Some(Background {
+            client,
+            events,
+            initial: started.then(|| (s(&reply, "id").into(), draft.clone())),
+            error: None,
+        });
         self.started = Some(util::now());
         self.question = None;
         self.agent = None;
@@ -86,6 +91,7 @@ impl Chat {
     pub(super) fn poll_background(&mut self) -> bool {
         let Some(mut bg) = self.background.take() else { return false };
         let mut changed = false;
+        let mut taken = vec![];
         let dir = self.dir.as_ref().unwrap();
         loop {
             let event = match bg.events.try_recv() {
@@ -112,12 +118,17 @@ impl Chat {
             match kind {
                 "question_drafts" => self.report_drafts(&bg.client, s(&event, "check")),
                 "returned" => {
-                    // Taken once they are all drafts of this window. A page's own message waits for that page.
+                    let ids: Vec<_> =
+                        event["messages"].as_array().into_iter().flatten().map(|m| s(m, "id").to_string()).collect();
+                    // A first message that never became a turn is a draft again, before those queued after it.
+                    if let Some(first) = bg.initial.take_if(|(id, _)| ids.contains(id)) {
+                        self.pending.push_front(first);
+                    }
+                    // Only this window's own. Another one's message, even with the same text, waits for that window.
                     let own: Vec<_> =
-                        self.pending.iter().chain(&bg.initial).filter_map(|d| Some(d.parts().ok()?.0)).collect();
-                    let texts = event["texts"].as_array().into_iter().flatten().filter_map(Value::as_str);
-                    if texts.clone().count() > 0 && texts.clone().all(|t| own.iter().any(|o| o.trim() == t)) {
-                        let _ = bg.client.post("received", json!({"id":event["return_id"]}));
+                        ids.into_iter().filter(|id| self.pending.iter().any(|(own, _)| own == id)).collect();
+                    if !own.is_empty() {
+                        taken.push(json!({"id":event["return_id"],"messages":own}));
                     }
                 }
                 "hello" | "queue_changed" | "unqueued" => {
@@ -145,7 +156,7 @@ impl Chat {
                 "user" => {
                     let queued = event["queued"] == true || event["queue_id"].is_string();
                     if queued {
-                        self.pending.pop_front();
+                        self.pending.retain(|(id, _)| *id != s(&event, "queue_id"));
                         if !self.queued.is_empty() {
                             self.queued.remove(0);
                         }
@@ -173,13 +184,7 @@ impl Chat {
                     if event["status"] == "error" {
                         bg.error = Some(s(&event, "summary").into());
                     }
-                    if let Some(draft) = bg.initial.take() {
-                        // After a stop the queued messages are listed too; after an error only this one can be.
-                        let unsent = event["not_sent"].as_array().map_or(0, Vec::len);
-                        if unsent > if event["status"] == "error" { 0 } else { self.queued.len() } {
-                            self.pending.push_front(draft);
-                        }
-                    }
+                    bg.initial = None;
                 }
                 "idle" => {
                     if let Some(problem) = event["problem"].as_str() {
@@ -215,8 +220,11 @@ impl Chat {
                 self.conv.entries.push(Entry::Note { text, error: true });
             }
         }
-        for draft in std::mem::take(&mut self.pending) {
+        for (_, draft) in std::mem::take(&mut self.pending) {
             self.give_back(draft);
+        }
+        for own in taken {
+            let _ = bg.client.post("received", own);
         }
         true
     }

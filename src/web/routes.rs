@@ -287,7 +287,7 @@ impl Hub {
                 for (id, sid) in d["returns"].as_object().into_iter().flatten() {
                     let open = sid.as_str().and_then(|sid| self.sessions.lock().unwrap().get(sid).cloned());
                     if let Some(c) = open {
-                        c.received(id);
+                        c.received(id, None);
                     }
                 }
                 Ok(saved)
@@ -361,8 +361,12 @@ impl Hub {
                         } else {
                             usercommands::expand_except(&c.cwd, text, c.trusted(), Some(RESERVED))
                         };
-                        let (result, seq) = c.send(expanded.as_deref().unwrap_or(text), images, mode, native)?;
-                        Ok(if native { json!({"result":result,"after":seq}) } else { json!({"result":result}) })
+                        let sent = c.send(expanded.as_deref().unwrap_or(text), images, mode, native)?;
+                        Ok(if native {
+                            json!({"result":sent.result,"after":sent.after,"id":sent.id})
+                        } else {
+                            json!({"result":sent.result})
+                        })
                     }
                     "branch" => c.branch(message_number(d)),
                     "undo" | "put-back" => {
@@ -394,7 +398,8 @@ impl Hub {
                         Ok(json!({"result":c.resume(turn)?}))
                     }
                     "received" => {
-                        c.received(s(d, "id"));
+                        let messages = d["messages"].as_array().and_then(|a| strings(a));
+                        c.received(s(d, "id"), messages.as_deref());
                         Ok(json!({"ok":true}))
                     }
                     "question-draft" => {

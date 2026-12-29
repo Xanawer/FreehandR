@@ -1876,29 +1876,64 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-#[test]
-fn undo_leaves_a_file_the_person_made_while_a_question_waited() {
-    let ask = json!({"wait": true, "questions": [{"title": "Go on?"}]});
-    let fake = serve(vec![responses_ask("q", ask), responses_text("Thanks.")]);
-    let app = App::start(Some(&fake));
-    let path = format!("/api/sessions/{}", new_session(&app));
-    app.ok(&format!("{path}/message"), json!({"text":"ask me"}));
+/// Wait for the question, and for the turn's checkpoint. Returns the question's ID.
+fn asked(app: &App, path: &str, title: &str) -> String {
     let mut id = String::new();
     wait_for("the question", || {
-        id = app.get(&path)["state"]["questions"][0]["id"].as_str().unwrap_or("").to_string();
-        !id.is_empty()
+        let request = app.get(path)["state"]["questions"][0].clone();
+        id = request["id"].as_str().unwrap_or("").to_string();
+        request["questions"][0]["title"] == title
     });
-    let store = app.home.join("snapshots");
-    wait_for("the checkpoint", || {
-        let list = app.home.join("sessions").join(path.rsplit('/').next().unwrap()).join("snapshots.json");
-        store.is_dir() && util::read_json(&list).is_ok_and(|v| v[0]["commit"].is_string())
-    });
-    std::fs::write(app.cwd.join("mine.txt"), "important").unwrap();
-    app.ok(&format!("{path}/answer"), json!({"id":id,"answers":["Yes"]}));
-    app.wait_idle(&path);
-    assert_eq!(app.get(&format!("{path}/rewind-preview?n=0"))["files"], json!([]));
-    app.post(&format!("{path}/undo"), json!({}));
-    assert_eq!(std::fs::read_to_string(app.cwd.join("mine.txt")).unwrap(), "important");
+    let list = app.home.join("sessions").join(path.rsplit('/').next().unwrap()).join("snapshots.json");
+    wait_for("the checkpoint", || util::read_json(&list).is_ok_and(|v| v[0]["commit"].is_string()));
+    id
+}
+
+#[test]
+fn undo_leaves_what_the_person_did_while_a_question_waited() {
+    let ask = |title: &str| json!({"wait": true, "questions": [{"title": title}]});
+    let read = |app: &App, name: &str| std::fs::read_to_string(app.cwd.join(name)).ok();
+    // What runs before the question, between the two, and after the last one.
+    for (n, commands) in [
+        [None; 3],
+        [None, None, Some("pwd")],
+        [Some("echo a > one"), None, None],
+        [Some("echo a > one"), Some("echo b >> one; echo b > two"), Some("echo c > three; echo c >> shared")],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call = |i: usize| commands[i].map(|c| responses_call(&format!("c{i}"), c));
+        let script = [
+            call(0),
+            Some(responses_ask("q1", ask("First?"))),
+            call(1),
+            Some(responses_ask("q2", ask("Second?"))),
+            call(2),
+            Some(responses_text("Done.")),
+        ];
+        let fake = serve(script.into_iter().flatten().collect());
+        let app = App::start(Some(&fake));
+        std::fs::write(app.cwd.join("shared"), "start\n").unwrap();
+        let path = format!("/api/sessions/{}", new_session(&app));
+        app.ok(&format!("{path}/message"), json!({"text":"ask me"}));
+        let id = asked(&app, &path, "First?");
+        std::fs::write(app.cwd.join("mine-1"), "important").unwrap();
+        app.ok(&format!("{path}/answer"), json!({"id":id,"answers":["Yes"]}));
+        let id = asked(&app, &path, "Second?");
+        std::fs::write(app.cwd.join("mine-2"), "important").unwrap();
+        std::fs::write(app.cwd.join("shared"), "start\nmine\n").unwrap();
+        app.ok(&format!("{path}/answer"), json!({"id":id,"answers":["Yes"]}));
+        app.wait_idle(&path);
+        let history = app.get(&path)["history"].to_string();
+        assert!(!history.contains("mine-1") && !history.contains("mine-2"), "case {n}: {history}");
+        app.post(&format!("{path}/undo"), json!({}));
+        for name in ["mine-1", "mine-2"] {
+            assert_eq!(read(&app, name).as_deref(), Some("important"), "case {n}: {name}");
+        }
+        assert_eq!(read(&app, "shared").as_deref(), Some("start\nmine\n"), "case {n}");
+        assert_eq!([read(&app, "one"), read(&app, "two"), read(&app, "three")], [None, None, None], "case {n}");
+    }
 }
 
 #[test]
@@ -1932,4 +1967,135 @@ fn stopping_keeps_queued_messages_for_a_page_that_was_closed() {
     assert_eq!((&back[0]["texts"], &back[0]["images"][0]["data"]), (&json!(["do this next"]), &json!(gif)));
     app.ok(&format!("{path}/received"), json!({"id":back[0]["return_id"]}));
     assert_eq!(app.get(&path)["returned"], json!([]));
+}
+
+#[test]
+fn returned_messages_outlive_the_service_and_are_taken_one_by_one() {
+    let fake = serve(vec![responses_ask("q", json!({"wait": true, "questions": [{"title": "Go on?"}]}))]);
+    let app = App::start(Some(&fake));
+    let path = format!("/api/sessions/{}", new_session(&app));
+    app.ok(&format!("{path}/message"), json!({"text":"ask me"}));
+    asked(&app, &path, "Go on?");
+    let gif = |n: u8| {
+        let raw = [b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".as_slice(), &[n]].concat();
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw)
+    };
+    let mut ids = vec![];
+    for n in [1, 2] {
+        let message = json!({"text":"look","mode":"steer","native":true,"images":[{"name":"a.gif","data":gif(n)}]});
+        ids.push(app.ok(&format!("{path}/message"), message)["id"].clone());
+    }
+    app.ok(&format!("{path}/interrupt"), json!({}));
+    app.wait_idle(&path);
+    let app = app.restart();
+    let back = app.get(&path)["returned"][0].clone();
+    assert_eq!(back["texts"], json!(["look", "look"]));
+    // The same words twice: only the message named goes, with its own image.
+    app.ok(&format!("{path}/received"), json!({"id":back["return_id"],"messages":[ids[0]]}));
+    let left = app.get(&path)["returned"][0].clone();
+    assert_eq!((&left["texts"], &left["images"][0]["data"]), (&json!(["look"]), &json!(gif(2))));
+    assert_eq!(left["images"].as_array().unwrap().len(), 1);
+    let app = app.restart();
+    app.ok(&format!("{path}/received"), json!({"id":back["return_id"],"messages":[ids[1]]}));
+    assert_eq!(app.restart().get(&path)["returned"], json!([]));
+}
+
+#[test]
+fn a_pull_request_names_the_repository_its_commits_are_in() {
+    let (tmp, cwd, home, mut cmd) = sandbox();
+    let bin = home.parent().unwrap().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // Nothing is pushed anywhere, and no pull request is opened.
+    let real = util::which("git").unwrap();
+    let log = bin.join("log");
+    for (name, script) in [
+        (
+            "git",
+            format!(
+                "for a in \"$@\"; do [ \"$a\" = push ] && echo \"push $*\" >> {0} && exit 0; done\nexec {1} \"$@\"",
+                log.display(),
+                real.display()
+            ),
+        ),
+        (
+            "gh",
+            format!(
+                "[ \"$2\" = create ] && echo \"gh $*\" >> {}\necho https://github.com/team/project/pull/1",
+                log.display()
+            ),
+        ),
+    ] {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    cmd.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+    let app = App::launch(tmp, cwd, home, cmd);
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new(&real);
+        cmd.current_dir(&app.cwd).args(["-c", "user.name=a", "-c", "user.email=a@b"]).args(args);
+        let out = cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        assert!(out.status.success(), "{args:?} {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    git(&["remote", "add", "origin", "https://github.com/team/project.git"]);
+    git(&["remote", "add", "fork", "git@github.com:Person/project.git"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+    git(&["checkout", "-q", "-b", "topic"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "work"]);
+    git(&["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+    git(&["branch", "-q", "--set-upstream-to=origin/topic"]);
+    git(&["config", "branch.topic.pushRemote", "fork"]);
+    let session = new_session(&app);
+    let summary = || app.get(&format!("/api/workbench/git-summary?session={session}"));
+    let create = |expect: &str| {
+        let _ = std::fs::remove_file(&log);
+        let open = json!({"session":session,"action":"create-pr","confirm":true,"expect":expect});
+        let (status, made) = app.post("/api/workbench/git", open);
+        assert_eq!(status, 200, "{made}");
+        std::fs::read_to_string(&log).unwrap()
+    };
+    // Nothing to push: the commits are where the upstream says, whatever a push would do.
+    let state = summary();
+    assert_eq!((&state["push_to"], &state["push_repo"]), (&json!("fork/topic"), &json!("person/project")));
+    let ran = create("fork/topic");
+    assert!(!ran.contains("push ") && ran.contains("--head topic --base main"), "{ran}");
+    // Something to push: it goes to the fork, and the request is from there.
+    git(&["commit", "-q", "--allow-empty", "-m", "more"]);
+    let ran = create("fork/topic");
+    assert!(ran.contains("-- fork refs/heads/topic:refs/heads/topic"), "{ran}");
+    assert!(ran.contains("--head person:topic --base main"), "{ran}");
+    // A remote that pushes to another address than it reads from.
+    git(&["config", "--unset", "branch.topic.pushRemote"]);
+    git(&["remote", "set-url", "--push", "origin", "https://github.com/person/project.git"]);
+    let state = summary();
+    assert_eq!((&state["push_to"], &state["push_repo"]), (&json!("origin/topic"), &json!("person/project")));
+    let ran = create("origin/topic");
+    assert!(ran.contains("--head person:topic --base main"), "{ran}");
+    // The usual case stays as it was.
+    git(&["config", "--unset", "remote.origin.pushurl"]);
+    assert_eq!(summary()["push_repo"], Value::Null);
+    assert!(create("origin/topic").contains("--head topic --base main"));
+}
+
+#[test]
+fn a_turn_whose_pause_could_not_be_saved_is_not_offered_for_undo() {
+    let ask = json!({"wait": true, "questions": [{"title": "Go on?"}]});
+    let script = vec![responses_ask("q", ask), responses_call("c", "echo a > made"), responses_text("Done.")];
+    let fake = serve(script);
+    let app = App::start(Some(&fake));
+    let path = format!("/api/sessions/{}", new_session(&app));
+    app.ok(&format!("{path}/message"), json!({"text":"ask me"}));
+    let id = asked(&app, &path, "Go on?");
+    std::fs::write(app.cwd.join("mine"), "important").unwrap();
+    let store = std::fs::read_dir(app.home.join("snapshots")).unwrap().flatten().find(|d| d.path().is_dir()).unwrap();
+    let slow = util::FileLock::exclusive(&store.path().join("freehand.lock")).unwrap();
+    app.ok(&format!("{path}/answer"), json!({"id":id,"answers":["Yes"]}));
+    wait_for("the command, which does not wait for long", || app.cwd.join("made").exists());
+    drop(slow);
+    app.wait_idle(&path);
+    assert_eq!(app.post(&format!("{path}/undo"), json!({})).0, 409);
+    assert!(app.cwd.join("made").exists() && app.cwd.join("mine").exists());
 }
