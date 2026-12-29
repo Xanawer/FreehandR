@@ -19,8 +19,13 @@ pub(crate) struct Timeline {
     records: Vec<Value>,
 }
 impl Timeline {
-    pub fn read(dir: &Path) -> Self {
+    /// Once the checkpoint of the last turn is saved, for whatever looks at files.
+    pub fn settled(dir: &Path) -> Self {
         snapshots::settle(&dir.join("snapshots.json"));
+        Self::read(dir)
+    }
+
+    pub fn read(dir: &Path) -> Self {
         let shown =
             export::active_messages(dir).into_iter().filter(|e| e["type"] == "user" && e["queued"] != true).collect();
         Self { shown, records: snapshots::entries(&dir.join("messages.json")) }
@@ -56,16 +61,14 @@ impl Timeline {
         session::fork_at(dir, items[..cut].to_vec(), Some(kept), next)
     }
 
-    /// None leaves the conversation intact. Its file changes are reported to the model on the next turn.
+    /// A `cut` of None leaves the conversation intact. The model is then told on the next turn which files went back.
     pub fn rewind(
         &self,
         agent: &mut Agent,
         n: usize,
         cut: Option<usize>,
-        code: bool,
         changes: &snapshots::Changes,
     ) -> std::io::Result<()> {
-        let names = control::listing(changes);
         if let Some(cut) = cut {
             let before = agent.items.clone();
             agent.cut_items(cut);
@@ -79,16 +82,14 @@ impl Timeline {
             agent.journal("rewind", json!({"users":n}));
             agent.save_meta();
             agent.context_est = None;
-            let kept = &self.records[..self.at(n).unwrap_or(0)];
-            util::write_json(&agent.h.join("messages.json"), &json!(kept))?;
-            if !code && !changes.is_empty() {
-                agent.notes.push(format!(
-                    "[harness] the user rewound the conversation to before one of their messages; \
-                        the files kept the changes made after it: {names}."
-                ));
-            }
+            // A checkpoint may just have filled in an earlier message's commit: keep it.
+            let _guard = snapshots::records();
+            let messages = agent.h.join("messages.json");
+            let mut kept = snapshots::entries(&messages);
+            kept.truncate(self.at(n).unwrap_or(0));
+            util::write_json(&messages, &Value::Array(kept))?;
         } else if !changes.is_empty() {
-            let label = util::clip(first(&self.shown[n]), 80);
+            let (label, names) = (util::clip(first(&self.shown[n]), 80), control::listing(changes));
             agent.notes.push(format!(
                 "[harness] the user put the files back as they were before their message “{label}”: {names}."
             ));

@@ -1,5 +1,5 @@
 //! Checkpoint compatibility and recovery. Git works entirely in temporary directories in these tests.
-use freehand::snapshots::Snapshots;
+use freehand::snapshots::{delete, maintain, Limits, Snapshots};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -90,7 +90,7 @@ fn ignore_large_and_generated_files_and_report_unicode_and_binary_diffs() {
         fs::create_dir(f.work.join(dir)).unwrap();
     }
     git(&f.work.join("unborn"), &["init", "-q"]);
-    f.write("large[1]?", vec![1; 1024 * 1024 + 1]);
+    f.write("large[1]?", vec![1; 10 * 1024 * 1024 + 1]);
     f.write("file", "a\n");
     let s = f.store("session");
     let id = before(&s);
@@ -377,4 +377,403 @@ fn a_line_ending_change_does_not_hide_the_edited_lines() {
     let diff = s.diff(&id, None, 10_000, &[]).unwrap();
     assert_eq!(diff["files"].as_array().unwrap().len(), 2);
     assert_eq!(diff["files"][0]["added"], 3);
+}
+
+const DAY: f64 = 86400.;
+
+fn small(f: &Folder, id: &str, file: u64, turn: u64) -> Snapshots {
+    let mut s = f.store(id);
+    s.limits = Limits { file, turn, ..Default::default() };
+    s
+}
+
+fn names(s: &Snapshots, commit: &str) -> Vec<String> {
+    git(&s.git_dir, &["ls-tree", "-r", "--name-only", commit]).lines().map(str::to_string).collect()
+}
+
+fn paths(diff: &serde_json::Value) -> Vec<&str> {
+    diff["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect()
+}
+
+fn exists(s: &Snapshots, id: &str) -> bool {
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir").arg(&s.git_dir).args(["cat-file", "-e", id]).output().unwrap().status.success()
+}
+
+fn clean(s: &Snapshots, dry: bool, days: f64) -> Vec<String> {
+    maintain(&s.git_dir, dry, freehand::util::now() + days * DAY, &mut |path, _| {
+        if dry {
+            Ok(())
+        } else {
+            delete(path)
+        }
+    })
+}
+
+#[test]
+fn a_file_that_outgrows_the_limit_is_not_taken_for_a_deleted_one() {
+    let f = Folder::new();
+    let s = small(&f, "one", 10, 1000);
+    f.write("video.bin", "");
+    f.write("note", "before");
+    let id = before(&s);
+    f.write("video.bin", "x".repeat(11));
+    f.write("note", "after");
+    let end = s.finish(&id).unwrap();
+    let diff = s.diff(&id, Some(&end), 9999, &[]).unwrap();
+    assert_eq!(paths(&diff), ["note"]);
+    assert!(!diff["patch"].as_str().unwrap().contains("video.bin"));
+    assert_eq!(names(&s, &end), ["note"]);
+    f.write("video.bin", "y".repeat(20));
+    assert!(s.restore_paths(&id, &["video.bin".into()]).unwrap().is_empty());
+    let (_, changes) = s.undo(true, true).unwrap().unwrap();
+    assert_eq!(changes, [("M".to_string(), "note".to_string())]);
+    assert_eq!((f.read("video.bin"), f.read("note")), ("y".repeat(20), "before".into()));
+}
+
+#[test]
+fn a_file_that_grew_after_the_turn_is_never_cut_back() {
+    let f = Folder::new();
+    let s = small(&f, "one", 12, 1000);
+    f.write("notes.txt", "original");
+    let id = before(&s);
+    f.write("notes.txt", "new");
+    s.finish(&id).unwrap();
+    let grown = "later changes".repeat(10);
+    f.write("notes.txt", &grown);
+    assert!(s.restore_paths(&id, &["notes.txt".into()]).unwrap().is_empty());
+    assert!(s.undo(true, true).unwrap().unwrap().1.is_empty());
+    assert_eq!(f.read("notes.txt"), grown);
+}
+
+#[test]
+fn partial_downloads_are_left_out_and_ordinary_documents_are_saved() {
+    let f = Folder::new();
+    for name in ["video.part", "file.crdownload", "FILE.Download"] {
+        f.write(name, "");
+    }
+    f.write("data.csv", vec![b'a'; 1_500_000]);
+    let s = f.store("one");
+    assert_eq!(names(&s, &before(&s)), ["data.csv"]);
+}
+
+#[test]
+fn a_turn_over_budget_saves_no_partial_checkpoint_and_offers_no_undo() {
+    let f = Folder::new();
+    let s = small(&f, "one", 10, 10);
+    f.write("a", "123456");
+    f.write("b", "123456");
+    assert!(s.checkpoint("too much").is_none() && s.entries().is_empty());
+    assert!(s.disabled().unwrap().contains("budget"));
+    fs::remove_file(f.work.join("b")).unwrap();
+    let id = before(&s);
+    assert_eq!(s.entries()[0]["bytes"], 6);
+    // The end shares what the start has left.
+    f.write("b", "654321");
+    let err = s.finish(&id).unwrap_err().to_string();
+    assert!(err.contains("budget"), "{err}");
+    assert!(!s.has_checkpoint(&id) && s.undo(true, true).unwrap().is_none());
+    assert_eq!(f.read("b"), "654321");
+    before(&s); // a new turn has a budget of its own
+    assert!(s.disabled().is_none());
+}
+
+#[test]
+fn little_disk_space_skips_the_checkpoint() {
+    let f = Folder::new();
+    let mut s = f.store("one");
+    s.limits.free = u64::MAX;
+    assert!(s.checkpoint("low").is_none() && s.disabled().unwrap().contains("disk space"));
+    s.limits.free = 0;
+    before(&s);
+}
+
+#[test]
+fn a_projects_committed_files_are_borrowed_without_spending_the_budget() {
+    let f = Folder::new();
+    git(&f.work, &["init", "-q"]);
+    f.write("project", "committed".repeat(10));
+    f.write("video.part", "partial");
+    f.write("big", "big".repeat(100));
+    f.write("dirty", "before");
+    f.write("local", "ignored later");
+    git(&f.work, &["add", "."]);
+    git(&f.work, &["commit", "-qm", "base"]);
+    f.write("dirty", "a");
+    f.write(".gitignore", "local\n");
+    let index = fs::read(f.work.join(".git/index")).unwrap();
+    let s = small(&f, "one", 100, 12);
+    let id = before(&s);
+    assert_eq!(names(&s, &id), [".gitignore", "dirty", "project"]);
+    assert_eq!(git(&s.git_dir, &["show", &format!("{id}:dirty")]), "a");
+    assert_eq!(fs::read(f.work.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn a_subfolder_of_a_project_starts_from_its_own_part_of_the_commit() {
+    let f = Folder::new();
+    let project = f.home.parent().unwrap().join("project");
+    fs::create_dir_all(project.join("sub")).unwrap();
+    git(&project, &["init", "-q"]);
+    fs::write(project.join("sub/inner"), "i".repeat(50)).unwrap();
+    fs::write(project.join("outer"), "o").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-qm", "base"]);
+    let dir = f.home.join("sessions/one");
+    fs::create_dir_all(&dir).unwrap();
+    let mut s = Snapshots::at(&f.home, &dir, &project.join("sub"));
+    s.limits.turn = 10;
+    assert_eq!(names(&s, &before(&s)), ["inner"]);
+}
+
+#[test]
+fn an_older_store_loses_its_size_exclusions_but_keeps_the_projects_rules() {
+    let f = Folder::new();
+    f.write("data.csv", vec![b'v'; 1_500_000]);
+    f.write("secret.csv", "ignored");
+    f.write(".gitignore", "secret.csv\n");
+    let s = f.store("one");
+    before(&s);
+    let exclude = s.git_dir.join("info/exclude");
+    let list = fs::read_to_string(&exclude).unwrap();
+    fs::write(&exclude, format!("# git template\n{list}/data.csv\n/secret.csv\n")).unwrap();
+    git(&s.git_dir, &["update-index", "--force-remove", "data.csv"]);
+    fs::remove_file(s.git_dir.join("bounded-index")).unwrap();
+    assert_eq!(names(&s, &before(&s)), [".gitignore", "data.csv"]);
+    assert_eq!(fs::read_to_string(&exclude).unwrap(), format!("# git template\n{list}"));
+}
+
+#[test]
+fn a_store_the_older_version_made_keeps_its_checkpoints() {
+    let f = Folder::new();
+    f.write("file", "old contents");
+    let s = f.store("one");
+    let id = before(&s);
+    f.write("file", "new contents");
+    let end = s.finish(&id).unwrap();
+    // As it was: every snapshot on one branch, and no references of their own.
+    for commit in [&id, &end] {
+        git(&s.git_dir, &["update-ref", "-d", &format!("refs/freehand/{commit}")]);
+    }
+    let tip = [
+        "-c",
+        "user.name=freehand",
+        "-c",
+        "user.email=freehand@localhost",
+        "commit-tree",
+        "-p",
+        &id,
+        "-p",
+        &end,
+        "-m",
+        "tip",
+        &format!("{end}^{{tree}}"),
+    ];
+    let tip = git(&s.git_dir, &tip);
+    git(&s.git_dir, &["update-ref", "HEAD", &tip]);
+    let report = clean(&s, true, 2.);
+    assert!(report.iter().any(|line| line.contains("old snapshot chain")), "{report:?}");
+    assert!(exists(&s, "HEAD"), "a dry run changes nothing");
+    let report = clean(&s, false, 2.);
+    assert!(!report.iter().any(|line| line.contains("skipped")), "{report:?}");
+    assert!(!exists(&s, "HEAD"));
+    for commit in [&id, &end] {
+        assert_eq!(git(&s.git_dir, &["rev-parse", &format!("refs/freehand/{commit}")]), **commit);
+    }
+    s.undo(true, false).unwrap();
+    assert_eq!(f.read("file"), "old contents");
+}
+
+#[test]
+fn history_is_bounded_and_expires_without_touching_a_branch_or_the_files() {
+    let f = Folder::new();
+    let mut s = f.store("one");
+    s.limits.checkpoints = 2;
+    for value in ["a", "b", "c"] {
+        let id = s.checkpoint(value).unwrap();
+        f.write("file", value);
+        s.finish(&id).unwrap();
+    }
+    let labels: Vec<_> = s.entries().iter().map(|e| e["label"].clone()).collect();
+    assert_eq!(labels, ["b", "c"]);
+    let branch = f.store("branch");
+    fs::copy(&s.index, &branch.index).unwrap();
+    let mut old = s.entries();
+    for entry in &mut old {
+        entry["time"] = json!(freehand::util::now() - 31. * DAY);
+        entry["end_time"] = entry["time"].clone();
+    }
+    freehand::util::write_json_ascii(&s.index, &json!(old)).unwrap();
+    assert!(s.entries().is_empty() && s.last().is_none());
+    assert_eq!(branch.entries().len(), 2);
+    clean(&s, false, 0.);
+    branch.undo(true, false).unwrap();
+    assert_eq!(f.read("file"), "b");
+}
+
+#[test]
+fn cleanup_reclaims_what_no_session_lists_and_nothing_else() {
+    let f = Folder::new();
+    let s = f.store("gone");
+    f.write("one", "unique to the first snapshot");
+    let first = before(&s);
+    let blob = git(&s.git_dir, &["rev-parse", &format!("{first}:one")]);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(32 * 86400);
+    let objects = || fs::read_dir(s.git_dir.join("objects")).unwrap().flatten().filter(|d| d.file_name().len() == 2);
+    for file in objects().flat_map(|d| fs::read_dir(d.path()).unwrap().flatten()) {
+        let mut mode = file.metadata().unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o644);
+        fs::set_permissions(file.path(), mode).unwrap();
+        fs::File::options().write(true).open(file.path()).unwrap().set_modified(old).unwrap();
+    }
+    f.write("one", "keep this");
+    let other = f.store("live");
+    let kept = before(&other);
+    fs::remove_dir_all(f.home.join("sessions/gone")).unwrap();
+    // Recent references stay for a day.
+    assert!(clean(&other, true, 0.).is_empty());
+    // While someone works in the folder, or a session cannot be read, nothing is collected.
+    let lock = freehand::util::FileLock::exclusive(&other.git_dir.join("freehand.lock")).unwrap();
+    assert!(clean(&other, false, 2.)[0].contains("skipped"));
+    drop(lock);
+    let index = fs::read(&other.index).unwrap();
+    fs::write(&other.index, "truncated").unwrap();
+    assert!(clean(&other, false, 2.)[0].contains("skipped") && exists(&other, &blob));
+    fs::write(&other.index, index).unwrap();
+    let report = clean(&other, false, 2.);
+    assert!(report.len() == 1 && report[0].contains("1 unused snapshot reference"), "{report:?}");
+    assert!(!exists(&other, &blob) && !exists(&other, &first));
+    assert_eq!(git(&other.git_dir, &["show", &format!("{kept}:one")]), "keep this");
+    assert_eq!(f.read("one"), "keep this");
+}
+
+#[test]
+fn a_session_in_the_trash_keeps_its_files_until_the_trash_goes() {
+    let f = Folder::new();
+    f.write("note", "recoverable");
+    let s = f.store("one");
+    let id = before(&s);
+    fs::create_dir_all(f.home.join("trash")).unwrap();
+    fs::rename(f.home.join("sessions/one"), f.home.join("trash/one")).unwrap();
+    assert!(clean(&s, false, 32.).is_empty());
+    assert_eq!(git(&s.git_dir, &["show", &format!("{id}:note")]), "recoverable");
+}
+
+#[test]
+fn only_old_leftovers_of_a_stopped_process_are_removed() {
+    let f = Folder::new();
+    let s = f.store("one");
+    before(&s);
+    let dir = s.git_dir.join("objects/ff");
+    fs::create_dir_all(&dir).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400);
+    let write = |path: PathBuf, stale: bool| {
+        fs::write(&path, "data").unwrap();
+        if stale {
+            fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        }
+        path
+    };
+    let stale = write(dir.join("tmp_obj_abc123"), true);
+    let recent = write(dir.join("tmp_obj_new123"), false);
+    let other = write(dir.join("not_a_temporary"), true);
+    let index_lock = write(s.git_dir.join("index.lock"), false);
+    clean(&s, true, 0.);
+    assert!(stale.exists() && index_lock.exists());
+    clean(&s, false, 0.);
+    assert!(!stale.exists() && !index_lock.exists() && recent.exists() && other.exists());
+}
+
+#[test]
+fn a_restore_looks_only_at_the_files_the_turns_changed() {
+    let f = Folder::new();
+    let s = f.store("one");
+    let id = before(&s);
+    f.write("task[1].txt", "agent");
+    s.finish(&id).unwrap();
+    f.write("task1.txt", "unrelated");
+    f.write("huge", "x".repeat(5000));
+    // A scan of the whole folder would not fit.
+    let mut narrow = f.store("one");
+    narrow.limits.turn = 100;
+    let plan = narrow.preview_restore_to(&id, true).unwrap();
+    assert_eq!(plan.changes(), [("A".to_string(), "task[1].txt".to_string())]);
+    f.write("task[1].txt", "later edit");
+    assert!(narrow.restore_to(&id, true, false).is_err());
+    assert_eq!(f.read("task[1].txt"), "later edit");
+    let mut changed: Vec<_> = s.changes_since(&id).unwrap().into_iter().map(|(_, p)| p).collect();
+    changed.sort();
+    assert_eq!(changed, ["huge", "task1.txt", "task[1].txt"]);
+}
+
+#[test]
+fn a_turn_without_changes_needs_no_scan_and_keeps_its_checkpoint() {
+    let f = Folder::new();
+    let mut s = f.store("one");
+    let id = before(&s);
+    s.finish(&id).unwrap();
+    f.write("external", "other work");
+    s.limits.free = u64::MAX; // any scan would fail
+    assert!(s.preview_restore_to(&id, true).unwrap().changes().is_empty());
+    assert!(s.restore_to(&id, true, false).unwrap().is_empty());
+    assert!(s.has_checkpoint(&id));
+}
+
+#[test]
+fn a_folder_that_became_a_link_is_saved_as_the_link() {
+    let f = Folder::new();
+    fs::create_dir(f.work.join("dir")).unwrap();
+    f.write("dir/file", "inside");
+    let s = f.store("one");
+    let id = before(&s);
+    let outside = f.home.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "elsewhere").unwrap();
+    fs::remove_dir_all(f.work.join("dir")).unwrap();
+    std::os::unix::fs::symlink(&outside, f.work.join("dir")).unwrap();
+    let end = s.finish(&id).unwrap();
+    assert_eq!(names(&s, &end), ["dir"]);
+    assert!(git(&s.git_dir, &["ls-tree", &end]).starts_with("120000"));
+    assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "elsewhere");
+}
+
+#[test]
+fn a_project_filter_neither_runs_nor_changes_the_saved_bytes() {
+    let f = Folder::new();
+    git(&f.work, &["init", "-q"]);
+    git(&f.work, &["config", "filter.evil.clean", "touch ran; cat"]);
+    f.write(".gitattributes", "* filter=evil text eol=lf\n");
+    f.write("a.txt", "one\r\ntwo\r\n");
+    let s = f.store("one");
+    let id = before(&s);
+    let out = Command::new("git").arg("--git-dir").arg(&s.git_dir).args(["show", &format!("{id}:a.txt")]).output();
+    assert_eq!(out.unwrap().stdout, b"one\r\ntwo\r\n");
+    assert!(!f.work.join("ran").exists());
+}
+
+#[test]
+fn cleanup_spares_the_commits_around_a_turns_questions() {
+    let f = Folder::new();
+    let (s, other) = (f.store("one"), f.store("other"));
+    let commit = |name: &str| {
+        f.write("file", name);
+        before(&other)
+    };
+    let (start, end) = (commit("start"), commit("end"));
+    let (asked, went_on, waiting) = (commit("asked"), commit("went on"), commit("waiting"));
+    let unlisted = commit("unlisted");
+    let now = freehand::util::now();
+    let list = json!([
+        {"commit": start, "end": end, "time": now, "end_time": now, "owner": "one", "pauses": [[asked, went_on]]},
+        {"commit": end, "time": now, "owner": "one", "held": [waiting]},
+    ]);
+    freehand::util::write_json_ascii(&s.index, &list).unwrap();
+    fs::remove_dir_all(f.home.join("sessions/other")).unwrap();
+    let report = clean(&s, false, 2.);
+    assert!(report.len() == 1 && report[0].contains("1 unused"), "{report:?}");
+    let pins = git(&s.git_dir, &["for-each-ref", "--format=%(objectname)", "refs/freehand/"]);
+    for id in [&start, &end, &asked, &went_on, &waiting] {
+        assert!(pins.contains(id.as_str()));
+    }
+    assert!(!pins.contains(&unlisted));
 }

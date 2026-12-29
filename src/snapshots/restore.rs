@@ -343,10 +343,10 @@ impl Snapshots {
         super::settle(&self.index);
         let _guard = self.lock()?;
         let list = self.entries();
-        let at = list
-            .iter()
-            .position(|v| v["commit"] == commit)
-            .ok_or_else(|| Error::Failed("Unknown checkpoint.".into()))?;
+        let at = list.iter().position(|v| v["commit"] == commit).ok_or_else(|| {
+            let gone = "That file checkpoint is no longer in this session; only the conversation can go back.";
+            Error::Failed(gone.into())
+        })?;
         let rows = &list[at..];
         if rows.iter().any(|e| e["end"].as_str().is_none()) {
             if require_end || rows.iter().any(|e| e["end"].is_null() && !e["owner"].is_null()) {
@@ -358,27 +358,37 @@ impl Snapshots {
             }
             return self.direct_plan(commit, None, list, Some(at));
         }
-        self.check_overlap(rows)?;
-        let now = self.commit("before safe restore")?;
         let mut paths = BTreeSet::new();
-        let mut ids = BTreeSet::from([now.as_str()]);
+        let mut ids = BTreeSet::new();
         let mut turns = vec![];
         for entry in rows {
             turns.extend(spans(entry)?);
         }
         for &(before, after) in &turns {
             ids.extend([before, after]);
-            paths.extend(self.pairs(before, after, &[])?.into_iter().map(|(_, p)| p));
+            if before != after {
+                paths.extend(self.pairs(before, after, &[])?.into_iter().map(|(_, p)| p));
+            }
         }
         let paths: Vec<_> = paths.into_iter().collect();
+        if paths.is_empty() {
+            // These turns changed nothing, so there is no need to look at the folder.
+            let now = id(rows.last().unwrap(), "end")?.to_string();
+            return Ok(Restore { now, index: self.index.clone(), entries: list, truncate: Some(at), steps: vec![] });
+        }
+        self.check_overlap(rows)?;
+        let (now, _) = self.commit_some("before safe restore", false, Some(&paths), self.limits.turn)?;
+        ids.insert(now.as_str());
         let trees = ids.into_iter().map(|id| Ok((id, self.tree(id, &paths)?))).collect::<Result<BTreeMap<_, _>>>()?;
         let blobs = self.load_blobs(trees.values());
-        let left_out = turns
-            .iter()
-            .map(|(before, _)| Ok((*before, self.left_out(before)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let left_out = trees.keys().map(|id| Ok((*id, self.left_out(id)?))).collect::<Result<BTreeMap<_, _>>>()?;
         let mut steps = vec![];
         for path in paths {
+            // A file that grew past the limit was not deleted, whatever its checkpoints hold.
+            let outgrown = |id: &str| !trees[id].contains_key(&path) && left_out[id].has(&path);
+            if outgrown(&now) || turns.iter().any(|(from, to)| trees[from].contains_key(&path) && outgrown(to)) {
+                continue;
+            }
             let current = self.version_with(&trees[now.as_str()], &path, &blobs)?;
             let mut result = current.clone();
             let (mut kept, mut conflict) = (false, false);

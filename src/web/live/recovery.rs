@@ -21,6 +21,10 @@ impl Conversation {
     fn idle<T>(&self, change: bool, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         // A text reply can end before its checkpoint is saved. Wait for it before, not under, the lock.
         snapshots::settle(&self.dir.join("snapshots.json"));
+        self.at_rest(change, f)
+    }
+
+    fn at_rest<T>(&self, change: bool, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         let mut inner = self.inner.lock().unwrap();
         if inner.shell.is_some() || self.closed.load(Ordering::Acquire) {
             return Err(Error::refused(BUSY));
@@ -171,28 +175,30 @@ impl Conversation {
     }
 
     pub fn rewind(&self, n: usize, what: &str, force: bool) -> Result<Value> {
-        self.idle(true, |session| {
+        let code = matches!(what, "both" | "code");
+        let talk = matches!(what, "both" | "conversation");
+        if !code && !talk {
+            return Err(Error::refused(NO_MESSAGE));
+        }
+        if code {
+            snapshots::settle(&self.dir.join("snapshots.json"));
+        }
+        self.at_rest(true, |session| {
             let t = Timeline::read(&self.dir);
             let user = t.shown.get(n).ok_or_else(|| Error::refused(NO_MESSAGE))?;
-            let code = matches!(what, "both" | "code");
-            let talk = matches!(what, "both" | "conversation");
-            if !code && !talk {
-                return Err(Error::refused(NO_MESSAGE));
-            }
             let cut = if talk {
-                t.cut(&session.agent.items, n).ok_or_else(|| {
+                Some(t.cut(&session.agent.items, n).ok_or_else(|| {
                     Error::refused(
                         "A context edit took this message out of the transcript; only the files can go back.",
                     )
-                })?
+                })?)
             } else {
-                0
+                None
             };
-            let commit = t.commit(n).filter(|_| self.snaps.disabled().is_none());
+            let commit =
+                t.commit(n).filter(|id| code && self.snaps.disabled().is_none() && self.snaps.has_checkpoint(id));
             let (mut changes, mut overwritten) = (vec![], vec![]);
-            if !code {
-                changes = commit.and_then(|id| self.snaps.changes_since(id).ok()).unwrap_or_default();
-            } else if let Some(id) = commit.filter(|id| self.snaps.has_checkpoint(id)) {
+            if let Some(id) = commit {
                 // The plan alone says what goes back, as in the preview: files can be as they were at the start and
                 // still differ from what the person made of them while a question waited.
                 changes = self.snaps.restore_to(id, true, force).map_err(restored)?;
@@ -203,13 +209,12 @@ impl Conversation {
             if !talk && changes.is_empty() {
                 return Err(Error::refused("The files have not changed since this message."));
             }
-            let agent = &mut session.agent;
-            t.rewind(agent, n, talk.then_some(cut), code, &changes)?;
+            t.rewind(&mut session.agent, n, cut, &changes)?;
             if talk {
                 self.questions.clear();
             }
             Ok(json!({"text":if talk {s(user,"text")}else{""},"conversation":talk,
-                "files":if code{changes.len()}else{0},"overwritten":overwritten,
+                "files":changes.len(),"overwritten":overwritten,
                 "pictures":if talk{user["pictures"].clone()}else{json!([])},"history":control::history(&self.dir)}))
         })
     }

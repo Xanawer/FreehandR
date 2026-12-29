@@ -447,6 +447,10 @@ models.dev at most once a day, and `freehand models --sync` fetches them now. `f
 runs a live provider test that can incur charges. `freehand stats` and `freehand doctor` work offline.
 `freehand gc --dry-run` previews cleanup.
 
+Undo covers files up to 10 MiB, and up to 100 MiB of changes per turn. Ignored files, partial downloads and folders
+such as `node_modules` are left out. A session keeps its last 100 file checkpoints, and they expire after 30 days
+without a new one. Conversations and your own files are never removed by this.
+
 ### RTK and PXPipe
 
 Choose **Settings → Token savings** in the Mac app or **Settings → General → Token savings** in the browser

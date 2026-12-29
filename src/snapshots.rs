@@ -1,10 +1,15 @@
 //! Working-directory checkpoints. Sessions in the same folder share a private Git store, never the project's
 //! index, hooks or refs. File operations and updates to the per-session index are under the same cross-process lock.
+mod maintain;
 mod restore;
+mod stage;
+pub use maintain::{delete, maintain};
 pub use restore::Restore;
+use stage::free_space;
+pub use stage::Limits;
 mod turn;
 pub use turn::Checkpoint;
-pub(crate) use turn::{settle, settle_all};
+pub(crate) use turn::{records, settle, settle_all};
 
 use crate::process::capture;
 use crate::runtime::auth;
@@ -12,8 +17,8 @@ use crate::util::{self, FileLock};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
@@ -22,7 +27,8 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const LIMIT: usize = 64 * 1024 * 1024;
-const LARGE: u64 = 1024 * 1024;
+/// A session's file history expires this long after its last checkpoint.
+const RETENTION: f64 = 30. * 86400.;
 const IGNORE: &str = "node_modules/\n.venv/\nvenv/\n__pycache__/\n*.pyc\n.mypy_cache/\n.pytest_cache/\n\
     .ruff_cache/\n.tox/\n.DS_Store\n";
 /// How long a first command waits for the files' snapshot before it runs without one.
@@ -38,6 +44,8 @@ pub enum Error {
     Conflict(Vec<String>),
     Disabled(String),
     Timeout,
+    /// Too much for a snapshot, or too little disk space.
+    Limit(String),
     Failed(String),
 }
 
@@ -57,7 +65,7 @@ impl std::fmt::Display for Error {
                 )
             }
             Self::Timeout => write!(f, "snapshot took longer than {}s (too many files?)", TIMEOUT.as_secs()),
-            Self::Disabled(text) | Self::Failed(text) => write!(f, "{text}"),
+            Self::Disabled(text) | Self::Limit(text) | Self::Failed(text) => write!(f, "{text}"),
         }
     }
 }
@@ -126,6 +134,7 @@ pub struct Snapshots {
     pub git_dir: PathBuf,
     pub index: PathBuf,
     pub workdir: PathBuf,
+    pub limits: Limits,
     home: PathBuf,
     ignore_case: bool,
     state: Arc<Mutex<State>>,
@@ -188,20 +197,6 @@ fn git_text(out: Output) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn literal(path: &str) -> Result<String> {
-    if path.contains(['\n', '\r']) {
-        return Err(Error::Failed("cannot exclude a filename with a line break".into()));
-    }
-    let mut escaped = String::new();
-    for (i, ch) in path.char_indices() {
-        if "*?[]\\!#".contains(ch) || (ch == ' ' && i + 1 == path.len()) {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    Ok(escaped)
-}
-
 fn name(path: &Path) -> &str {
     path.file_name().and_then(OsStr::to_str).unwrap_or("")
 }
@@ -245,6 +240,17 @@ pub fn entries(path: &Path) -> Vec<Value> {
     util::read_json(path).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
 
+/// A session's list without what has expired. The time starts at the last recorded boundary, not at an undo.
+fn retained(mut entries: Vec<Value>, most: usize, now: f64) -> Vec<Value> {
+    let time = |e: &Value| e["end_time"].as_f64().or(e["time"].as_f64()).unwrap_or_default();
+    let last = entries.iter().map(time).fold(0., f64::max);
+    if last > 0. && last < now - RETENTION {
+        return vec![];
+    }
+    entries.drain(..entries.len().saturating_sub(most));
+    entries
+}
+
 impl Snapshots {
     pub fn new(session: &Path, cwd: &Path) -> Self {
         Self::at(&auth::home(), session, cwd)
@@ -269,6 +275,7 @@ impl Snapshots {
             git_dir,
             index: session.join("snapshots.json"),
             workdir,
+            limits: Limits::default(),
             home,
             ignore_case,
             state: Arc::new(Mutex::new(state)),
@@ -279,9 +286,10 @@ impl Snapshots {
         self.state.lock().unwrap().disabled.clone()
     }
     pub fn entries(&self) -> Vec<Value> {
-        entries(&self.index)
+        retained(entries(&self.index), self.limits.checkpoints, util::now())
     }
-    /// Whether `commit` is still one of this session's checkpoints. An undo drops it.
+
+    /// Whether `commit` is still one of this session's checkpoints. An undo drops it, and so does its age.
     pub fn has_checkpoint(&self, commit: &str) -> bool {
         self.entries().iter().any(|entry| entry["commit"] == commit)
     }
@@ -316,25 +324,17 @@ impl Snapshots {
         git_text(run(self.cmd().args(args))?)
     }
 
-    fn save(&self, values: Vec<Value>) -> Result<()> {
+    fn save(&self, mut values: Vec<Value>) -> Result<()> {
+        values.drain(..values.len().saturating_sub(self.limits.checkpoints));
         util::write_json_ascii(&self.index, &Value::Array(values))?;
         Ok(())
     }
 
     fn init(&self) -> Result<()> {
         self.git(&["init", "-q", "--template="])?;
-        let info = self.git_dir.join("info");
-        fs::create_dir_all(&info)?;
-        let mut exclude = OpenOptions::new().create(true).append(true).open(info.join("exclude"))?;
-        exclude.write_all(IGNORE.as_bytes())?;
-        for path in [&self.home, &self.git_dir] {
-            if let Ok(path) = path.strip_prefix(&self.workdir) {
-                writeln!(exclude, "/{}/", literal(&path.to_string_lossy())?)?;
-            }
-        }
         fs::write(self.git_dir.join("workdir"), format!("{}\n", self.workdir.display()))?;
         if let Ok(out) = run(git(&self.workdir).args(["rev-parse", "--git-common-dir"])).and_then(git_text) {
-            let objects = self.workdir.join(out.trim()).join("objects");
+            let objects = stage::objects(&self.workdir, &out);
             if let Ok(path) = objects.canonicalize() {
                 if path.is_dir() && path != self.git_dir.join("objects") && !path.to_string_lossy().contains('\n') {
                     let dir = self.git_dir.join("objects/info");
@@ -344,106 +344,6 @@ impl Snapshots {
             }
         }
         Ok(())
-    }
-
-    /// Fast read of `<git_dir>/HEAD` + loose ref to skip spawning `git rev-parse HEAD` after every commit.
-    fn read_head_oid(&self) -> Option<String> {
-        let head = fs::read_to_string(self.git_dir.join("HEAD")).ok()?;
-        let head = head.trim();
-        let oid = if let Some(ref_path) = head.strip_prefix("ref: ") {
-            fs::read_to_string(self.git_dir.join(ref_path)).ok()?.trim().to_owned()
-        } else {
-            head.to_owned()
-        };
-        check_id(&oid).ok().map(|()| oid)
-    }
-
-    /// Bring the index up to the files now. Returns the nested repositories it had to skip. `warm` fills a separate
-    /// index ahead of the first turn: only a real turn may exclude a large file for good, it might still shrink.
-    fn stage(&self, warm: bool) -> Result<Vec<String>> {
-        if !self.git_dir.join("HEAD").is_file() {
-            self.init()?;
-        }
-        let cached = self.git_dir.join("warm-index");
-        let reused = !warm && cached.is_file() && self.reuse(&cached);
-        let cmd = || {
-            let mut cmd = self.cmd();
-            if warm {
-                cmd.env("GIT_INDEX_FILE", &cached);
-            }
-            cmd
-        };
-        let mut add = cmd();
-        add.args(["add", "-A", "--", "."]);
-        let mut list = cmd();
-        list.args(["ls-files", "--others", "--exclude-standard", "-z"]);
-        if reused {
-            list.arg("--modified");
-        }
-        list.args(["--", "."]);
-        for path in [&self.home, &self.git_dir] {
-            if let Ok(rel) = path.strip_prefix(&self.workdir) {
-                // Without an escape in the first component Git treats an ignored directory as an
-                // explicit add. Keep the exclusion effective even if .gitignore unignores the files.
-                let rel = rel.to_str().ok_or_else(|| Error::Failed("cannot exclude a non-UTF-8 folder".into()))?;
-                let pattern = literal(rel)?;
-                let escape = if pattern.starts_with('\\') { "" } else { "\\" };
-                let exclude = format!(":(exclude,glob){escape}{pattern}/**");
-                list.arg(&exclude);
-                add.arg(exclude);
-            }
-        }
-        let listing = run(&mut list)?;
-        if !listing.status.success() {
-            return git_text(listing).map(|_| vec![]);
-        }
-        let names = std::str::from_utf8(&listing.stdout)
-            .map_err(|_| Error::Failed("the work folder contains non-UTF-8 filenames".into()))?;
-        let (mut big, mut grown, mut skipped) = (String::new(), vec![], vec![]);
-        for path in names.split_terminator('\0') {
-            let full = self.workdir.join(path);
-            if path.ends_with('/') {
-                let exists =
-                    run(git(&full).args(["rev-parse", "--verify", "-q", "HEAD"])).is_ok_and(|out| out.status.success());
-                if !exists {
-                    add.arg(format!(":(exclude,literal){}", path.trim_end_matches('/')));
-                    skipped.push(path.to_string());
-                }
-            } else if full.symlink_metadata().is_ok_and(|meta| meta.len() > LARGE) {
-                if warm {
-                    add.arg(format!(":(exclude,literal){path}"));
-                    continue;
-                }
-                big += &format!("/{}\n", literal(path)?);
-                grown.push(path);
-            }
-        }
-        if reused && !grown.is_empty() {
-            // A file staged ahead of the turn may have grown past the limit since.
-            self.unstage(&(grown.join("\0") + "\0"))?;
-        }
-        if !big.is_empty() {
-            let path = self.git_dir.join("info/exclude");
-            OpenOptions::new().append(true).create(true).open(path)?.write_all(big.as_bytes())?;
-        }
-        git_text(run(&mut add)?)?;
-        Ok(skipped)
-    }
-
-    fn unstage(&self, paths: &str) -> Result<String> {
-        let mut cmd = self.cmd();
-        cmd.args(["update-index", "--force-remove", "-z", "--stdin"]);
-        git_text(run_with_input(&mut cmd, paths.as_bytes())?)
-    }
-
-    /// `git add` refreshes edited files itself. Only newly ignored files must leave the index made ahead.
-    fn reuse(&self, cached: &Path) -> bool {
-        let taken = fs::rename(cached, self.git_dir.join("index")).is_ok();
-        taken
-            && self
-                .git(&["ls-files", "--cached", "--ignored", "--exclude-standard", "-z"])
-                .and_then(|ignored| if ignored.is_empty() { Ok(ignored) } else { self.unstage(&ignored) })
-                .is_ok()
     }
 
     /// Prepare only a cold shared store. Opening a project must not create a session or an undo point.
@@ -461,8 +361,9 @@ impl Snapshots {
             // A terminal, another tab or the actual first turn may already have started the scan. This is optional:
             // the first turn always makes its own attempt.
             if let Ok(Some(_lock)) = FileLock::try_exclusive(&store.git_dir.join("freehand.lock")) {
-                if cold() {
-                    let _ = store.stage(true);
+                if cold() && store.stage(true, None, store.limits.turn).is_err() {
+                    // It may already hold the project's last commit, but not the files now.
+                    let _ = fs::remove_file(store.git_dir.join("warm-index"));
                 }
             }
         };
@@ -472,15 +373,9 @@ impl Snapshots {
     /// The ignored files, and as "name/" the folders ignored as a whole. A folder that only happens to hold nothing
     /// but ignored files is not named: a turn may add others there.
     fn ignored(&self) -> Result<Vec<String>> {
-        let rows = self.git(&[
-            "status",
-            "--porcelain",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--ignored=matching",
-            "--ignore-submodules=all",
-        ])?;
+        let mut cmd = self.cmd();
+        cmd.args(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching"]);
+        let rows = git_text(run(cmd.args(["--ignore-submodules=all", "--"]).args(self.apart()?))?)?;
         Ok(rows.split_terminator('\0').filter_map(|row| row.strip_prefix("!! ")).map(str::to_string).collect())
     }
 
@@ -493,29 +388,34 @@ impl Snapshots {
     }
 
     fn commit(&self, message: &str) -> Result<String> {
-        self.commit_listing(message, false)
+        self.commit_some(message, false, None, self.limits.turn).map(|(id, _)| id)
     }
 
-    fn commit_listing(&self, message: &str, list_left_out: bool) -> Result<String> {
-        let mut skipped = self.stage(false)?;
-        let mut message = message.replace('\0', "");
-        if list_left_out {
-            let mut names = self.ignored()?;
-            names.append(&mut skipped);
-            message += &format!("\n\n{LEFT_OUT}{}", json!(names));
+    /// Save the files now, or only `paths` of them. Returns the commit and the bytes it read.
+    fn commit_some(
+        &self,
+        message: &str,
+        list_left_out: bool,
+        paths: Option<&[String]>,
+        budget: u64,
+    ) -> Result<(String, u64)> {
+        let mut staged = self.stage(false, paths, budget)?;
+        let mut names = if list_left_out { self.ignored()? } else { vec![] };
+        names.append(&mut staged.left_out);
+        names.extend(self.private()?.into_iter().map(|path| path + "/"));
+        // Two identical turns within a second still need IDs of their own.
+        let mut message = format!("{} {}\n", uuid::Uuid::new_v4().simple(), message.replace('\0', ""));
+        if list_left_out || !names.is_empty() {
+            message += &format!("\n{LEFT_OUT}{}\n", json!(names));
         }
+        let tree = self.git(&["write-tree"])?;
+        // No parent: it would keep every earlier turn in this folder, of other sessions too.
         let mut commit = self.cmd();
-        commit.args(["commit", "-q", "--allow-empty", "--no-verify", "-F", "-"]);
-        git_text(run_with_input(&mut commit, message.as_bytes())?)?;
-        let id = match self.read_head_oid() {
-            Some(oid) => oid,
-            None => {
-                let oid = self.git(&["rev-parse", "HEAD"])?.trim().to_owned();
-                check_id(&oid)?;
-                oid
-            }
-        };
-        Ok(id)
+        commit.args(["commit-tree", tree.trim()]);
+        let id = git_text(run_with_input(&mut commit, message.as_bytes())?)?.trim().to_owned();
+        check_id(&id)?;
+        self.git(&["update-ref", &format!("{}{id}", maintain::PIN), &id])?;
+        Ok((id, staged.bytes))
     }
 
     pub fn checkpoint(&self, label: &str) -> Option<String> {
@@ -531,11 +431,12 @@ impl Snapshots {
         let label = label.chars().take(200).collect::<String>();
         let result = (|| -> Result<Option<String>> {
             let _lock = self.lock()?;
-            let id = self.commit_listing(&format!("before: {label}"), true)?;
+            let (id, bytes) = self.commit_some(&format!("before: {label}"), true, None, self.limits.turn)?;
             let saved = accept(&id, &mut || {
                 let mut list = self.entries();
                 let owner = name(self.index.parent().unwrap_or(Path::new("")));
-                list.push(json!({"commit":id,"label":label,"time":util::float(util::now()),"owner":owner}));
+                let time = util::float(util::now());
+                list.push(json!({"commit":id,"label":label,"time":time,"owner":owner,"bytes":bytes}));
                 self.save(list)
             })?;
             Ok(saved.then_some(id))
@@ -569,18 +470,56 @@ impl Snapshots {
             entry["end"] = json!(commit);
             entry["end_time"] = util::float(util::now());
             self.save(list)?;
+            maintain::schedule(&self.git_dir);
         }
         Ok(())
     }
 
+    /// The files now. The end of a turn shares the budget of its start; a later look has one of its own.
+    fn capture_end(&self, commit: &str) -> Result<String> {
+        let mut list = self.entries();
+        let Some(at) = list.iter().position(|v| v["commit"] == commit && v["end"].is_null()) else {
+            return self.commit("now");
+        };
+        let left = self.limits.turn.saturating_sub(list[at]["bytes"].as_u64().unwrap_or(0));
+        match self.commit_some("now", false, None, left) {
+            Err(e @ Error::Limit(_)) => {
+                // Without its end a turn cannot be told from later edits, so it must not be offered for undo.
+                list.remove(at);
+                self.save(list)?;
+                self.state.lock().unwrap().disabled =
+                    Some(format!("undo is off until the next checkpoint succeeds: {e}"));
+                Err(e)
+            }
+            end => end.map(|(id, _)| id),
+        }
+    }
+
     /// The files while a turn waits. Bounded like the first command's wait, so a stop never takes longer either.
-    fn boundary(&self) -> Result<String> {
+    fn boundary(&self, start: &str) -> Result<String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let store = self.clone();
+        let (store, start) = (self.clone(), start.to_string());
         std::thread::Builder::new().name("freehand-snapshot-pause".into()).spawn(move || {
-            let _ = tx.send(store.lock().and_then(|_lock| store.commit_listing("question", true)));
+            let _ = tx.send(store.lock().and_then(|_lock| store.hold(&start)));
         })?;
         rx.recv_timeout(TOOL_WAIT).unwrap_or(Err(Error::Timeout))
+    }
+
+    /// Save the files now for the turn that began at `start`, from its budget. The entry names the commit at once: a
+    /// question can wait for longer than cleanup spares what no session lists.
+    fn hold(&self, start: &str) -> Result<String> {
+        let used = |entry: &Value| entry["bytes"].as_u64().unwrap_or(0);
+        let before = self.entries().iter().find(|entry| entry["commit"] == start).map_or(0, used);
+        let (id, bytes) = self.commit_some("question", true, None, self.limits.turn.saturating_sub(before))?;
+        let mut list = self.entries();
+        if let Some(entry) = list.iter_mut().find(|entry| entry["commit"] == start) {
+            entry["bytes"] = json!(before + bytes);
+            let mut held = entry["held"].as_array().cloned().unwrap_or_default();
+            held.push(json!(id));
+            entry["held"] = json!(held);
+            self.save(list)?;
+        }
+        Ok(id)
     }
 
     fn forget(&self, commit: &str) -> Result<()> {
@@ -601,14 +540,18 @@ impl Snapshots {
         }
         let id = match end {
             Some(id) => id,
-            None => self.commit("now")?,
+            None => self.capture_end(commit)?,
         };
         if !pauses.is_empty() {
             entry["pauses"] = json!(pauses);
         }
+        if let Some(entry) = entry.as_object_mut() {
+            entry.shift_remove("held"); // named as a pause or the end now, or not needed
+        }
         entry["end"] = json!(id);
         entry["end_time"] = util::float(util::now());
         self.save(list)?;
+        maintain::schedule(&self.git_dir);
         Ok(id)
     }
 
@@ -656,7 +599,8 @@ impl Snapshots {
         self.since(id, &self.commit("now")?)
     }
 
-    /// The changes from a checkpoint to `now`. A file the checkpoint left out is not one that was added.
+    /// The changes from a checkpoint to `now`. A file the checkpoint left out is not one that was added, and one that
+    /// grew past the limit is not one that was deleted.
     fn since(&self, id: &str, now: &str) -> Result<Changes> {
         self.covered(id, now, &[])
     }
@@ -664,15 +608,24 @@ impl Snapshots {
     fn covered(&self, id: &str, to: &str, paths: &[String]) -> Result<Changes> {
         let mut pairs = self.pairs(id, to, paths)?;
         if !pairs.is_empty() {
-            let before = self.left_out(id)?;
-            pairs.retain(|(status, path)| status != "A" || !before.has(path));
+            let (before, after) = (self.left_out(id)?, self.left_out(to)?);
+            pairs.retain(|(status, path)| match status.as_str() {
+                "A" => !before.has(path),
+                "D" => !after.has(path),
+                _ => true,
+            });
             // A turn is shown with its own files, without those that only the person changed while it waited.
             let list = self.entries();
-            let turn = list.iter().find(|e| e["commit"] == id && e["end"] == to && e["pauses"].is_array());
+            let turn = list.iter().find(|e| e["commit"] == id && e["pauses"].is_array());
             if let Some(turn) = turn {
                 let mut own = std::collections::HashSet::new();
                 for (from, to) in spans(turn)? {
                     own.extend(self.pairs(from, to, paths)?.into_iter().map(|(_, path)| path));
+                }
+                // Seen from later on, what changed since the turn is part of the difference, as it is for any turn.
+                let end = turn["end"].as_str().unwrap_or(to);
+                if end != to {
+                    own.extend(self.pairs(end, to, paths)?.into_iter().map(|(_, path)| path));
                 }
                 pairs.retain(|(_, path)| own.contains(path));
             }
@@ -684,7 +637,7 @@ impl Snapshots {
         let _lock = self.lock()?;
         let to = match to {
             Some(s) => s.to_string(),
-            None => self.commit("now")?,
+            None => self.capture_end(id)?,
         };
         self.diff_locked(id, &to, max_chars, paths)
     }

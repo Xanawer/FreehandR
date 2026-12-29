@@ -404,7 +404,8 @@ pub fn overflow(code: Option<&str>, body: &str) -> bool {
                 Regex::new(concat!(
                     r"(?i)context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|",
                     r"maximum context|prompt (?:is )?too long|input token count.*exceeds|maximum prompt length|",
-                    r"prompt token limit exceeded|exceeded model token limit|context window exceeds|reduce the length of the messages|",
+                    r"prompt token limit exceeded|exceeded model token limit|",
+                    r"context window exceeds|reduce the length of the messages|",
                     r"exceeds the available context size|exceeded the model's context size",
                 ))
                 .unwrap()
