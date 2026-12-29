@@ -314,8 +314,15 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
         push(root, None, d["expect"].as_str())?;
     }
     hub.pull_requests.cache.lock().unwrap().0.remove(&(root.into(), branch.into()));
+    // The branch can be pushed to a fork, under a name of its own. The pull request still goes to `remote`.
+    let (to, into) = push_target(root, branch)
+        .filter(|_| !s(&state, "upstream").is_empty())
+        .unwrap_or_else(|| (s(&state, "remote").into(), branch.into()));
+    let owner = (to != s(&state, "remote")).then(|| web_url(&query(root, &["remote", "get-url", &to]))).flatten();
+    let owner = owner.as_deref().and_then(|url| url.split('/').nth(3)).unwrap_or_default();
+    let head = if owner.is_empty() { into.clone() } else { format!("{owner}:{into}") };
     if state["gh"] == true {
-        let mut args = vec!["pr", "create", "--head", branch];
+        let mut args = vec!["pr", "create", "--head", &head];
         if !base.is_empty() {
             args.extend(["--base", base]);
         }
@@ -332,7 +339,10 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
     let web = state["web"].as_str().ok_or_else(|| {
         problem(400, "Install the GitHub CLI (gh), or add a GitHub remote, to open a pull request from here.")
     })?;
-    let head = files::encoded(branch);
+    let mut head = files::encoded(&into);
+    if !owner.is_empty() {
+        head = format!("{}:{head}", files::encoded(owner));
+    }
     let base = files::encoded(if base.is_empty() { "main" } else { base });
     Ok(json!({"url":format!("{web}/compare/{base}...{head}?expand=1"),"created":false}))
 }

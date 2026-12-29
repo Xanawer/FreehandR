@@ -175,7 +175,8 @@ struct State {
     waiting: Option<Value>,
     /// Answered without the model waiting: see `reopen`.
     replied: HashMap<String, Value>,
-    checks: Vec<String>,
+    /// Draft checks without an answer yet, each with the window it went to.
+    checks: Vec<(String, u64)>,
 }
 
 impl State {
@@ -188,9 +189,13 @@ impl State {
 pub trait Host: Send + Sync {
     fn changed(&self);
     fn send(&self, text: &str) -> Reply<()>;
-    /// Ask each open window which requests have a draft. Returns how many were asked, each with one of `checks`.
-    fn ask_drafts(&self, _check: &str) -> usize {
-        0
+    /// The open windows that can hold a draft.
+    fn windows(&self) -> Vec<u64> {
+        vec![]
+    }
+    /// Ask one of them which requests have a draft. False when it has closed.
+    fn ask_drafts(&self, _window: u64, _check: &str) -> bool {
+        false
     }
 }
 
@@ -221,13 +226,19 @@ impl<H: Host> Questions<H> {
     /// A window's answer to `ask_drafts`. Late, repeated ones and those from a previous turn are ignored.
     pub fn report_drafts(&self, check: &str, ids: &[String]) {
         let mut state = self.state.lock().unwrap();
-        let Some(at) = state.checks.iter().position(|c| c == check) else { return };
+        let Some(at) = state.checks.iter().position(|(c, _)| c == check) else { return };
         state.checks.remove(at);
         for id in ids {
             if let Some(d) = state.drafts.get_mut(id) {
                 *d = json!(true);
             }
         }
+        self.moved.notify_all();
+    }
+
+    /// A window closed: its drafts are gone with it.
+    pub fn forget(&self, window: u64) {
+        self.state.lock().unwrap().checks.retain(|(_, w)| *w != window);
         self.moved.notify_all();
     }
 
@@ -240,11 +251,18 @@ impl<H: Host> Questions<H> {
         }
         // Sample each live form once, rather than racing a last keystroke sent on a different connection. A sleeping
         // window must not hold up a queued turn.
-        let check = uuid::Uuid::new_v4().simple().to_string();
+        // The host has a lock of its own, never taken under this one. An answer can come before the next line runs,
+        // so a check is known before it is sent, and one window cannot answer for another.
         drop(state);
-        let asked = self.host.ask_drafts(&check);
+        let new = |window| (uuid::Uuid::new_v4().simple().to_string(), window);
+        let checks: Vec<_> = self.host.windows().into_iter().map(new).collect();
+        self.state.lock().unwrap().checks.clone_from(&checks);
+        for (check, window) in checks {
+            if !self.host.ask_drafts(window, &check) {
+                self.forget(window);
+            }
+        }
         state = self.state.lock().unwrap();
-        state.checks = vec![check; asked];
         let wait = Duration::from_secs(1);
         let (mut state, _) = self.moved.wait_timeout_while(state, wait, |s| !s.checks.is_empty()).unwrap();
         state.checks.clear();
@@ -430,7 +448,10 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         sent: Mutex<Vec<String>>,
-        windows: usize,
+        windows: Vec<u64>,
+        asked: Mutex<Vec<(u64, String)>>,
+        /// Answers a check before `ask_drafts` returns, as the first window.
+        quick: std::sync::OnceLock<(std::sync::Weak<Questions<Fake>>, String)>,
     }
     impl Host for Fake {
         fn changed(&self) {}
@@ -438,8 +459,18 @@ mod tests {
             self.sent.lock().unwrap().push(text.into());
             Ok(())
         }
-        fn ask_drafts(&self, _: &str) -> usize {
-            self.windows
+        fn windows(&self) -> Vec<u64> {
+            self.windows.clone()
+        }
+        fn ask_drafts(&self, window: u64, check: &str) -> bool {
+            self.asked.lock().unwrap().push((window, check.into()));
+            if let Some((questions, id)) = self.quick.get().filter(|_| window == 1) {
+                let questions = questions.upgrade().unwrap();
+                for _ in 0..3 {
+                    questions.report_drafts(check, std::slice::from_ref(id));
+                }
+            }
+            window != 9 // closed
         }
     }
 
@@ -487,10 +518,37 @@ mod tests {
         assert_eq!(q.snapshot().len(), 1);
         assert_eq!(q.snapshot()[0]["id"], kept.as_str());
         // A window that never answers holds the turn up for a second at most.
-        let slow = Questions::new(Fake { windows: 1, ..Default::default() });
+        let slow = Questions::new(Fake { windows: vec![2], ..Default::default() });
         ask(&slow, json!({"questions": [{"title": "A?"}]}));
         slow.finish_turn(true);
         assert!(slow.snapshot().is_empty());
+    }
+
+    #[test]
+    fn a_draft_reported_at_once_counts_and_one_window_cannot_answer_for_another() {
+        let q = Arc::new(Questions::new(Fake { windows: vec![1, 9], ..Default::default() }));
+        let id = s(&ask(&q, json!({"questions": [{"title": "A?"}]})), "request_id").to_string();
+        assert!(q.host.quick.set((Arc::downgrade(&q), id.clone())).is_ok());
+        let begin = Instant::now();
+        q.finish_turn(true);
+        assert_eq!(q.snapshot()[0]["id"], id.as_str());
+        assert!(begin.elapsed() < Duration::from_millis(500), "the closed window is not waited for");
+        // The repeated reports of window 1 leave window 2's own check open.
+        let q = Arc::new(Questions::new(Fake { windows: vec![1, 2], ..Default::default() }));
+        let id = s(&ask(&q, json!({"questions": [{"title": "A?"}]})), "request_id").to_string();
+        let other = s(&ask(&q, json!({"append": true, "questions": [{"title": "B?"}]})), "request_id").to_string();
+        assert!(q.host.quick.set((Arc::downgrade(&q), id)).is_ok());
+        let turn = q.clone();
+        let turn = std::thread::spawn(move || turn.finish_turn(true));
+        let check = loop {
+            if let Some((_, check)) = q.host.asked.lock().unwrap().iter().find(|(window, _)| *window == 2) {
+                break check.clone();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        q.report_drafts(&check, &[other]);
+        turn.join().unwrap();
+        assert_eq!(q.snapshot().len(), 2);
     }
 
     #[test]

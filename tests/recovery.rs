@@ -258,3 +258,48 @@ fn a_script_gets_a_result_line_when_its_run_cannot_start() {
     assert_eq!(run(&["-p", "x", "--json", "--resume", "nothing"]), (Some(2), json!("session_not_found")));
     assert_eq!(run(&["-p", "x", "--json"]), (Some(2), json!("credentials")));
 }
+
+#[test]
+fn a_damaged_transcript_does_not_lose_the_message_sent_after_an_edit() {
+    test_home!();
+    let refused = Reply::Status(403, r#"{"error": {"message": "not now"}}"#.into());
+    let fake = serve(vec![responses_text("first"), refused, responses_text("recovered"), responses_text("later")]);
+    let (_tmp, root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    a.submit("hello", vec![], true).unwrap();
+    let path = root.join("transcript.json");
+    let edited = json!({"items": [{"type": "message", "role": "user", "content": "rewritten"}]});
+    std::fs::write(&path, edited.to_string()).unwrap();
+    assert_eq!(a.submit("the new question", vec![], true).unwrap().0, "error");
+    let turn = a.meta["turn"].as_i64().unwrap();
+    drop(a);
+    std::fs::write(&path, "{ damaged").unwrap();
+    drop(open(&root)); // recovering twice must not add it twice
+    let mut a = open(&root);
+    assert_eq!(a.submit(Prompt::resume(turn), vec![], true).unwrap().1, "recovered");
+    drop(a);
+    std::fs::write(&path, "{ damaged again").unwrap();
+    open(&root).submit("and then", vec![], true).unwrap();
+    let reqs = fake.requests.lock().unwrap();
+    for sent in [&reqs[2], &reqs[3]].map(|r| r.body["input"].to_string()) {
+        assert!(sent.contains("hello"), "{sent}");
+        assert_eq!(sent.matches("the new question").count(), 1, "{sent}");
+    }
+}
+
+#[test]
+fn a_failed_request_that_another_window_sent_again_is_not_sent_twice() {
+    test_home!();
+    let refused = || Reply::Status(403, r#"{"error": {"message": "not now"}}"#.into());
+    let fake = serve(vec![refused(), refused(), responses_text("recovered")]);
+    let (_tmp, root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    a.submit("hello", vec![], true).unwrap();
+    let turn = a.meta["turn"].as_i64().unwrap();
+    let mut b = open(&root);
+    assert_eq!(a.submit(Prompt::resume(turn), vec![], true).unwrap().0, "error");
+    let now = a.meta["turn"].as_i64().unwrap();
+    assert!(now > turn);
+    let err = b.submit(Prompt::resume(turn), vec![], true).unwrap_err().to_string();
+    assert!(err.contains("no longer current"), "{err}");
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+    assert_eq!(b.submit(Prompt::resume(now), vec![], true).unwrap().1, "recovered");
+}

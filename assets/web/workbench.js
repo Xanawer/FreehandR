@@ -795,7 +795,8 @@
         } else await refresh();
       };
       const remote = async (action) => {
-        const where = action === "push" && data.push_to ? ` Push goes to ${data.push_to}.` : "";
+        // Without an upstream the remote is asked for next.
+        const where = action === "push" && data.push_to && data.upstream ? ` Push goes to ${data.push_to}.` : "";
         if (await danger(cap(action), "Use this branch's configured remote? Git credentials and hooks are used. "
           + "Pull is fast-forward only; push never force-pushes." + where, cap(action))) {
           let upstream = "";

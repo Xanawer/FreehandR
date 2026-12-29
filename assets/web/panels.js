@@ -180,9 +180,13 @@
       if (action === "commit-push-pr" && !message) return;
       const how = s.gh ? tr("with the GitHub CLI (gh)", "使用 GitHub CLI（gh）")
         : tr("on the repository's web page, where you write it", "在仓库网页上，由你填写");
-      if (!await sure(tr("Open a pull request?", "发起 PR？"), tr(`${s.branch} is pushed to ${s.remote} and a pull `
-        + `request into ${s.default} is opened ${how}.`, `${s.branch} 将推送到 ${s.remote}，并${how}向 ${s.default} `
-        + "发起 PR。"), tr("Continue", "继续"))) return;
+      // The push can go to a fork. The request is opened in the repository the branch follows.
+      const pushes = message || !s.upstream || s.ahead, into = `${s.remote}/${s.default}`;
+      if (!await sure(tr("Open a pull request?", "发起 PR？"), pushes
+        ? tr(`${s.branch} is pushed to ${to} and a pull request into ${into} is opened ${how}.`,
+          `${s.branch} 将推送到 ${to}，并${how}向 ${into} 发起 PR。`)
+        : tr(`A pull request from ${to} into ${into} is opened ${how}.`, `将${how}从 ${to} 向 ${into} 发起 PR。`),
+      tr("Continue", "继续"))) return;
       result = await post("git", { action: "create-pr", message, confirm: true, expect });
       if (result.url) openUrl(result.url);
       toast(result.created ? tr("Pull request opened", "PR 已创建") : tr("Opened the pull request page",
@@ -193,7 +197,8 @@
       result = await post("git", { action: "push-auto", confirm: true, expect });
       toast(tr("Pushed", "已推送"));
     } else if (action === "pull") {
-      if (!await sure(tr("Pull?", "拉取？"), tr(`Fast-forward ${s.branch} to ${to}.`, `将 ${s.branch} 快进到 ${to}。`),
+      if (!await sure(tr("Pull?", "拉取？"), tr(`Fast-forward ${s.branch} to ${s.upstream}.`,
+        `将 ${s.branch} 快进到 ${s.upstream}。`),
         tr("Pull", "拉取"))) return;
       result = await post("git", { action: "pull", confirm: true });
       toast(tr("Pulled", "已拉取"));

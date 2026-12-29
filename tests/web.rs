@@ -1867,3 +1867,69 @@ fn a_reply_keeps_the_image_it_showed_after_the_file_changes_or_goes() {
     std::fs::remove_file(&file).unwrap();
     assert_eq!((get("4").1, get("5").0), (gif(2), 404));
 }
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn undo_leaves_a_file_the_person_made_while_a_question_waited() {
+    let ask = json!({"wait": true, "questions": [{"title": "Go on?"}]});
+    let fake = serve(vec![responses_ask("q", ask), responses_text("Thanks.")]);
+    let app = App::start(Some(&fake));
+    let path = format!("/api/sessions/{}", new_session(&app));
+    app.ok(&format!("{path}/message"), json!({"text":"ask me"}));
+    let mut id = String::new();
+    wait_for("the question", || {
+        id = app.get(&path)["state"]["questions"][0]["id"].as_str().unwrap_or("").to_string();
+        !id.is_empty()
+    });
+    let store = app.home.join("snapshots");
+    wait_for("the checkpoint", || {
+        let list = app.home.join("sessions").join(path.rsplit('/').next().unwrap()).join("snapshots.json");
+        store.is_dir() && util::read_json(&list).is_ok_and(|v| v[0]["commit"].is_string())
+    });
+    std::fs::write(app.cwd.join("mine.txt"), "important").unwrap();
+    app.ok(&format!("{path}/answer"), json!({"id":id,"answers":["Yes"]}));
+    app.wait_idle(&path);
+    assert_eq!(app.get(&format!("{path}/rewind-preview?n=0"))["files"], json!([]));
+    app.post(&format!("{path}/undo"), json!({}));
+    assert_eq!(std::fs::read_to_string(app.cwd.join("mine.txt")).unwrap(), "important");
+}
+
+#[test]
+fn a_stopped_command_can_still_be_undone() {
+    let fake = serve(vec![responses_call("c", "echo made > made.txt; sleep 30")]);
+    let app = App::start(Some(&fake));
+    let path = format!("/api/sessions/{}", new_session(&app));
+    app.ok(&format!("{path}/message"), json!({"text":"make a file"}));
+    wait_for("the file", || app.cwd.join("made.txt").exists());
+    app.ok(&format!("{path}/interrupt"), json!({}));
+    app.wait_idle(&path);
+    assert_eq!(app.ok(&format!("{path}/undo"), json!({}))["files"][0]["path"], "made.txt");
+    assert!(!app.cwd.join("made.txt").exists());
+}
+
+#[test]
+fn stopping_keeps_queued_messages_for_a_page_that_was_closed() {
+    let fake = serve(vec![responses_ask("q", json!({"wait": true, "questions": [{"title": "Go on?"}]}))]);
+    let app = App::start(Some(&fake));
+    let path = format!("/api/sessions/{}", new_session(&app));
+    app.ok(&format!("{path}/message"), json!({"text":"ask me"}));
+    wait_for("the question", || app.get(&path)["state"]["questions"][0]["id"].is_string());
+    let gif =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;");
+    let next = json!({"text":"do this next","mode":"queue","images":[{"name":"a.gif","data":gif}]});
+    assert_eq!(app.ok(&format!("{path}/message"), next)["result"], "queued");
+    app.ok(&format!("{path}/interrupt"), json!({}));
+    app.wait_idle(&path);
+    let back = app.get(&format!("{path}?history=recent"))["returned"].clone();
+    assert_eq!(back.as_array().unwrap().len(), 1, "{back}");
+    assert_eq!((&back[0]["texts"], &back[0]["images"][0]["data"]), (&json!(["do this next"]), &json!(gif)));
+    app.ok(&format!("{path}/received"), json!({"id":back[0]["return_id"]}));
+    assert_eq!(app.get(&path)["returned"], json!([]));
+}

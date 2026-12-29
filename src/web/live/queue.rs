@@ -224,10 +224,10 @@ impl Conversation {
                 }
             });
             let end = |dir: &Path, result: &control::Outcome| suggestion = control::record_outcome(dir, result);
-            let (text, result) = match input {
+            let (sent, result) = match input {
                 Input::Message(text, images) => {
-                    let result = session.turn(&text, images, emit, end);
-                    (Some(text), result)
+                    let result = session.turn(&text, images.clone(), emit, end);
+                    (Some((text, images)), result)
                 }
                 Input::Resume(turn) => (None, session.resume(turn, emit, end)),
             };
@@ -236,11 +236,13 @@ impl Conversation {
             let elapsed = util::float(util::round(begin.elapsed().as_secs_f64(), 1));
             let mut v = self.inner.lock().unwrap();
             v.refresh(&session);
-            if session.agent.submitted && text.is_some() {
+            if session.agent.submitted && sent.is_some() {
                 if let Some(n) = &mut v.asked {
                     *n += 1;
                 }
             }
+            // What the session did not take goes back to the person, a message that never became a turn first.
+            let mut unsent: Vec<_> = sent.filter(|_| !session.agent.submitted).into_iter().collect();
             let mut event = match result {
                 Ok((status, summary)) => json!({"type":"turn_end","status":status,
                     "summary":if status=="replied"{""}else{&summary},"elapsed_s":elapsed,
@@ -248,19 +250,20 @@ impl Conversation {
                 Err(TurnError::Cancelled) => {
                     let last = control::history(&self.dir);
                     let kept = last.iter().rev().nth(1).is_some_and(|e| e["cut"] == true);
-                    let mut unsent = v.queue.iter().map(|q| q.text.clone()).collect::<Vec<_>>();
-                    if !session.agent.submitted {
-                        unsent.splice(0..0, text);
-                    }
-                    let imgs = v.queue.iter().flat_map(|q| returned(&q.images)).collect::<Vec<_>>();
-                    json!({"type":"turn_end","status":"interrupted","summary":"","give_back":unsent,
-                        "not_sent":unsent,"returned_images":imgs,"kept":kept})
+                    json!({"type":"turn_end","status":"interrupted","summary":"","kept":kept})
                 }
-                Err(TurnError::SessionBusy(_)) => json!({"type":"turn_end","status":"error","not_sent":text.as_slice(),
-                    "give_back":text.as_slice(),"summary":"The model is working on this session in another \
-                    Freehand window or terminal; your message was not sent."}),
+                Err(TurnError::SessionBusy(_)) => json!({"type":"turn_end","status":"error",
+                    "summary":"The model is working on this session in another Freehand window or terminal; your \
+                    message was not sent."}),
                 Err(TurnError::Io(message)) => json!({"type":"turn_end","status":"error","summary":message}),
             };
+            let interrupted = event["status"] == "interrupted";
+            if interrupted {
+                unsent.extend(v.queue.drain(..).map(|q| (q.text, q.images)));
+            }
+            if !unsent.is_empty() {
+                event["not_sent"] = unsent.iter().map(|(text, _)| text.clone()).collect();
+            }
             v.suggestion = suggestion;
             let mut problem = None;
             if replied && !v.stopping {
@@ -285,15 +288,15 @@ impl Conversation {
                     continue;
                 }
             }
-            let interrupted = event["status"] == "interrupted";
-            if !interrupted && !v.queue.is_empty() {
-                let texts = v.queue.iter().map(|q| &q.text).collect::<Vec<_>>();
-                let imgs = v.queue.iter().flat_map(|q| returned(&q.images)).collect::<Vec<_>>();
+            unsent.extend(v.queue.drain(..).map(|q| (q.text, q.images)));
+            if !unsent.is_empty() {
+                // Kept until a draft with them is saved: the page may have been closed when the turn ended.
+                let texts = unsent.iter().map(|(text, _)| text).collect::<Vec<_>>();
+                let imgs = unsent.iter().flat_map(|(_, images)| returned(images)).collect::<Vec<_>>();
                 let back = json!({"type":"returned","texts":texts,"images":imgs});
                 self.emit(&mut v, back);
             }
             self.shared.take_pending();
-            v.queue.clear();
             if v.stopping {
                 self.questions.clear();
             }

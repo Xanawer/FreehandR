@@ -122,7 +122,7 @@ impl Turn {
 pub struct Checkpoint {
     snapshots: Snapshots,
     turn: Arc<Turn>,
-    tool_calls: Value,
+    commands: u64,
 }
 
 impl Checkpoint {
@@ -162,16 +162,15 @@ impl Checkpoint {
         SAVING.lock().unwrap().insert(snapshots.index.clone(), worker);
         let (store, gate, deadline) = (snapshots.clone(), turn.clone(), Mutex::new(None));
         agent.tools_gate = Some(Box::new(move |wait| gate.ready(&store, &deadline, wait)));
-        let tool_calls = agent.meta["tool_calls"].clone();
-        Ok(Self { snapshots, turn, tool_calls })
+        Ok(Self { snapshots, turn, commands: agent.commands_started })
     }
 
     /// The checkpoint of a turn that ran something. Any other turn is closed here, or by its worker later.
     fn ended(&self, agent: &mut Agent) -> Option<String> {
         agent.tools_gate = None;
         let mut progress = self.turn.progress.lock().unwrap();
-        // A stopped turn can have asked for a command that never got to run.
-        let ran = agent.meta["tool_calls"] != self.tool_calls && progress.commit.is_some();
+        // Only a command changes files. What the person did while a question waited is not this turn's.
+        let ran = agent.commands_started != self.commands && progress.commit.is_some();
         match (&progress.commit, ran) {
             (Some(commit), true) => commit.clone(),
             (Some(commit), false) => {

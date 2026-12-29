@@ -310,6 +310,12 @@ fn a_file_ignored_when_the_turn_began_is_not_removed_by_undo() {
     s.finish(&id).unwrap();
     let changed: Vec<_> = s.changes_since(&id).unwrap().into_iter().map(|(_, p)| p).collect();
     assert_eq!(changed, [".gitignore", "new.txt"]);
+    let end = s.last().unwrap()["end"].as_str().unwrap().to_string();
+    let diff = s.diff(&id, Some(&end), 10_000, &[]).unwrap();
+    let shown: Vec<_> = diff["files"].as_array().unwrap().iter().map(|f| f["path"].clone()).collect();
+    assert_eq!(shown, [".gitignore", "new.txt"]);
+    let patch = diff["patch"].as_str().unwrap();
+    assert!(patch.contains("made by the agent") && !patch.contains("keep me") && !patch.contains("a.log"), "{patch}");
     s.undo(true, false).unwrap();
     assert_eq!(f.read("secret.txt"), "keep me");
     assert_eq!(f.read("logs/a.log"), "old");

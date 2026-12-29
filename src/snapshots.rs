@@ -606,9 +606,15 @@ impl Snapshots {
 
     /// The changes from a checkpoint to `now`. A file the checkpoint left out is not one that was added.
     fn since(&self, id: &str, now: &str) -> Result<Changes> {
-        let left_out = self.left_out(id)?;
-        let mut pairs = self.pairs(id, now, &[])?;
-        pairs.retain(|(status, path)| status != "A" || !left_out.has(path));
+        self.covered(id, now, &[])
+    }
+
+    fn covered(&self, id: &str, to: &str, paths: &[String]) -> Result<Changes> {
+        let mut pairs = self.pairs(id, to, paths)?;
+        if !pairs.is_empty() {
+            let before = self.left_out(id)?;
+            pairs.retain(|(status, path)| status != "A" || !before.has(path));
+        }
         Ok(pairs)
     }
 
@@ -622,15 +628,22 @@ impl Snapshots {
     }
 
     fn diff_locked(&self, id: &str, to: &str, max_chars: usize, paths: &[String]) -> Result<Value> {
-        let status: BTreeMap<_, _> = self.pairs(id, to, paths)?.into_iter().map(|(s, p)| (p, s)).collect();
+        let every = self.pairs(id, to, paths)?.len();
+        let status: BTreeMap<_, _> = self.covered(id, to, paths)?.into_iter().map(|(s, p)| (p, s)).collect();
         if status.is_empty() {
             return Ok(json!({"commit":id,"to":to,"files":[],"patch":"","cut":false}));
         }
-        let get = |args: &[&str]| {
-            let mut cmd = self.cmd();
-            cmd.args(["diff", "--no-renames", "--no-ext-diff", "--no-textconv"]).args(args).args([id, to, "--"]);
-            cmd.args(paths.iter().map(|p| format!(":(literal){p}")));
-            git_text(run(&mut cmd)?)
+        // Name the files only where some are not to be shown: there can be too many for one command line.
+        let named: Vec<String> = if status.len() < every { status.keys().cloned().collect() } else { paths.to_vec() };
+        let get = |args: &[&str]| -> Result<String> {
+            let mut text = String::new();
+            for some in named.chunks(150).chain(named.is_empty().then_some(&[][..])) {
+                let mut cmd = self.cmd();
+                cmd.args(["diff", "--no-renames", "--no-ext-diff", "--no-textconv"]).args(args).args([id, to, "--"]);
+                cmd.args(some.iter().map(|p| format!(":(literal){p}")));
+                text += &git_text(run(&mut cmd)?)?;
+            }
+            Ok(text)
         };
         // A tool often writes LF into a CRLF checkout. Show the edited lines, not a rewrite of the file. Where ignoring
         // the CR would hide a changed file entirely, keep the exact diff instead.

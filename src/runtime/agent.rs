@@ -712,6 +712,9 @@ pub struct Agent {
     pub edited_pending: bool,
     /// The current turn's items outside the provisional edit: what a rejected edit keeps.
     edit_tail: Vec<Value>,
+    /// Commands this process has started, for a turn to know whether it can have changed files. A stopped one counts,
+    /// a question to the person does not.
+    pub(crate) commands_started: u64,
     /// The estimated context after an edit, until a request reports usage.
     pub context_est: Option<i64>,
     /// Harness notes queued for the next turn.
@@ -923,6 +926,7 @@ impl Agent {
             saved_bytes: 0,
             edited_pending: false,
             edit_tail: vec![],
+            commands_started: 0,
             context_est: None,
             notes: vec![],
             state_loaded: false,
@@ -1350,7 +1354,18 @@ each got an error result. Re-run them if still needed."
         let disk = util::read_json(&self.state_dir.join("meta.json")).ok();
         let theirs =
             disk.as_ref().and_then(|d| d.get("transcript_sha")).and_then(Value::as_str).unwrap_or("").to_string();
-        if theirs.is_empty() || theirs == self.transcript_sha {
+        if theirs.is_empty() {
+            return false;
+        }
+        if theirs == self.transcript_sha {
+            // A request that failed again leaves the conversation as it was, but not the turn. Taken without reading
+            // the transcript, whose edits are reported where they are loaded.
+            if let Some(Value::Object(disk)) = disk {
+                if ["turn", "status"].iter().any(|key| disk.get(*key) != self.meta.get(*key)) {
+                    self.meta.extend(disk);
+                    self.take_pending_edit();
+                }
+            }
             return false;
         }
         match std::fs::read(self.h.join("transcript.json")) {
@@ -1362,6 +1377,14 @@ each got an error result. Re-run them if still needed."
         }
         self.context_est = None;
         true
+    }
+
+    fn take_pending_edit(&mut self) {
+        self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
+        self.edit_tail = match self.meta.get("transcript_edit_tail").and_then(Value::as_array) {
+            Some(tail) if self.edited_pending => tail.clone(),
+            _ => vec![],
+        };
     }
 
     pub fn save_meta(&mut self) {
@@ -1405,11 +1428,10 @@ each got an error result. Re-run them if still needed."
             let turn = self.recover_turn();
             self.meta.insert("turn".into(), json!(turn));
         }
-        self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
-        self.edit_tail = match meta.get("transcript_edit_tail").and_then(Value::as_array) {
-            Some(tail) if self.edited_pending => tail.clone(),
-            _ => vec![],
-        };
+        if !meta.contains_key("transcript_edit_tail") {
+            self.meta.shift_remove("transcript_edit_tail");
+        }
+        self.take_pending_edit();
         let p = self.h.join("transcript.json");
         let raw = match std::fs::read(&p) {
             Ok(raw) => raw,
@@ -1428,6 +1450,11 @@ each got an error result. Re-run them if still needed."
                 let good = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
                 self.items = transcript_items(&good)
                     .map_err(|_| format!("transcript.json and {} hold no transcript", path.display()))?;
+                // The good copy is from before the edit: the messages that followed it are kept apart. Together they
+                // are the conversation again, so the next save makes them the good copy.
+                self.items.append(&mut self.edit_tail);
+                self.edited_pending = false;
+                self.meta.insert("transcript_edit_pending".into(), json!(false));
                 self.transcript_sha = String::new();
                 self.saved_stamp = None;
                 self.saved_bytes = 0;
@@ -2496,6 +2523,7 @@ because waiting does not start a server"),
         }
         crate::platform::new_session(&mut command);
         let mut child = command.spawn()?;
+        self.commands_started += 1;
         let deadline = Instant::now() + Duration::from_secs(timeout as u64);
         let wake_on_input = self.cfg.get("reasoning_effort").and_then(Value::as_str)
             == Some(crate::modelmetadata::PERSISTENT)

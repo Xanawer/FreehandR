@@ -111,6 +111,15 @@ impl Chat {
             let now = util::now();
             match kind {
                 "question_drafts" => self.report_drafts(&bg.client, s(&event, "check")),
+                "returned" => {
+                    // Taken once they are all drafts of this window. A page's own message waits for that page.
+                    let own: Vec<_> =
+                        self.pending.iter().chain(&bg.initial).filter_map(|d| Some(d.parts().ok()?.0)).collect();
+                    let texts = event["texts"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    if texts.clone().count() > 0 && texts.clone().all(|t| own.iter().any(|o| o.trim() == t)) {
+                        let _ = bg.client.post("received", json!({"id":event["return_id"]}));
+                    }
+                }
                 "hello" | "queue_changed" | "unqueued" => {
                     self.queued = state["queued"]
                         .as_array()
@@ -165,7 +174,9 @@ impl Chat {
                         bg.error = Some(s(&event, "summary").into());
                     }
                     if let Some(draft) = bg.initial.take() {
-                        if event["not_sent"].as_array().is_some_and(|v| v.len() > self.queued.len()) {
+                        // After a stop the queued messages are listed too; after an error only this one can be.
+                        let unsent = event["not_sent"].as_array().map_or(0, Vec::len);
+                        if unsent > if event["status"] == "error" { 0 } else { self.queued.len() } {
                             self.pending.push_front(draft);
                         }
                     }

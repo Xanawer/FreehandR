@@ -24,7 +24,7 @@ use crate::{
     util::{self, s, FileLock, Obj},
 };
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, IoSlice, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -82,6 +82,9 @@ struct Inner {
     reply_start: u64,
     /// A tab can leave before an unsent follow-up comes back. Kept until a draft with it is saved.
     returns: Obj,
+    /// The open windows, each with the draft checks to send it. These are for one window only and mean nothing later,
+    /// so they are not events.
+    windows: BTreeMap<u64, Vec<String>>,
 }
 
 const EVENT_RING_CAP: usize = 2048;
@@ -305,6 +308,7 @@ impl Conversation {
                 said_turn: Value::Null,
                 reply_start: 0,
                 returns: Obj::new(),
+                windows: BTreeMap::new(),
             };
             Self {
                 dir,
@@ -452,9 +456,10 @@ impl Conversation {
         self.emit(v, json!({"type":"external","history":history,"state":state,"done":was && !now}));
     }
 
-    /// The conversation as a page opens it, with the reply being written and the number of the last event in it.
-    /// None when it kept changing meanwhile.
+    /// The conversation as a page opens it, with its state, the reply being written and the number of the last event
+    /// in them. None when it kept changing meanwhile.
     pub fn opening(&self, recent: bool) -> Result<Option<Value>> {
+        self.follow(&mut self.inner.lock().unwrap(), true);
         // A reply can move from the live text to the journal while a page is being read. Retry that handoff, not
         // every piece of text, and never hold the stream's lock during disk I/O.
         for _ in 0..3 {
@@ -464,18 +469,20 @@ impl Conversation {
                 false => Some(json!({"history":crate::control::history(&self.dir)})),
             };
             let Some(mut page) = page else { return Ok(None) };
-            let start = {
+            let (start, snap) = {
+                // The state belongs to this event number: an older one would miss what happened in between.
                 let v = self.inner.lock().unwrap();
                 page["said"] = json!(v.said);
                 page["said_turn"] = v.said_turn.clone();
                 page["seq"] = json!(v.seq);
                 page["returned"] = v.returns.values().cloned().collect();
-                v.reply_start
+                (v.reply_start, StateSnap::from_inner(&v))
             };
             if page["said"] != "" && reply_written(&self.dir, start, size)? {
                 page["said"] = json!("");
             }
             if size == journal_size(&self.dir) {
+                page["state"] = self.state_from_snap(&snap);
                 return Ok(Some(page));
             }
         }
@@ -544,14 +551,7 @@ impl Conversation {
         closing: &AtomicBool,
         interval: Duration,
     ) -> io::Result<()> {
-        struct Watching<'a>(&'a AtomicUsize);
-        impl Drop for Watching<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        self.watchers.fetch_add(1, Ordering::AcqRel);
-        let _watch = Watching(&self.watchers);
+        let window = self.window();
         let mut heartbeat = Instant::now();
         let (snap, missed, mut seq) = {
             let mut v = self.inner.lock().unwrap();
@@ -563,9 +563,10 @@ impl Conversation {
             json!({"type":"hello","state":self.state_from_snap(&snap),"resumed":missed.is_some(),"seq":seq});
         if after.is_some() && missed.is_none() {
             // The gap is too long to replay. A page of the conversation takes its place, with what follows after it.
-            if let Ok(Some(page)) = self.opening(true) {
+            if let Ok(Some(mut page)) = self.opening(true) {
                 seq = page["seq"].as_u64().unwrap_or(seq);
                 hello["seq"] = json!(seq);
+                hello["state"] = page["state"].take();
                 hello["snapshot"] = page;
             }
         }
@@ -591,7 +592,8 @@ impl Conversation {
             let (mut v, timed) = self
                 .changed
                 .wait_timeout_while(v, Duration::from_millis(500), |v| {
-                    seq == v.seq && !self.closed.load(Ordering::Acquire)
+                    let asked = v.windows.get(&window.id).is_some_and(|checks| !checks.is_empty());
+                    seq == v.seq && !asked && !self.closed.load(Ordering::Acquire)
                 })
                 .unwrap();
             if timed.timed_out() {
@@ -603,6 +605,10 @@ impl Conversation {
                 break;
             }
             seq = v.seq;
+            for check in v.windows.get_mut(&window.id).map(std::mem::take).unwrap_or_default() {
+                let ask = pyjson::to_string(&json!({"type":"question_drafts","check":check}), pyjson::UNICODE);
+                pending.push(Arc::new(format!("data: {ask}\n\n")));
+            }
         }
         Ok(())
     }

@@ -191,9 +191,7 @@ impl Hub {
             }
             return c.earlier(before, mode == "sent")?.ok_or_else(changed);
         }
-        let state = c.state();
         let mut page = c.opening(mode == "recent")?.ok_or_else(changed)?;
-        page["state"] = state;
         page["asset_ticket"] = json!(self.issue(&format!("/api/sessions/{id}/"), "")?);
         page["asset_ticket_expires_in"] = json!(access::TTL);
         Ok(page)
@@ -394,6 +392,10 @@ impl Hub {
                     "resume" => {
                         let turn = d["turn"].as_i64().ok_or_else(|| Error::bad("Choose a failed request to retry."))?;
                         Ok(json!({"result":c.resume(turn)?}))
+                    }
+                    "received" => {
+                        c.received(s(d, "id"));
+                        Ok(json!({"ok":true}))
                     }
                     "question-draft" => {
                         let ids = d["ids"].as_array().and_then(|a| strings(a));
