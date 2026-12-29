@@ -112,31 +112,44 @@ fn ssh_login(url: &str) -> Option<&str> {
     (!login.is_empty() && !login.starts_with('-') && login.chars().all(plain)).then_some(login)
 }
 
-/// The host behind each SSH login, and when it was asked for. A person's SSH configuration can run a command for it,
-/// and the page asks for the state of Git again and again.
-static HOSTS: Mutex<BTreeMap<String, (Instant, Option<String>)>> = Mutex::new(BTreeMap::new());
-const HOST_AGE: Duration = Duration::from_secs(60);
-
-/// Before anything is confirmed or done: the hosts are asked for again.
-fn forget_hosts() {
-    HOSTS.lock().unwrap().clear();
+/// Whether the host behind an SSH login may be the one that was asked for a moment ago.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Hosts {
+    /// To show the state of Git, which the page does again and again. A person's SSH configuration can run a command
+    /// for each question.
+    Remembered,
+    /// For all that is confirmed or done: another request's answer, which can be late, never counts here.
+    Asked,
 }
 
-fn ssh_host(root: &Path, login: &str) -> Option<String> {
-    if let Some((_, host)) = HOSTS.lock().unwrap().get(login).filter(|(at, _)| at.elapsed() < HOST_AGE) {
-        return host.clone();
+type HostKey = (PathBuf, String);
+static HOSTS: Mutex<BTreeMap<HostKey, (Instant, Option<String>)>> = Mutex::new(BTreeMap::new());
+const HOST_AGE: Duration = Duration::from_secs(60);
+
+fn ssh_host(root: &Path, login: &str, hosts: Hosts) -> Option<String> {
+    let key = (root.to_path_buf(), login.to_string());
+    if hosts == Hosts::Remembered {
+        let mut known = HOSTS.lock().unwrap();
+        known.retain(|_, (at, _)| at.elapsed() < HOST_AGE);
+        if let Some((_, host)) = known.get(&key) {
+            return host.clone();
+        }
     }
+    let asked = Instant::now();
     let host = run(root, "ssh", &["-G", "--", login], 5).ok().and_then(|text| {
         let host = text.lines().find_map(|line| line.strip_prefix("hostname "))?.trim().to_lowercase();
         Some(if host == "ssh.github.com" { "github.com".into() } else { host })
     });
-    HOSTS.lock().unwrap().insert(login.into(), (Instant::now(), host.clone()));
+    let mut known = HOSTS.lock().unwrap();
+    if known.get(&key).is_none_or(|(at, _)| *at <= asked) {
+        known.insert(key, (asked, host.clone()));
+    }
     host
 }
 
 impl Address {
-    fn of(root: &Path, url: String) -> Self {
-        let host = ssh_login(&url).and_then(|login| ssh_host(root, login));
+    fn of(root: &Path, url: String, hosts: Hosts) -> Self {
+        let host = ssh_login(&url).and_then(|login| ssh_host(root, login, hosts));
         Self { url, host }
     }
 
@@ -186,15 +199,15 @@ struct Ways {
 }
 
 impl Ways {
-    fn of(root: &Path, state: &Value) -> Self {
-        let plan = plan(root, None).and_then(|plan| {
+    fn of(root: &Path, state: &Value, hosts: Hosts) -> Self {
+        let plan = plan(root, None, hosts).and_then(|plan| {
             if plan.branch != s(state, "branch") {
                 return Err(problem(409, "The branch changed meanwhile. Try again."));
             }
             Ok(plan)
         });
         let url = addresses(root, s(state, "remote"), false).into_iter().next().unwrap_or_default();
-        Self { plan, read: Address::of(root, url) }
+        Self { plan, read: Address::of(root, url, hosts) }
     }
 
     fn plan(&self) -> Result<&Plan> {
@@ -338,7 +351,7 @@ pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> 
         "changed":changed,"ahead":ahead,"behind":behind,"remote":remote,"default":base,"default_known":!head.is_empty(),
         "web":Value::Null,"worktree":&main!=root,"main":main,"gh":gh,"branches":branches,"pr":pr});
     if !remote.is_empty() {
-        let ways = Ways::of(root, &data);
+        let ways = Ways::of(root, &data, Hosts::Remembered);
         data["web"] = json!(ways.read.web());
         data["pr_repo"] = json!(ways.read.place());
         // Without a plan the reason comes with the attempt.
@@ -439,12 +452,11 @@ impl Plan {
 }
 
 pub(in crate::web) fn push_preview(cwd: &Path, upstream: &str) -> Result<Value> {
-    forget_hosts();
     let root = &root(cwd)?;
-    Ok(plan(root, Some(upstream).filter(|name| !name.is_empty()))?.shown())
+    Ok(plan(root, Some(upstream).filter(|name| !name.is_empty()), Hosts::Asked)?.shown())
 }
 
-pub(super) fn plan(root: &Path, upstream: Option<&str>) -> Result<Plan> {
+pub(super) fn plan(root: &Path, upstream: Option<&str>, hosts: Hosts) -> Result<Plan> {
     let (branch, remote, into, track) = target(root, upstream)?;
     branch_name(root, &into)?;
     // Git pushes to every address of the remote. Only one can be shown and confirmed.
@@ -455,7 +467,7 @@ pub(super) fn plan(root: &Path, upstream: Option<&str>) -> Result<Plan> {
             &format!("{remote} pushes to {} addresses. Push from a terminal, or set one push URL.", urls.len()),
         ));
     }
-    Ok(Plan { branch, remote, into, track, at: Address::of(root, urls.remove(0)) })
+    Ok(Plan { branch, remote, into, track, at: Address::of(root, urls.remove(0), hosts) })
 }
 
 /// The branch, the remote, the branch there, and whether to set the upstream.
@@ -503,8 +515,7 @@ fn send(root: &Path, plan: &Plan) -> Result<String> {
 }
 
 pub(super) fn push(root: &Path, upstream: Option<&str>, expect: Option<&str>) -> Result<String> {
-    forget_hosts();
-    let plan = plan(root, upstream)?;
+    let plan = plan(root, upstream, Hosts::Asked)?;
     plan.check(expect)?;
     send(root, &plan)
 }
@@ -609,7 +620,6 @@ impl PullRequest {
 }
 
 fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
-    forget_hosts();
     let state = summary(hub, root, false)?;
     let (branch, base) = (s(&state, "branch"), s(&state, "default"));
     if branch.is_empty() || base == branch {
@@ -626,7 +636,7 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
     let expect = d["expect"].as_str();
     const NOTHING: &str = "Nothing was committed, pushed or opened.";
     let settle = |state: &Value| {
-        let request = PullRequest::of(&Ways::of(root, state), state, message)?;
+        let request = PullRequest::of(&Ways::of(root, state, Hosts::Asked), state, message)?;
         request.check(expect).map(|()| request)
     };
     let mut request = after(NOTHING, settle(&state))?;
@@ -634,7 +644,6 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
     if message {
         done = commit(root, d, true)?;
         // A commit hook can have changed the branch or the remotes.
-        forget_hosts();
         request = after(COMMITTED, summary(hub, root, false).and_then(|state| settle(&state)))?;
     }
     let PullRequest { branch, from, at: into, base } = request;
@@ -747,18 +756,19 @@ impl Hub {
             return create_pr(self, root, d);
         }
         let expect = d["expect"].as_str();
-        forget_hosts();
         if op == "commit-push" {
-            after("Nothing was committed or pushed.", plan(root, None).and_then(|plan| plan.check(expect)))?;
+            after(
+                "Nothing was committed or pushed.",
+                plan(root, None, Hosts::Asked).and_then(|plan| plan.check(expect)),
+            )?;
         }
         let mut out = String::new();
         if matches!(op, "commit-all" | "commit-push") {
             out = commit(root, d, true)?;
-            forget_hosts(); // its hooks can have changed them
         }
         if matches!(op, "commit-push" | "push-auto") {
             let committed = op == "commit-push";
-            let plan = plan(root, None).and_then(|plan| plan.check(expect).map(|()| plan));
+            let plan = plan(root, None, Hosts::Asked).and_then(|plan| plan.check(expect).map(|()| plan));
             let plan = after(if committed { COMMITTED } else { "Nothing was pushed." }, plan)?;
             let so_far = if committed { "The commit was made, but the push did not finish." } else { "" };
             out += &after(so_far, send(root, &plan))?;

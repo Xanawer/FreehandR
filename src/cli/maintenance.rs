@@ -232,8 +232,8 @@ impl Sweep {
             if work.is_file() && !work.is_symlink() {
                 let target = fs::read_to_string(&work).unwrap_or_default();
                 let target = Path::new(target.trim());
-                let gone = !target.try_exists()? && !on_removable(target);
-                if target.is_absolute() && gone && modified(&repo).is_some_and(|t| t < cutoff) {
+                let looked_for = target.is_absolute() && !on_removable(target);
+                if looked_for && !target.try_exists()? && modified(&repo).is_some_and(|t| t < cutoff) {
                     self.remove(&repo, &format!("snapshots/{} (missing workdir)", name(&repo)))?;
                     continue;
                 }

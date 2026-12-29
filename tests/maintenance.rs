@@ -69,6 +69,9 @@ fn gc_distinguishes_retained_sessions_from_orphans_and_only_collects_expired_out
     // A disk that is not plugged in now.
     let disk = h.write("snapshots/disk/workdir", "/Volumes/freehand-test-not-plugged-in/project");
     age(disk.parent().unwrap());
+    // Not a folder that Freehand works in: it is not even looked for.
+    symlink("loop", h.root.join("loop")).unwrap();
+    h.write("snapshots/relative/workdir", "loop/project");
     let rotated = h.write("web.log.1", "old file");
     let current = h.write("web.log", "open");
     let dry = h.run(&["gc", "--dry-run"]);
