@@ -378,7 +378,9 @@ impl Hub {
         let skills=session::skills(cwd.as_deref().unwrap_or(&auth::home()),trusted).iter().map(|sk|{
             json!({"name":sk.name,"path":sk.path,"description":sk.description,"model_invocation":sk.model_invocation})
         }).collect::<Vec<_>>();
-        Ok(json!({"credentials":credentials(),"signin":self.signin.lock().unwrap().view(),
+        // First, so that a sign-in shown as done is also in the credentials read after it.
+        let signin = self.signin.lock().unwrap().view();
+        Ok(json!({"credentials":credentials(),"signin":signin,
             "provider":cfg.get("provider").and_then(Value::as_str).unwrap_or(providers::RESPONSES),
             "model":new.get("model"),"current":current(&cfg),"gateway":util::truthy(cfg.get("gateway")),
             "api_base":cfg.get("api_base"),"connection_name":name,"connection_credential":connections::credential(&cfg),
