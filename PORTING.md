@@ -118,7 +118,7 @@ JSON round trip byte for byte. The transcript hash matched, and both programs re
 These checks used Rust 1.100.1, macOS on Apple Silicon and Python Freehand 0.2.1 at the commit above. Local test
 servers simulated the providers. No live provider, sign-in or billing was tested.
 
-- The debug build passed 784 tests, and the build without the native window 708, and Clippy reported no warnings.
+- The debug build passed 790 tests, and the build without the native window 713, and Clippy reported no warnings.
 - All 1,214 provider cases, 53 service setup cases and 32 model-list cases matched. The prompt, the tool
   definitions, the question tool and the default configuration matched.
 - Session handoff passed in both directions for all three providers, with the Markdown export and the HTML export
@@ -305,9 +305,10 @@ HTML and omits images reached through symbolic links or viewed outside the proje
 
 ## Known differences
 
-- **Fixes that Python 0.2.1 does not have.** Undo ignores files the person made while a question waited. A damaged
-  transcript keeps the message sent after an edit. A failed request that another window sent again is not sent twice.
-  Stop keeps queued messages until a draft with them is saved.
+- **Fixes that Python 0.2.1 does not have.** Undo leaves what the person did to files while a question
+  waited: `snapshots.json` gets a `pauses` list for such a turn, which Python ignores. A damaged transcript keeps the
+  message sent after an edit. A failed request that another window went past is not sent again. Unsent messages stay in
+  `.state/returns.json` until a draft with them is saved. A pull request names the repository its commits are in.
 
 1. Vim input covers insert and normal modes, counts, named registers, word and line operations and undo.
    Some prompt_toolkit bindings differ. Rust also reports a panic and its location after leaving the screen.
