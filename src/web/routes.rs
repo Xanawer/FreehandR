@@ -302,7 +302,7 @@ impl Hub {
                 Ok(json!({"icons":icons}))
             }
             ["api", "shutdown"] if !self.build.is_empty() => {
-                if self.busy() {
+                if self.busy() || d["only_if_idle"] == true && self.terminals.active() {
                     return Err(Error::new(409, "Something is running here."));
                 }
                 self.closing.store(true, Ordering::Release);
@@ -445,8 +445,16 @@ impl Hub {
                         Ok(json!({"ok":true}))
                     }
                     "shell" => c.shell(s(d, "command"), d["share"] != false),
-                    "suggestion" => c.suggest(s(d, "turn"), d["cancel"] == true),
-                    "config" => Ok(json!({"state":c.configure(s(d,"key"),&d["value"])?})),
+                    "suggestion" => {
+                        // Another local service may have turned suggestions off since this page was opened.
+                        c.refresh_preferences();
+                        c.suggest(s(d, "turn"), d["cancel"] == true)
+                    }
+                    "config" => {
+                        let state = c.configure(s(d, "key"), &d["value"])?;
+                        self.refresh_preferences();
+                        Ok(json!({"state":state}))
+                    }
                     "title" => {
                         let title = s(d, "title").split_whitespace().collect::<Vec<_>>().join(" ");
                         session::set_title(&c.dir, &util::clip(&title, 200))?;

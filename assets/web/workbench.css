@@ -139,6 +139,7 @@
 .workbench .act-tabs { padding: 3px; border-radius: var(--radius-full); background: var(--fill); }
 .workbench .act-tabs .btn { height: 26px; padding: 0 12px; border-radius: var(--radius-full); font-size: var(--text-s);
   }
+.act-bar .wb-tabs.act-tabs { flex-wrap: wrap; }
 .act-tabs .count { margin-left: 6px; min-width: 16px; padding: 0 5px; border-radius: var(--radius-full);
   font-size: var(--text-xs); line-height: 16px; text-align: center; color: var(--muted); background: var(--fill-strong);
   font-variant-numeric: tabular-nums; }
@@ -160,6 +161,11 @@
    flowing, finished while you were elsewhere green, failed red */
 .act-dot { grid-area: dot; justify-self: center; width: 9px; height: 9px; margin-top: 5px; border-radius: 50%;
   background: var(--hair); }
+.act-card[data-kind="answers"] { grid-template-areas: "dot main side"; align-items: center; }
+.act-dot.answers { width: 16px; height: 16px; align-self: start; margin-top: 2px;
+  color: var(--muted); background: none; }
+.act-card[data-kind="answers"] .act-now { display: none; }
+.act-side .i { width: 14px; height: 14px; margin-left: 12px; color: var(--faint); }
 .act-dot.working { background: linear-gradient(135deg, #ffc42e, #ff8a2a, #ff4a4a, #ff4d8d, #d43dd0, #7a4dff, #3a78ff,
   #22c3f3); background-size: 200% 200%; animation: flow 2.6s ease-in-out infinite alternate; }
 .act-dot.unread { background: var(--ok); }

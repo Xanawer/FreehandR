@@ -80,7 +80,7 @@ fn close_does_not_cancel_or_resend_a_background_turn() {
     let follow_up = Draft { text: "wait for this".into(), files: vec![picture] };
     reopened.send_desktop(&follow_up, notify(), false).unwrap();
     assert_eq!(reopened.queued.len(), 1);
-    reopened.set_communication("progress_updates", false, true).unwrap();
+    reopened.set_communication("progress_updates", false).unwrap();
     reopened.stop();
     until(|| {
         reopened.poll();
@@ -91,7 +91,6 @@ fn close_does_not_cancel_or_resend_a_background_turn() {
     reopened.restore(&mut returned);
     assert_eq!(returned, follow_up);
     assert_eq!(reopened.cfg["progress_updates"], false);
-    assert_eq!(reopened.pending_communication("progress_updates"), None);
     assert_eq!(fake.requests.lock().unwrap().len(), 3);
     reopened.send_desktop(&Draft::plain("regular"), notify(), false).unwrap();
     until(|| {

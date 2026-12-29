@@ -207,6 +207,21 @@ impl Hub {
             .take(limit)
             .map(|g| group(g.path.as_deref(), &g.name, g.missing, &g.sessions))
             .collect::<Vec<_>>();
+        // A long turn can fall off the first page. It stays visible until it is done. Pinned ones are all listed.
+        let shown: HashSet<&str> = std::iter::once(&no_project)
+            .chain(&projects)
+            .filter_map(|g| g["sessions"].as_array())
+            .flatten()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        let open: HashSet<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        let activity = found
+            .iter()
+            .filter(|i| open.contains(&i.id()) && !shown.contains(i.id().as_str()))
+            .filter(|i| i.interactive() && !flag(i, "pinned") && !flag(i, "archived"))
+            .filter(|i| i.project().is_none_or(|p| listed.contains(Path::new(&p))))
+            .filter_map(|i| rows.get(&i.path))
+            .collect::<Vec<_>>();
         let current = match &cwd {
             None => no_project["sessions"].clone(),
             Some(_) => {
@@ -262,7 +277,7 @@ impl Hub {
             "reasoning_effort":fresh.get("reasoning_effort"),"models_scope":models::scope(&fresh),
             "connection":fresh.get("connection_id").and_then(Value::as_str).unwrap_or("current"),
             "projects":projects,"projects_total":groups.len(),
-            "pinned":pins,"trust":trust,
+            "pinned":pins,"activity":activity,"trust":trust,
             "project":project,"efforts":session::model_efforts(&fresh,None),
             "default_efforts":modelmetadata::DEFAULT_EFFORTS,"theme":options.theme,"show_thinking":options.thinking,
             "notify":settings.get("notify").cloned().unwrap_or_default(),

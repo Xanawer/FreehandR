@@ -629,9 +629,8 @@ fn a_desktop_rewind_honors_the_scope_and_rechecks_edits_and_other_windows() {
 
 fn question_chat(fake: &Fake) -> (tempfile::TempDir, Chat) {
     let (work, chat) = new_chat(fake);
-    let mut cfg = overrides(fake);
-    cfg.insert("next_question".into(), json!(true));
-    (work, Chat::new_with(&chat.cwd, true, cfg))
+    freehand::session::save_setting("next_question", json!(true)).unwrap();
+    (work, Chat::new_with(&chat.cwd, true, overrides(fake)))
 }
 
 fn start_question(chat: &mut Chat, draft: &freehand::chat::Draft) {

@@ -84,7 +84,12 @@ pub(crate) fn claim(dir: &Path, turn: &str, running: bool) -> io::Result<Option<
 
 fn enabled(dir: &Path) -> bool {
     !FileLock::held(&dir.join(".state/session.lock"))
-        && util::read_json(&dir.join("config.json")).is_ok_and(|v| v["next_question"] == true)
+        && crate::session::conversation_settings()
+            .and_then(|all| all.into_iter().find(|(key, _)| *key == "next_question"))
+            .map_or_else(
+                || util::read_json(&dir.join("config.json")).is_ok_and(|v| v["next_question"] == true),
+                |(_, on)| on,
+            )
 }
 
 pub(crate) fn launch(

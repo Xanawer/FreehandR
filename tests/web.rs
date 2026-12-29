@@ -2385,3 +2385,101 @@ fn a_file_rewind_without_changes_keeps_the_checkpoint() {
     let list = util::read_json(&app.home.join("sessions").join(&id).join("snapshots.json")).unwrap();
     assert_eq!(list.as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn preferences_are_shared_by_every_open_conversation() {
+    let fake = serve(vec![responses_call("c", "sleep 1"), responses_text("One."), responses_text("Two.")]);
+    let app = App::start(Some(&fake));
+    let (first, second) = (new_session(&app), new_session(&app));
+    let state = |id: &str| app.get(&format!("/api/sessions/{id}"))["state"].clone();
+    let saved = |id: &str| std::fs::read_to_string(app.home.join("sessions").join(id).join("config.json")).unwrap();
+    let before = saved(&second);
+    assert_eq!(app.get("/api/settings")["global_conversation_settings"], true);
+    app.ok(&format!("/api/sessions/{first}/message"), json!({"text":"go"}));
+    app.ok("/api/settings", json!({"key":"request_user_input","value":false}));
+    // the other one has it now, the running one after its turn
+    assert_eq!(
+        (&state(&second)["request_user_input"], &state(&first)["request_user_input"]),
+        (&json!(false), &json!(true))
+    );
+    app.wait_idle(&format!("/api/sessions/{first}"));
+    assert_eq!(state(&first)["request_user_input"], false);
+    // an older page still sets it on its own conversation
+    app.ok(&format!("/api/sessions/{first}/config"), json!({"key":"progress_updates","value":false}));
+    assert_eq!(state(&second)["progress_updates"], false);
+    app.ok(&format!("/api/sessions/{second}/message"), json!({"text":"go"}));
+    app.wait_idle(&format!("/api/sessions/{second}"));
+    let requests = fake.requests.lock().unwrap();
+    let tools = |n: usize| requests[n].body["tools"].as_array().unwrap().len();
+    assert_eq!((tools(0), tools(1), tools(2)), (2, 2, 1));
+    assert!(!requests[2].body["instructions"].as_str().unwrap().contains("## Progress updates"));
+    assert_eq!(saved(&second), before, "no session file is rewritten");
+}
+
+#[test]
+fn a_connection_keeps_its_badge_and_drafts_keep_their_order() {
+    let app = App::start(None);
+    let config = json!({"provider":"openai-chat","api_base":"http://127.0.0.1:9/v1","auth":"none","model":"m"});
+    let save = |id: Value| json!({"operation":"save","id":id,"name":"Mine","config":config});
+    let id = app.ok("/api/workbench/connection", save(Value::Null))["id"].clone();
+    let icon = json!({"text":"Me","color":"#12aBcd"});
+    let set = |icon: &Value| app.post("/api/workbench/connection", json!({"operation":"icon","id":id,"icon":icon})).0;
+    let shown = || {
+        let items = app.get("/api/workbench/connections")["items"].clone();
+        items.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["icon"].clone()
+    };
+    assert_eq!(set(&icon), 200);
+    app.ok("/api/workbench/connection", save(id.clone()));
+    assert_eq!(shown(), icon, "a rename keeps it");
+    for bad in [
+        json!({"text":"Me"}),
+        json!({"text":"abc","color":"#123456"}),
+        json!({"text":"a","color":"red"}),
+        json!({"text":" ","color":"#123456"}),
+        json!({"text":"a","color":"#123456","x":1}),
+        json!("a"),
+    ] {
+        assert_eq!(set(&bad), 400, "{bad}");
+    }
+    assert_eq!((set(&Value::Null), shown()), (200, Value::Null));
+
+    for (seq, name) in ["a", "b", "c", "a"].iter().enumerate() {
+        let changes = json!({"freehand.drafts":{*name:format!("text {seq}")}});
+        app.ok("/api/workbench/state", json!({"client":"page","seq":seq,"changes":changes}));
+    }
+    let state = app.get("/api/workbench/state").to_string();
+    let at = |name: &str| state.find(name).unwrap_or_else(|| panic!("{name} in {state}"));
+    assert!(at("text 1") < at("text 2") && at("text 2") < at("text 3"), "{state}");
+}
+
+#[test]
+fn a_long_turn_stays_in_the_sidebar_when_newer_conversations_push_it_off() {
+    let fake = serve(vec![responses_call("c", "sleep 2"), responses_text("Done.")]);
+    let app = App::start(Some(&fake));
+    let long = new_session(&app);
+    app.ok(&format!("/api/sessions/{long}/message"), json!({"text":"go"}));
+    let sessions = app.home.join("sessions");
+    let mut info = util::read_json(&sessions.join(&long).join("session.json")).unwrap();
+    for n in 0..80 {
+        let id = format!("20990101-0000{n:02}-abcdef");
+        let dir = sessions.join(&id);
+        info["id"] = json!(id);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        util::write_json(&dir.join("session.json"), &info).unwrap();
+        util::write_json(&dir.join("messages.json"), &json!([{"text":"x","time":4070908800.0 + n as f64}])).unwrap();
+    }
+    let overview = app.get("/api/state");
+    let active: Vec<_> = overview["activity"].as_array().unwrap().iter().map(|r| &r["id"]).collect();
+    assert_eq!(active, [&json!(long)]);
+    app.wait_idle(&format!("/api/sessions/{long}"));
+}
+
+#[test]
+fn language_packs_are_served_as_scripts() {
+    let app = App::start(None);
+    for code in ["de", "pt-BR", "zh-TW"] {
+        let reply = app.req(&format!("/locale-{code}.js")).call().unwrap();
+        assert!(reply.header("content-type").unwrap().starts_with("text/javascript"));
+        assert!(reply.into_string().unwrap().starts_with("export default {"));
+    }
+}

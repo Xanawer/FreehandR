@@ -852,6 +852,11 @@ function bareWebLinks(source, link) {
   });
 }
 
+function fileLabel(key, escapedValue) {
+  const label = globalThis.freehandI18n?.translate(key) ?? key;
+  return esc(label).replace("$1", () => escapedValue);
+}
+
 function inline(source) {
   // code first, then math: a $ in `code` is code; both are put back once the rest is marked up
   const codes = [], maths = [];
@@ -898,9 +903,10 @@ function inline(source) {
     if (/^(?:[a-z][a-z0-9+.-]*:|[?#]|\/\/|\\)/i.test(href)
         && !/^file:\/\//i.test(href) && !/^[a-z]:[/\\]/i.test(href)) return whole;
     return hold(`<span class="file-link"><button type="button" class="file-open" data-file="${href}"`
-      + ` title="Preview ${href}">${fileIcon(href)}${formatText(text, true)}</button>`
+      + ` title="${fileLabel("Preview $1", href)}">${fileIcon(href)}${formatText(text, true)}</button>`
       + `<button type="button" class="file-more" data-file="${href}"`
-      + ` aria-label="File actions: ${href}" title="File actions" aria-haspopup="menu">⋯</button></span>`);
+      + ` aria-label="${fileLabel("File actions: $1", href)}" title="${fileLabel("File actions")}"`
+      + ` aria-haspopup="menu">⋯</button></span>`);
   }).replace(/&lt;(https?:\/\/(?:(?!&(?:lt|gt);)[^\s\u0000-\u0003])+)&gt;/gi, (_, href) => link(href, href));
   s = formatText(bareWebLinks(s, link))
     .replace(/\n/g, "<br>")
@@ -1142,7 +1148,8 @@ function diffHtml(patch, split = false) {
     if (line.startsWith("Binary files")) return '<div class="d-note">Binary file</div>';
     const text = cls === "d-hunk" ? line : line.slice(1);
     const body = cls === "d-hunk" ? esc(text) : lang ? highlight(text, lang, false) : esc(text);
-    const number = cls === "d-hunk" ? "" : `<span class="d-num" data-line="${num}" title="Comment on line ${num}"`
+    const number = cls === "d-hunk" ? "" : `<span class="d-num" data-line="${num}"`
+      + ` title="${fileLabel("Comment on line $1", num)}"`
       + ` role="button" tabindex="-1">${num}</span>`;
     return `<div class="${cls}">${number}<span class="d-sign">${cls === "d-add" ? "+" : cls === "d-del" ? "−" : ""}`
       + `</span><span class="d-text">${body || " "}</span></div>`;

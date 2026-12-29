@@ -133,9 +133,6 @@ pub(crate) fn set_option(agent: &mut Agent, key: &str, value: Value) -> Result<(
     map.insert(key.into(), value.clone());
     util::write_json_ascii(&path, &cfg).map_err(|e| e.to_string())?;
     agent.cfg.insert(key.into(), value.clone());
-    if key == "progress_updates" {
-        agent.load_prompt();
-    }
     session::save_setting(key, value)
 }
 
@@ -162,7 +159,6 @@ pub struct Chat {
     pub title: String,
     titling: crate::background::Titling,
     question: Option<suggestion::Question>,
-    options: Map<String, Value>,
     next_model: Option<NextModel>,
     named: Option<Receiver<String>>,
     /// Messages queued while the model works, until the runtime delivers them.
@@ -211,7 +207,6 @@ impl Chat {
             context: ContextUse::default(),
             title: String::new(),
             question: None,
-            options: Map::new(),
             next_model: None,
             titling: Default::default(),
             named: None,
@@ -256,6 +251,7 @@ impl Chat {
         agent.login_hint = "Settings › Sign in".into();
         let working = util::FileLock::held(&dir.join(".state/session.lock"));
         agent.start_with_repair(!working)?;
+        session::apply_conversation_settings(&mut agent);
         let info = session::info(dir);
         let cwd = info.as_ref().and_then(|i| i.cwd()).map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
         crate::hooks::attach(&mut agent, &cwd);
@@ -273,7 +269,6 @@ impl Chat {
             context: ContextUse::of_agent(&agent),
             title,
             question: suggestion::Question::load(dir),
-            options: Map::new(),
             next_model: None,
             titling: Default::default(),
             named: None,
@@ -476,6 +471,7 @@ impl Chat {
         }));
         self.ask_with(&mut agent, &notify);
         let questions = self.questions.clone();
+        session::apply_conversation_settings(&mut agent);
         agent.reset_cancel();
         self.shared = Some(agent.shared.clone());
         self.rx = Some(rx);
@@ -601,7 +597,7 @@ impl Chat {
                     self.context.observe(&self.cfg, &kind, &data);
                     self.conv.apply(&kind, &data, util::now());
                 }
-                Msg::Done(agent, result, asked, notify) => {
+                Msg::Done(mut agent, result, asked, notify) => {
                     let reply = match &result {
                         Ok((status, text)) if matches!(status.as_str(), "replied" | "done") => Some(text),
                         _ => None,
@@ -644,15 +640,11 @@ impl Chat {
                     agent.shared.take_pending();
                     let pending = std::mem::take(&mut self.pending);
                     self.queued.clear();
+                    session::apply_conversation_settings(&mut agent);
                     self.cfg = agent.cfg.clone();
                     self.status = render::status_text(&agent);
                     self.context = ContextUse::of_agent(&agent);
                     self.agent = Some(*agent);
-                    for (key, value) in std::mem::take(&mut self.options) {
-                        if let Err(e) = self.set_communication(&key, value == true, true) {
-                            self.conv.entries.push(crate::conversation::Entry::Note { text: e, error: true });
-                        }
-                    }
                     if replied {
                         self.reload_question();
                     }
@@ -666,39 +658,32 @@ impl Chat {
         }
     }
 
-    pub fn pending_communication(&self, key: &str) -> Option<bool> {
-        self.options.get(key).and_then(Value::as_bool)
-    }
-
-    /// The current-conversation scope also sets the default for new sessions, as in the browser.
-    pub fn set_communication(&mut self, key: &str, on: bool, current: bool) -> Result<(), String> {
-        if !matches!(key, "progress_updates" | "next_question") {
+    /// A preference that every conversation shares. A running turn keeps the one it started with.
+    pub fn set_communication(&mut self, key: &str, on: bool) -> Result<(), String> {
+        if !session::CONVERSATION_DEFAULTS.iter().any(|(name, _)| *name == key) {
             return Err(format!("{key} cannot be set here."));
         }
-        if !current || self.dir.is_none() {
-            session::save_setting(key, json!(on))?;
-            if self.dir.is_none() {
-                self.cfg.insert(key.into(), json!(on));
-                self.overrides.insert(key.into(), json!(on));
-            }
-            return Ok(());
-        }
+        session::save_setting(key, json!(on))?;
         if let Some(bg) = &self.background {
-            bg.client.post("config", json!({"key":key,"value":on}))?;
+            // The pages of the service show it too. Without an answer, it takes the change up after its turn.
+            let _ = bg.client.post("config", json!({"key":key,"value":on}));
         }
-        let Some(agent) = self.agent.as_mut() else {
-            self.options.insert(key.into(), json!(on));
-            return Ok(());
-        };
-        let result = set_option(agent, key, json!(on));
-        self.cfg = agent.cfg.clone();
+        match self.agent.as_mut() {
+            Some(agent) => {
+                session::apply_conversation_settings(agent);
+                self.cfg = agent.cfg.clone();
+            }
+            None => {
+                session::overlay_conversation_settings(&mut self.cfg);
+            }
+        }
         if key == "next_question" {
             self.question = None;
-            if self.cfg.get(key) == Some(&Value::Bool(true)) {
+            if on {
                 self.reload_question();
             }
         }
-        result
+        Ok(())
     }
 
     pub fn pending_model(&self) -> Option<&str> {

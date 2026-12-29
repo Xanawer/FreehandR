@@ -724,6 +724,9 @@ pub struct Agent {
     /// Commands this process has started, for a turn to know whether it can have changed files. A stopped one counts,
     /// a question to the person does not.
     pub(crate) commands_started: u64,
+    /// transcript.json was edited while no process had the session open. The edit is taken up by the next turn, like
+    /// one made between turns; until then `items` is the last accepted conversation.
+    offline_edit: bool,
     /// The estimated context after an edit, until a request reports usage.
     pub context_est: Option<i64>,
     /// Harness notes queued for the next turn.
@@ -937,6 +940,7 @@ impl Agent {
             saved_bytes: 0,
             edited_pending: false,
             edit_tail: vec![],
+            offline_edit: false,
             commands_started: 0,
             context_est: None,
             notes: vec![],
@@ -1205,6 +1209,11 @@ earlier reasoning could not be carried over.",
     }
 
     /// Give tool calls left without a result (a crash mid-turn) an error result, so the next request is valid.
+    pub(crate) fn refresh_prompt(&mut self) {
+        self.refresh_tools();
+        self.load_prompt();
+    }
+
     pub fn repair_tool_pairs(&mut self) -> usize {
         let added = self.provider.pair_calls(&mut self.items, NO_RESULT);
         if added > 0 {
@@ -1351,6 +1360,9 @@ each got an error result. Re-run them if still needed."
             "bytes_before": bytes_before, "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1,
             "images_before": i0, "images_after": i1, "viewed": viewed}),
         );
+        if std::mem::take(&mut self.offline_edit) {
+            self.repair_tool_pairs();
+        }
         self.observe(
             "transcript_edit",
             json!({"when": when, "before": before, "after": n_items,
@@ -1424,6 +1436,22 @@ each got an error result. Re-run them if still needed."
         outputs.chain(recorded).max().unwrap_or(0).max(0)
     }
 
+    /// The last accepted transcript, if the one in the file is a later edit that no process has taken up yet. An edit
+    /// that still waits for the API's answer has marks of its own.
+    fn before_offline_edit(&self, meta: &Map<String, Value>, raw: &[u8]) -> Option<(Vec<u8>, Vec<Value>)> {
+        let saved = meta.get("transcript_sha").and_then(Value::as_str).filter(|sha| !sha.is_empty())?;
+        if self.edited_pending || sha_hex(raw) == saved || transcript_items(raw).is_err() {
+            return None;
+        }
+        let good = std::fs::read(self.state_dir.join("transcript.last_good.json")).ok()?;
+        // Stopped between saving the transcript and the counters: this is no edit.
+        if good == raw {
+            return None;
+        }
+        let items = transcript_items(&good).ok()?;
+        Some((good, items))
+    }
+
     /// Resume after a restart. Returns true when a previous state existed. Metadata that cannot be read, or a broken
     /// transcript without a good copy, is an error: starting afresh would write over the session.
     pub fn load_state(&mut self) -> Result<bool, String> {
@@ -1444,13 +1472,23 @@ each got an error result. Re-run them if still needed."
             self.meta.shift_remove("transcript_edit_tail");
         }
         self.take_pending_edit();
+        self.offline_edit = false;
         let p = self.h.join("transcript.json");
         let raw = match std::fs::read(&p) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(!meta.is_empty()),
             Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
         };
+        let accepted = self.before_offline_edit(&meta, &raw);
+        self.offline_edit = accepted.is_some();
         match transcript_items(&raw) {
+            Ok(_) if self.offline_edit => {
+                let (good, items) = accepted.unwrap();
+                self.items = items;
+                self.transcript_sha = sha_hex(&good);
+                self.saved_stamp = None; // so that the next turn looks at the file
+                self.saved_bytes = good.len();
+            }
             Ok(items) => {
                 // Stopped between saving the transcript and its marks: a transcript that is the good copy has no edit.
                 let good = || std::fs::read(self.state_dir.join("transcript.last_good.json"));
@@ -2705,7 +2743,8 @@ because waiting does not start a server"),
         }
         self.load_prompt();
         self.meta.insert("src_hash".into(), json!(sha_hex(format!("freehand-rs {RUST_VERSION}").as_bytes())));
-        if resumed && repair {
+        // A repair saves the transcript, which would write over an edit that has not been taken up.
+        if resumed && repair && !self.offline_edit {
             self.repair_tool_pairs();
         }
         Ok(resumed)
@@ -2713,11 +2752,23 @@ because waiting does not start a server"),
 
     /// Headless: work on task.md until the model replies without a tool call or a stop condition is reached.
     pub fn run(&mut self) -> Result<i32, TurnError> {
+        self.run_recorded(|_, _| Ok(()), |(), _| {})
+    }
+
+    /// `run`, with a caller's record of a new session's first turn. `begin` gets the task, under the session lock.
+    pub fn run_recorded<T>(
+        &mut self,
+        begin: impl FnOnce(&mut Agent, &str) -> Result<T, TurnError>,
+        end: impl FnOnce(T, &mut Agent),
+    ) -> Result<i32, TurnError> {
         let _lock = self.session_lock()?;
         let resumed = self.start().map_err(TurnError::Io)?;
+        let mut guard = None;
         if !resumed {
             let task = std::fs::read_to_string(self.h.join("task.md")).unwrap_or_else(|_| "No task given.".into());
+            guard = Some(begin(self, &task)?);
             self.items = vec![self.provider.user(&[json!({"type": "input_text", "text": task})])];
+            self.journal("user", json!({"text": task}));
             self.save_transcript(true)?;
             let msg = format!(
                 "start: model={} effort={} api={}",
@@ -2730,7 +2781,11 @@ because waiting does not start a server"),
             let msg = format!("resumed at turn {} ({} items)", ival(&self.meta, "turn"), self.items.len());
             self.log(&msg);
         }
-        let (status, summary) = self.run_turn(false)?;
+        let result = self.run_turn(false);
+        if let Some(guard) = guard {
+            end(guard, self);
+        }
+        let (status, summary) = result?;
         self.finish(&status, &summary);
         Ok(if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 })
     }

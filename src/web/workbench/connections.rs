@@ -184,9 +184,23 @@ pub(super) fn overview() -> Result<Value> {
     for (id, p) in data["connections"].as_object().unwrap() {
         let cfg = p["config"].as_object().unwrap();
         items.push(json!({"id":id,"name":p["name"],"config":cfg,"credential":credential_with(cfg, &mut ctx),
-            "default_model":session::default_model(provider(cfg)),"models":p["models"].as_array()}));
+            "default_model":session::default_model(provider(cfg)),
+            "icon":Some(&p["icon"]).filter(|icon| valid_icon(icon)),"models":p["models"].as_array()}));
     }
     Ok(json!({"active":data["active_connection"],"items":items,"presets":presets}))
+}
+
+/// A connection's own badge: one or two characters on a color.
+fn valid_icon(icon: &Value) -> bool {
+    let letters = |text: &str| {
+        (1..=2).contains(&text.chars().count()) && !text.chars().any(|c| c.is_control() || c.is_whitespace())
+    };
+    let color = |text: &str| {
+        text.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    icon.as_object().is_some_and(|fields| fields.len() == 2)
+        && icon["text"].as_str().is_some_and(letters)
+        && icon["color"].as_str().is_some_and(color)
 }
 
 fn validate(v: &Value) -> Result<Obj> {
@@ -324,6 +338,10 @@ fn save(data: &mut Obj, id: &str, d: &Value) -> Result<bool> {
     if let Some(names) = previous.and_then(|p| p["models"].as_array()).filter(|a| !a.is_empty()) {
         profile["models"] = json!(names);
     }
+    let icon = &data["connections"][id]["icon"];
+    if valid_icon(icon) {
+        profile["icon"] = icon.clone();
+    }
     if data["active_connection"] == id {
         for k in session::connection_settings() {
             data.remove(k);
@@ -339,7 +357,7 @@ fn save(data: &mut Obj, id: &str, d: &Value) -> Result<bool> {
 
 pub(super) fn mutate(d: &Value) -> Result<Value> {
     let op = d.get("operation").map_or("save", |v| v.as_str().unwrap_or(""));
-    require(matches!(op, "save" | "activate" | "delete" | "models"), "Unknown connection operation.")?;
+    require(matches!(op, "save" | "activate" | "delete" | "models" | "icon"), "Unknown connection operation.")?;
     for flag in ["default", "remove_key", "confirm"] {
         require(d.get(flag).is_none_or(Value::is_boolean), &format!("{flag} must be true or false."))?;
     }
@@ -389,6 +407,16 @@ pub(super) fn mutate(d: &Value) -> Result<Value> {
             }
             usable(cfg)?;
             session::activate(&mut data, &id);
+        }
+        "icon" => {
+            let icon = d.get("icon").filter(|icon| icon.is_null() || valid_icon(icon));
+            let icon = icon.ok_or_else(|| problem(400, "Choose one or two characters and a background color."))?;
+            let profile = data["connections"][&id].as_object_mut().unwrap();
+            if icon.is_null() {
+                profile.shift_remove("icon");
+            } else {
+                profile.insert("icon".into(), icon.clone());
+            }
         }
         "models" => {
             let names = clean_models(&d["models"])?;

@@ -807,6 +807,7 @@ impl Repl {
         if self.agent.sync() {
             self.fresh = self.agent.items.is_empty();
         }
+        session::apply_conversation_settings(&mut self.agent);
         let mut body = text.to_string();
         if self.fresh {
             body = session::context_block(&self.cwd, 40000, self.trusted()) + &body;

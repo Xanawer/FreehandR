@@ -20,7 +20,12 @@ function conversationTimeline(log, beforeJump, loadThrough) {
   // Pixel pitch of a dot and of a bar (kept in step with app.css), and the most height the rail may take: a short
   // column reads as one control, where marks spread over the whole window read as scattered noise.
   const DOT = 10, BAR = 16, REACH = 168;
-  const date = (turn, options) => turn.at ? new Date(turn.at).toLocaleString(undefined, options) : "";
+  const date = (turn, options) => turn.at
+    ? new Date(turn.at).toLocaleString(freehandI18n.dateLocale(), options) : "";
+  const message = (key, ...args) => window.freehandI18n.tr(key, ...args);
+  const description = (start, end) => start === end
+    ? message("Turn $1: $2", start + 1, turns[start].text)
+    : message("Turns $1–$2: $3", start + 1, end + 1, turns[start].text);
   const time = (turn) => date(turn, { hour: "numeric", minute: "2-digit" });
   const engaged = () => rail.matches(":hover") || preview.matches(":hover")
     || rail.contains(document.activeElement) || preview.contains(document.activeElement);
@@ -89,13 +94,13 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     preview.replaceChildren(make("div", "timeline-title", first.text));
     const meta = make("div", "timeline-meta");
     if (start === end) {
-      meta.append(make("span", "", `${start + 1} of ${turns.length}`), make("span", "", date(first)));
+      meta.append(make("span", "", message("$1 of $2", start + 1, turns.length)), make("span", "", date(first)));
     } else {
       const day = date(first, { month: "short", day: "numeric" });
       const lastDay = date(last, { month: "short", day: "numeric" });
       const range = first.at && last.at ? `${day}, ${time(first)} – `
         + `${day === lastDay ? "" : lastDay + ", "}${time(last)} · ` : "";
-      meta.textContent = `${range}${end - start + 1} turns · ${start + 1}–${end + 1} of ${turns.length}`;
+      meta.textContent = range + message("$1 turns · $2–$3 of $4", end - start + 1, start + 1, end + 1, turns.length);
     }
     preview.append(meta);
     if (start !== end) {
@@ -105,7 +110,7 @@ function conversationTimeline(log, beforeJump, loadThrough) {
         row.type = "button";
         row.append(make("span", "timeline-time", time(turns[i]) || `${i + 1}`),
           make("span", "timeline-excerpt", turns[i].text));
-        row.setAttribute("aria-label", `Turn ${i + 1}: ${turns[i].text}`);
+        row.setAttribute("aria-label", description(i, i));
         row.addEventListener("click", () => jump(i));
         list.append(row);
       }
@@ -119,8 +124,7 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     button.type = "button";
     button.dataset.start = start;
     button.dataset.end = end;
-    button.setAttribute("aria-label", start === end ? `Turn ${start + 1}: ${turns[start].text}`
-      : `Turns ${start + 1}–${end + 1}: ${turns[start].text}`);
+    button.setAttribute("aria-label", description(start, end));
     button.setAttribute("aria-controls", preview.id);
     button.setAttribute("aria-expanded", "false");
     // A tap sends a mouseenter first; showing the preview then would make iOS spend that tap on it, not the jump.
@@ -256,6 +260,15 @@ function conversationTimeline(log, beforeJump, loadThrough) {
     previewFrame = requestAnimationFrame(() => { previewFrame = 0; placePreview(); });
   }, { passive: true });
   log.addEventListener("scroll", schedule, { passive: true });
+  window.addEventListener("freehand-language", () => {
+    rail.setAttribute("aria-label", freehandI18n.translate("Conversation turns"));
+    preview.setAttribute("aria-label", freehandI18n.translate("Conversation preview"));
+    for (const button of marks.children) {
+      const start = Number(button.dataset.start), end = Number(button.dataset.end);
+      button.setAttribute("aria-label", description(start, end));
+      if (button === anchor) show(button, start, end);
+    }
+  });
   window.addEventListener("resize", schedule);
   new ResizeObserver(schedule).observe(log);
   new MutationObserver((records) => {

@@ -241,6 +241,44 @@ pub fn load_settings() -> Map<String, Value> {
     read_settings().unwrap_or_default()
 }
 
+/// The preferences that every interactive conversation shares, and what each is without a setting.
+pub(crate) const CONVERSATION_DEFAULTS: &[(&str, bool)] =
+    &[("progress_updates", true), ("request_user_input", true), ("next_question", false)];
+
+/// The shared preferences now. None while the settings file cannot be read: the last good choices stay.
+pub(crate) fn conversation_settings() -> Option<Vec<(&'static str, bool)>> {
+    let settings = read_settings_arc().ok()?;
+    let value = |&(key, default): &(&'static str, bool)| match settings.get(key) {
+        None => Some((key, default)),
+        Some(value) => Some((key, value.as_bool()?)),
+    };
+    Some(CONVERSATION_DEFAULTS.iter().filter_map(value).collect())
+}
+
+/// Overlay the shared preferences on a conversation's settings. No session's config.json is rewritten. True when
+/// something changed.
+pub(crate) fn overlay_conversation_settings(cfg: &mut Map<String, Value>) -> bool {
+    let mut changed = false;
+    for (key, on) in conversation_settings().unwrap_or_default() {
+        if cfg.get(key) != Some(&json!(on)) {
+            cfg.insert(key.into(), json!(on));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The same between two interactive turns of a running agent.
+pub(crate) fn apply_conversation_settings(agent: &mut Agent) -> bool {
+    let told = |cfg: &Map<String, Value>| ["progress_updates", "request_user_input"].map(|key| cfg.get(key).cloned());
+    let before = told(&agent.cfg);
+    let changed = overlay_conversation_settings(&mut agent.cfg);
+    if told(&agent.cfg) != before {
+        agent.refresh_prompt();
+    }
+    changed
+}
+
 pub(crate) const TITLE_MODES: &[&str] = &["off", "auto", "codex"];
 
 pub(crate) fn title_preference(settings: &Map<String, Value>) -> Option<&str> {

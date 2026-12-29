@@ -17,6 +17,7 @@ use crate::runtime::providers::{self, ANTHROPIC, CHAT, COPILOT, RESPONSES};
 use crate::runtime::{agent::Shared, auth, auth::method::Method, cliproxy, copilot};
 use crate::services::{keyed_services, one_off};
 use crate::session;
+use crate::snapshots::{Checkpoint, Snapshots};
 use crate::util;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
@@ -699,11 +700,17 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
         agent.finish("interrupted", "interrupted by the user");
     };
     let result: Result<(String, String, i32), TurnError> = match message {
-        None => agent.run().map(|rc| {
-            let status = agent.meta.get("status").and_then(Value::as_str).unwrap_or("").to_string();
-            let summary = agent.meta.get("finish_summary").and_then(Value::as_str).unwrap_or("").to_string();
-            (status, summary, rc)
-        }),
+        // Only a turn that got the session lock has a place in the history that a later rewind reads.
+        None => agent
+            .run_recorded(
+                |a, task| Checkpoint::begin(a, Snapshots::new(d, &workdir), &session::user_text(task)),
+                |checkpoint, a| checkpoint.finish(a),
+            )
+            .map(|rc| {
+                let status = agent.meta.get("status").and_then(Value::as_str).unwrap_or("").to_string();
+                let summary = agent.meta.get("finish_summary").and_then(Value::as_str).unwrap_or("").to_string();
+                (status, summary, rc)
+            }),
         Some(text) => {
             if let Err(e) = agent.start() {
                 return (2, e);
@@ -728,11 +735,8 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
                     vec![],
                     false,
                     stopped,
-                    |a| {
-                        record_message(d, a.items.len(), message);
-                        Ok(())
-                    },
-                    |_, _| {},
+                    |a| Checkpoint::begin(a, Snapshots::new(d, &workdir), &session::user_text(message)),
+                    |checkpoint, a| checkpoint.finish(a),
                 )
                 .map(|(status, summary)| {
                     let rc = if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 };
@@ -784,16 +788,6 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
     let line = format!("{} · {status} · session {}", render::status_text(&agent), d.display());
     renderer.lock().unwrap().headless_status(&line);
     (rc, summary)
-}
-
-/// Each message that started a turn: where the transcript stood before it (messages.json, as the Python interface
-/// keeps it; session lists are ordered by its last time).
-pub fn record_message(d: &Path, items: usize, text: &str) {
-    let path = d.join("messages.json");
-    let mut records = util::read_json(&path).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-    records.push(json!({"items": items, "commit": null, "text": text.chars().take(4000).collect::<String>(),
-        "time": util::float(util::now())}));
-    let _ = util::write_json(&path, &Value::Array(records));
 }
 
 // ---- sign-in ------------------------------------------------------------------------------------ //
@@ -1672,7 +1666,7 @@ fn cmd_sessions(
     };
     for r in rows.iter().take(limit) {
         let i = |k: &str| r.meta.get(k).and_then(Value::as_i64).unwrap_or(0);
-        let when = chrono::DateTime::from_timestamp(r.updated as i64, 0)
+        let when = chrono::DateTime::from_timestamp(r.asked as i64, 0)
             .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default();
         let wher = if all { format!("  {}", r.cwd().unwrap_or_default()) } else { String::new() };
