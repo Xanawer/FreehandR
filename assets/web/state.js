@@ -17,8 +17,10 @@
       try {
         const before = JSON.parse(old || "{}"), after = JSON.parse(value || "{}");
         const delta = pending[key] || {};
-        for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
-          if (JSON.stringify(before[name]) !== JSON.stringify(after[name])) delta[name] = after[name] ?? null;
+        for (const name of new Set([...Object.keys(after), ...Object.keys(before)])) {
+          if (JSON.stringify(before[name]) === JSON.stringify(after[name])) continue;
+          if (key === "freehand.drafts") delete delta[name];  // Keep the edit order when batching saves.
+          delta[name] = after[name] ?? null;
         }
         if (!Object.keys(delta).length) return;
         pending[key] = delta;
@@ -33,8 +35,15 @@
   const merge = (older, newer) => {
     const result = { ...older };
     for (const [key, value] of Object.entries(newer)) {
-      result[key] = dictionary.has(key) && value && typeof value === "object" && result[key]
-        ? { ...result[key], ...value } : value;
+      if (dictionary.has(key) && value && typeof value === "object" && result[key]) {
+        let previous = result[key];
+        if (key === "freehand.drafts") {
+          // Spread replaces values in place. Reinsert edits last on retry and pagehide, as in enqueue.
+          previous = { ...previous };
+          for (const name of Object.keys(value)) delete previous[name];
+        }
+        result[key] = { ...previous, ...value };
+      } else result[key] = value;
     }
     return result;
   };

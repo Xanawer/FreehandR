@@ -2,8 +2,7 @@
 // These are the person's actions: none runs a model or adds a tool to its context.
 (() => {
   const T = window.FreehandTerminal;
-  const zh = () => document.documentElement.lang === "zh-CN";
-  const tr = (en, cn) => (zh() && cn ? cn : en);
+  const { tr } = window.freehandI18n;
   let summary = null, summaryFor = "", summaryReq = 0, scripts = [], scriptsFor = "";
   let scriptsRevision = 0;
 
@@ -13,7 +12,7 @@
   const placeKey = () => (view.session ? `s:${view.session}` : view.cwd ? `f:${view.cwd}` : "");
   const get = (name, data = {}) => {
     const where = place();
-    if (!where) return Promise.reject(new Error(tr("Choose a project first.", "请先选择项目。")));
+    if (!where) return Promise.reject(new Error(tr("Choose a project first.")));
     return api(`/api/workbench/${name}?${new URLSearchParams({ ...where, ...data })}`);
   };
   const post = (name, data = {}) => api(`/api/workbench/${name}`, { ...place(), ...data });
@@ -38,13 +37,12 @@
     workspaceButton.disabled = !hasPlace;
     const panelOpen = !$("drawer").hidden;
     panelToggle.disabled = false;
-    panelToggle.title = `${panelOpen ? tr("Hide the side panel", "隐藏侧边面板")
-      : tr("Show the side panel: changes, files, Git, preview", "显示侧边面板：改动、文件、Git、预览")} (${MOD}${ALT}B)`;
+    panelToggle.title = `${panelOpen ? tr("Hide the side panel")
+      : tr("Show the side panel: changes, files, Git, preview")} (${MOD}${ALT}B)`;
     panelToggle.setAttribute("aria-label", panelToggle.title);
     panelToggle.setAttribute("aria-pressed", String(panelOpen));
     const terminalLabel = document.querySelector(".workspace-overview .overview-terminal .menu-label");
-    if (terminalLabel) terminalLabel.textContent = tr(dock.hidden ? "Terminal" : "Hide terminal",
-      dock.hidden ? "终端" : "隐藏终端");
+    if (terminalLabel) terminalLabel.textContent = tr(dock.hidden ? "Terminal" : "Hide terminal");
   }
   const overviewRow = (label, action, glyph, hint = "", cls = "") => {
     const row = el("span", "overview-row");
@@ -56,16 +54,22 @@
     const row = document.querySelector(".workspace-overview .overview-changes");
     if (!row) return;
     const count = view.changes?.files.length || 0;
-    row.querySelector(".overview-hint").textContent = count ? tr(plural(count, "file"), `${count} 个文件`) : "";
+    row.querySelector(".overview-hint").textContent = count
+      ? tr(count === 1 ? "$1 file" : "$1 files", count) : "";
     const label = view.changes?.label;
-    row.title = tr(`What the files changed ${since(label)}`,
-      label ? `自“${label}”以来的文件改动` : "自上一条消息以来的文件改动");
+    row.title = label ? tr("What the files changed since “$1”",
+      label.length > 60 ? label.slice(0, 59) + "…" : label)
+      : tr("What the files changed since your last message");
   }
   addEventListener("freehand-changes", drawChangeCount);
   // The editor chosen in Settings, by name and, for VS Code, by its own blue mark.
   const EDITORS = { code: "VS Code", cursor: "Cursor", windsurf: "Windsurf", zed: "Zed" };
+  function editorLabel() {
+    const name = EDITORS[recall("freehand.editor", "code")];
+    return name ? tr("Open in $1", name) : tr("Open in editor");
+  }
   function editorRow() {
-    const id = recall("freehand.editor", "code"), name = EDITORS[id];
+    const id = recall("freehand.editor", "code");
     let glyph = "code";
     if (id === "code" && typeof FILE_ICONS !== "undefined") {
       const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -75,7 +79,7 @@
       svg.innerHTML = FILE_ICONS.symbols.vscode;
       glyph = svg;
     }
-    return overviewRow(name ? tr(`Open in ${name}`, `在 ${name} 中打开`) : tr("Open in editor", "在编辑器中打开"),
+    return overviewRow(editorLabel(),
       () => guard(() => window.freehandWorkbench.editor("."))(), glyph, "", "overview-editor");
   }
   // Everything is in this one list, short as it is; the web preview is a tab of the side panel.
@@ -83,17 +87,17 @@
     const project = view.session ? view.state?.project : view.cwd;
     const quick = summary?.quick;
     popMenu(workspaceButton, [
-      overviewRow(tr("Files", "文件"), () => openPanel("files"), "file"),
-      ...(view.session ? [overviewRow(tr("Changes", "改动"), () => openPanel("changes"), "pencil", "",
+      overviewRow("Files", () => openPanel("files"), "file"),
+      ...(view.session ? [overviewRow("Changes", () => openPanel("changes"), "pencil", "",
         "overview-changes")] : []),
-      overviewRow(tr(dock.hidden ? "Terminal" : "Hide terminal", dock.hidden ? "终端" : "隐藏终端"),
+      overviewRow(tr(dock.hidden ? "Terminal" : "Hide terminal"),
         () => terminal.toggle(), "terminal", `${MOD}J`, "overview-terminal"),
       ...(view.session ? ["-", editorRow()] : []),
       ...(summary?.repo && view.session ? ["-",
-        ...(quick?.action ? [overviewRow(tr(quick.label, QUICK_ZH[quick.label]),
+        ...(quick?.action ? [overviewRow(tr(quick.label),
           () => guard(runGit)(quick.action), "git", "", "git-action")] : []),
-        overviewRow(tr("Git actions…", "Git 操作…"), showGitMenu, "more")] : []),
-      ...(project ? ["-", overviewRow(tr("Project scripts…", "项目脚本…"), showScriptsMenu, "terminal")] : []),
+        overviewRow("Git actions…", showGitMenu, "more")] : []),
+      ...(project ? ["-", overviewRow("Project scripts…", showScriptsMenu, "terminal")] : []),
     ], "workspace-overview");
     drawChangeCount();
     const quickButton = document.querySelector(".workspace-overview .git-action");
@@ -103,26 +107,26 @@
     popMenu(workspaceButton, [
       ...scripts.map((s) => [s.name, () => guard(runScript)(s)]),
       ...(scripts.length ? ["-"] : []),
-      [tr(scripts.length ? "Edit scripts…" : "Add script…", scripts.length ? "编辑脚本…" : "添加脚本…"),
+      [tr(scripts.length ? "Edit scripts…" : "Add script…"),
         () => guard(editScripts)()],
     ], "workspace-scripts");
   }
   const ALT = /Mac/.test(navigator.platform) ? "⌥" : "Alt+";
-  const QUICK_ZH = { "Commit": "提交", "Commit & push": "提交并推送", "Commit, push & PR": "提交、推送并开 PR",
-    "Push": "推送", "Push & create PR": "推送并创建 PR", "Pull": "拉取", "View PR": "查看 PR", "Create PR": "创建 PR",
-    "Sync": "同步", "Up to date": "已是最新" };
   function describe(action) {
     const s = summary || {};
     const to = s.push_to || s.upstream || (s.remote ? `${s.remote}/${s.branch}` : "");
     return {
-      commit: tr(`Commit all ${s.changes} changed files on ${s.branch}`, `提交 ${s.branch} 上全部 ${s.changes} 个改动文件`),
-      "commit-push": tr(`Commit all changes and push to ${to}`, `提交全部改动并推送到 ${to}`),
-      "commit-push-pr": tr(`Commit, push to ${to} and open a pull request into ${s.default}`,
-        `提交、推送到 ${to}，并向 ${s.default} 发起 PR`),
-      push: tr(`Push ${s.ahead} commits to ${to}`, `推送 ${s.ahead} 个提交到 ${to}`),
-      "push-pr": tr(`Push and open a pull request into ${s.default}`, `推送并向 ${s.default} 发起 PR`),
-      pr: tr(`Open a pull request into ${s.default}`, `向 ${s.default} 发起 PR`),
-      pull: tr(`Pull ${s.behind} commits from ${s.upstream}`, `从 ${s.upstream} 拉取 ${s.behind} 个提交`),
+      commit: tr(s.changes === 1 ? "Commit $1 changed file on $2"
+          : "Commit all $1 changed files on $2", s.changes, s.branch),
+      "commit-push": tr("Commit all changes and push to $1", to),
+      "commit-push-pr": tr("Commit, push to $1 and open a pull request into $2", to,
+        s.default),
+      push: tr(s.ahead === 1 ? "Push $1 commit to $2"
+          : "Push $1 commits to $2", s.ahead, to),
+      "push-pr": tr("Push and open a pull request into $1", s.default),
+      pr: tr("Open a pull request into $1", s.default),
+      pull: tr(s.behind === 1 ? "Pull $1 commit from $2"
+          : "Pull $1 commits from $2", s.behind, s.upstream),
       "view-pr": s.pr?.url || "",
     }[action] || "";
   }
@@ -154,8 +158,8 @@
     const names = (summary?.changed || []).map((p) => p.split("/").pop());
     const title = view.state?.title || (names.length ? `Update ${names.slice(0, 3).join(", ")}`
       + (summary.changes > 3 ? ` and ${summary.changes - 3} more` : "") : "");
-    return askText(tr("Commit message", "提交说明"), describe(summary?.quick?.action) || "", title,
-      { action: tr("Continue", "继续") });
+    return askText(tr("Commit message"), describe(summary?.quick?.action) || "", title,
+      { action: tr("Continue") });
   }
   async function runGit(action) {
     const s = summary;
@@ -168,52 +172,48 @@
     if (action === "commit") {
       const message = await commitMessage(); if (!message) return;
       result = await post("git", { action: "commit-all", message });
-      toast(tr("Committed", "已提交"));
+      toast(tr("Committed"));
     } else if (action === "commit-push") {
       const message = await commitMessage(); if (!message) return;
-      if (!await sure(tr("Commit and push?", "提交并推送？"), tr(`All changes are committed on ${s.branch} and `
-        + `pushed to ${to}.`, `全部改动将提交到 ${s.branch} 并推送到 ${to}。`), tr("Commit & push", "提交并推送"))) return;
+      if (!await sure(tr("Commit and push?"), tr("All changes are committed on $1 and pushed to $2.",
+        s.branch, to), tr("Commit & push"))) return;
       result = await post("git", { action: "commit-push", message, confirm: true, expect });
-      toast(tr("Committed and pushed", "已提交并推送"));
+      toast(tr("Committed and pushed"));
     } else if (action === "commit-push-pr" || action === "push-pr" || action === "pr") {
       const message = action === "commit-push-pr" ? await commitMessage() : "";
       if (action === "commit-push-pr" && !message) return;
-      const how = s.gh ? tr("with the GitHub CLI (gh)", "使用 GitHub CLI（gh）")
-        : tr("on the repository's web page, where you write it", "在仓库网页上，由你填写");
+      const how = s.gh ? tr("with the GitHub CLI (gh)")
+        : tr("on the repository's web page, where you write it");
       // The push can go to a fork. The request is opened in the repository the branch follows.
       const pushes = message || !s.upstream || s.ahead, into = `${s.remote}/${s.default}`
         + (s.pr_repo ? ` (${s.pr_repo})` : "");
-      if (!await sure(tr("Open a pull request?", "发起 PR？"), pushes
-        ? tr(`${s.branch} is pushed to ${to} and a pull request into ${into} is opened ${how}.`,
-          `${s.branch} 将推送到 ${to}，并${how}向 ${into} 发起 PR。`)
-        : tr(`A pull request from ${s.upstream} into ${into} is opened ${how}.`,
-          `将${how}从 ${s.upstream} 向 ${into} 发起 PR。`),
-      tr("Continue", "继续"))) return;
+      if (!await sure(tr("Open a pull request?"), pushes
+        ? tr("$1 is pushed to $2 and a pull request into $3 is opened $4.", s.branch, to, into, how)
+        : tr("A pull request from $1 into $2 is opened $3.", s.upstream, into, how), tr("Continue"))) return;
       result = await post("git", { action: "create-pr", message, confirm: true,
         expect: (message ? s.pr_commit_id : s.pr_id) || undefined });
       if (result.url) openUrl(result.url);
-      toast(result.created ? tr("Pull request opened", "PR 已创建") : tr("Opened the pull request page",
-        "已打开 PR 页面"));
+      toast(result.created ? tr("Pull request opened") : tr("Opened the pull request page"));
     } else if (action === "push") {
-      if (!await sure(tr("Push?", "推送？"), tr(`${s.ahead} commits on ${s.branch} go to ${to}.`,
-        `${s.branch} 上的 ${s.ahead} 个提交将推送到 ${to}。`), tr("Push", "推送"))) return;
+      if (!await sure(tr("Push?"), tr(s.ahead === 1 ? "$1 commit on $2 goes to $3."
+          : "$1 commits on $2 go to $3.", s.ahead,
+        s.branch, to), tr("Push"))) return;
       result = await post("git", { action: "push-auto", confirm: true, expect });
-      toast(tr("Pushed", "已推送"));
+      toast(tr("Pushed"));
     } else if (action === "pull") {
-      if (!await sure(tr("Pull?", "拉取？"), tr(`Fast-forward ${s.branch} to ${s.upstream}.`,
-        `将 ${s.branch} 快进到 ${s.upstream}。`),
-        tr("Pull", "拉取"))) return;
+      if (!await sure(tr("Pull?"), tr("Fast-forward $1 to $2.", s.branch, s.upstream),
+        tr("Pull"))) return;
       result = await post("git", { action: "pull", confirm: true });
-      toast(tr("Pulled", "已拉取"));
+      toast(tr("Pulled"));
     } else if (action === "view-pr") {
       openUrl(s.pr?.url);
     } else if (action === "merge-back") {
       const main = summary.main;
-      if (!await sure(tr("Merge into the main folder?", "合并回主目录？"), tr(`The commits of ${s.branch} are merged `
-        + `into the branch checked out in ${short(main)}. A merge that conflicts is undone.`, `${s.branch} 的提交将合并到 `
-        + `${short(main)} 当前检出的分支。若有冲突，将撤销合并。`), tr("Merge", "合并"))) return;
+      if (!await sure(tr("Merge into the main folder?"),
+        tr("The commits of $1 are merged into the branch checked out in $2. A merge that conflicts is "
+            + "undone.", s.branch, short(main)), tr("Merge"))) return;
       result = await post("git", { action: "merge-back", confirm: true });
-      toast(tr(`Merged into ${result.into}`, `已合并到 ${result.into}`));
+      toast(tr("Merged into $1", result.into));
     }
     await refresh();
     return result;
@@ -224,15 +224,15 @@
     const can = (cond, row) => (cond ? [row] : []);
     popMenu(workspaceButton, [
       `${s.branch || "HEAD"}${s.upstream ? ` → ${s.upstream}` : ""}`,
-      ...can(s.changes, [tr("Commit all changes…", "提交全部改动…"), () => guard(runGit)("commit")]),
-      ...can(s.remote && (s.ahead || !s.upstream), [tr("Push", "推送"), () => guard(runGit)("push")]),
-      ...can(s.remote && s.behind, [tr("Pull", "拉取"), () => guard(runGit)("pull")]),
-      ...(s.pr?.url ? [[tr("View pull request", "查看 PR"), () => openUrl(s.pr.url)]]
-        : s.remote && s.branch && s.branch !== s.default ? [[tr("Create pull request…", "创建 PR…"),
+      ...can(s.changes, [tr("Commit all changes…"), () => guard(runGit)("commit")]),
+      ...can(s.remote && (s.ahead || !s.upstream), [tr("Push"), () => guard(runGit)("push")]),
+      ...can(s.remote && s.behind, [tr("Pull"), () => guard(runGit)("pull")]),
+      ...(s.pr?.url ? [[tr("View pull request"), () => openUrl(s.pr.url)]]
+        : s.remote && s.branch && s.branch !== s.default ? [[tr("Create pull request…"),
           () => guard(runGit)("pr")]] : []),
-      ...can(s.worktree, [tr(`Merge into the main folder…`, "合并回主目录…"), () => guard(runGit)("merge-back")]),
+      ...can(s.worktree, [tr(`Merge into the main folder…`), () => guard(runGit)("merge-back")]),
       "-",
-      [tr("Open the Git panel", "打开 Git 面板"), () => openPanel("git")],
+      [tr("Open the Git panel"), () => openPanel("git")],
     ]);
   }
 
@@ -244,7 +244,7 @@
       const draw = () => {
         list.replaceChildren(...items.map((item, i) => {
           const row = el("div", "script-row");
-          const name = el("input"); name.value = item.name; name.placeholder = tr("Name (Dev server)", "名称（开发服务器）");
+          const name = el("input"); name.value = item.name; name.placeholder = tr("Name (Dev server)");
           const command = el("input"); command.value = item.command; command.placeholder = "npm run dev";
           command.spellcheck = false; name.spellcheck = false;
           name.addEventListener("input", () => { item.name = name.value; });
@@ -252,27 +252,26 @@
           const setup = el("label", "setup");
           const box2 = el("input"); box2.type = "checkbox"; box2.checked = item.setup;
           box2.addEventListener("change", () => { item.setup = box2.checked; });
-          setup.append(box2, tr("Run in new worktrees", "新工作树中自动运行"));
-          const remove = button("icon", tr("Remove", "移除"), icon("close"));
+          setup.append(box2, tr("Run in new worktrees"));
+          const remove = button("icon", tr("Remove"), icon("close"));
           remove.addEventListener("click", () => { items.splice(i, 1); draw(); });
           row.append(name, command, setup, remove);
           return row;
         }));
       };
-      const add = el("button", "btn", tr("Add a script", "添加脚本"));
+      const add = el("button", "btn", tr("Add a script"));
       add.type = "button";
       add.addEventListener("click", () => { items.push({ name: "", command: "", setup: false }); draw();
         list.lastElementChild?.querySelector("input")?.focus(); });
       const row = el("div", "row");
-      const cancel = el("button", "quiet", tr("Cancel", "取消")); cancel.type = "button";
+      const cancel = el("button", "quiet", tr("Cancel")); cancel.type = "button";
       cancel.addEventListener("click", () => done(null));
-      const save = el("button", "primary", tr("Save", "保存")); save.type = "button";
+      const save = el("button", "primary", tr("Save")); save.type = "button";
       save.addEventListener("click", () => done(items.filter((i) => i.name.trim() || i.command.trim())));
       row.append(cancel, save);
-      box.append(el("h2", "", tr("Project scripts", "项目脚本")), el("p", "", tr("Commands you run often in this "
+      box.append(el("h2", "", tr("Project scripts")), el("p", "", tr("Commands you run often in this "
         + "project. Run starts one in a terminal of the conversation's folder; nothing is sent to the model. They are "
-        + "kept in your Freehand settings, not in the repository.", "此项目中常用的命令。点击“运行”会在会话目录的终端中启动，"
-        + "不会发送给模型。保存在你的 Freehand 设置中，而不是仓库里。")), list, add, row);
+        + "kept in your Freehand settings, not in the repository.")), list, add, row);
       if (!items.length) items.push({ name: "", command: "", setup: false });
       draw();
     }, "wide scripts");
@@ -281,7 +280,7 @@
     scriptsRevision++;
     scriptsFor = placeKey();
     drawHeader();
-    toast(tr("Scripts saved", "脚本已保存"));
+    toast(tr("Scripts saved"));
   }
   async function runScript(item) {
     if (!view.session && !(await ensureSession())) return;
@@ -297,14 +296,14 @@
     const next = view.session ? null : view.nextWorktree;
     branchChip.hidden = !s?.repo || (!view.session && !view.cwd);
     if (branchChip.hidden) return;
-    const label = next ? `${tr("New worktree", "新工作树")} · ${next.branch}`
-      : `${s.branch || tr("detached", "游离 HEAD")}${s.worktree ? ` · ${tr("worktree", "工作树")}` : ""}`;
-    branchChip.replaceChildren(icon("gitbranch"), el("span", "", label), icon("down"));
+    const label = next ? `${tr("New worktree")} · ${next.branch}`
+      : `${s.branch || tr("detached")}${s.worktree ? ` · ${tr("worktree")}` : ""}`;
+    branchChip.replaceChildren(icon("gitbranch"), el("span", "raw", label), icon("down"));
     branchChip.classList.toggle("worktree", Boolean(next || s.worktree));
-    const what = next ? tr(`The conversation starts in a new folder on branch ${next.branch}, from `
-      + `${next.base || s.branch}`, `会话将在新目录中开始，分支 ${next.branch}，基于 ${next.base || s.branch}`)
-      : s.worktree ? tr(`A worktree of ${short(s.main)}`, `${short(s.main)} 的工作树`)
-        : tr("The branch the work is on", "当前工作所在分支");
+    const what = next ? tr("The conversation starts in a new folder on branch $1, from $2",
+      next.branch, next.base || s.branch)
+      : s.worktree ? tr("A worktree of $1", short(s.main))
+        : tr("The branch the work is on");
     // a long branch name is cut in the bar: the whole of it is in the hint
     branchChip.title = next ? what : `${label}\n${what}`;
   }
@@ -314,10 +313,10 @@
     return `freehand/${slug || new Date().toISOString().slice(0, 10)}`;
   };
   async function chooseWorktree(base) {
-    const branch = await askText(tr("New worktree", "新工作树"), tr(`The conversation gets a folder of its own on a new `
-      + `branch from ${base}, so it can work beside others without touching your checkout. Name the branch:`,
-    `会话将获得独立目录，基于 ${base} 新建分支，可与其他会话并行而不影响当前检出。分支名：`), suggestBranch(),
-    { action: tr("Use worktree", "使用工作树") });
+    const branch = await askText(tr("New worktree"),
+      tr("The conversation gets a folder of its own on a new branch from $1, so it can work beside "
+          + "others without touching your checkout. Name the branch:", base), suggestBranch(),
+    { action: tr("Use worktree") });
     if (!branch) return;
     view.nextWorktree = { branch: branch.trim(), base };
     drawBranch();
@@ -330,7 +329,7 @@
     const switching = Boolean(view.session);
     const pop = el("div", "pop branches-menu");
     pop.setAttribute("role", "dialog");
-    pop.setAttribute("aria-label", tr("Choose a branch", "选择分支"));
+    pop.setAttribute("aria-label", tr("Choose a branch"));
     const actions = (rows, cls) => {
       const box = el("div", cls);
       for (const row of rows) {
@@ -351,27 +350,27 @@
     };
     const search = el("input");
     search.type = "search";
-    search.placeholder = tr("Search branches", "搜索分支");
+    search.placeholder = tr("Search branches");
     search.setAttribute("aria-label", search.placeholder);
     search.setAttribute("aria-controls", "branch-list");
     search.autocomplete = "off";
     const list = el("div", "branch-list");
     list.id = "branch-list";
     list.setAttribute("role", "menu");
-    list.setAttribute("aria-label", tr("Branches", "分支"));
+    list.setAttribute("aria-label", tr("Branches"));
     const draw = () => {
       const q = search.value.trim().toLowerCase();
       list.replaceChildren();
       for (const name of branches.filter((b) => b.toLowerCase().includes(q))) {
-        const b = button("", "", switching ? tr(`Switch to ${name}`, `切换到 ${name}`) : name);
+        const b = button("raw", "", switching ? tr("Switch to $1", name) : name);
         b.title = name;
         b.tabIndex = -1;
         b.setAttribute("role", "menuitem");
         b.addEventListener("click", () => { closeMenus(); select(name); });
         list.append(b);
       }
-      if (!list.childElementCount) list.append(el("p", "empty", q ? tr("No branches match", "没有匹配的分支")
-        : tr("No other branches", "没有其他分支")));
+      if (!list.childElementCount) list.append(el("p", "empty", q ? tr("No branches match")
+        : tr("No other branches")));
     };
     pop.addEventListener("keydown", (event) => {
       if (composing(event) || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -416,31 +415,31 @@
     const others = (s.branches || []).filter((b) => b !== s.branch);
     if (!view.session) {
       branchMenu([
-        tr("Where the conversation works", "会话工作位置"),
-        [`${tr("Local", "本地")} · ${s.branch || "HEAD"}`, () => { view.nextWorktree = null; drawBranch(); },
+        tr("Where the conversation works"),
+        [`${tr("Local")} · ${s.branch || "HEAD"}`, () => { view.nextWorktree = null; drawBranch(); },
           !view.nextWorktree],
-        [tr(`New worktree from ${s.branch || "HEAD"}…`, `基于 ${s.branch || "HEAD"} 新建工作树…`),
+        [tr("New worktree from $1…", s.branch || "HEAD"),
           () => guard(chooseWorktree)(s.branch || "HEAD")],
-        ...(others.length ? ["-", tr("New worktree from another branch", "基于其他分支新建工作树")] : []),
+        ...(others.length ? ["-", tr("New worktree from another branch")] : []),
       ], others, guard(chooseWorktree));
       return;
     }
     branchMenu([
-      `${tr("On", "当前")} ${s.branch || "HEAD"}${s.changes ? ` · ${s.changes} ${tr("changed", "个改动")}` : ""}`,
+      `${tr("On")} ${s.branch || "HEAD"}${s.changes ? ` · ${s.changes} ${tr("changed")}` : ""}`,
     ], others, guard(async (branch) => {
       await post("git", { action: "switch", branch });
-      toast(tr(`On ${branch}`, `已切换到 ${branch}`));
+      toast(tr("On $1", branch));
       await refresh();
     }), [
       "-",
-      [tr("New branch…", "新建分支…"), () => guard(async () => {
-        const name = await askText(tr("New branch", "新建分支"), tr(`From ${s.branch || "HEAD"}; your changes come along.`,
-          `基于 ${s.branch || "HEAD"}；未提交的改动会一起带过去。`), suggestBranch(), { action: tr("Create", "创建") });
+      [tr("New branch…"), () => guard(async () => {
+        const name = await askText(tr("New branch"), tr("From $1; your changes come along.",
+          s.branch || "HEAD"), suggestBranch(), { action: tr("Create") });
         if (!name) return;
         await post("git", { action: "branch", branch: name.trim() }); await refresh();
       })()],
       "-",
-      [tr("Open the Git panel", "打开 Git 面板"), () => openPanel("git")],
+      [tr("Open the Git panel"), () => openPanel("git")],
     ]);
   });
   // what a new conversation is created with: its worktree, then the person's setup scripts in it
@@ -453,14 +452,14 @@
   });
 
   // ---- the side panel's tabs ----------------------------------------------------------------------------------------
-  const TABS = [["changes", "Changes", "改动"], ["files", "Files", "文件"], ["git", "Git", "Git"],
-    ["preview", "Preview", "预览"]];
+  const TABS = [["changes", "Changes"], ["files", "Files"], ["git", "Git"],
+    ["preview", "Preview"]];
   // in the panel's header, in its title's place: the tab says what the panel shows
   const tabs = el("nav", "drawer-tabs");
-  tabs.setAttribute("aria-label", tr("Side panel", "侧边面板"));
+  tabs.setAttribute("aria-label", tr("Side panel"));
   $("drawer-title").before(tabs);
   // a file opened from the list (or a link) goes back to the list, as a folder does in Finder
-  const back = button("icon drawer-back", tr("Files", "文件"), icon("back"));
+  const back = button("icon drawer-back", "Files", icon("back"));
   back.hidden = true;
   back.addEventListener("click", () => openPanel("files"));
   tabs.before(back);
@@ -479,8 +478,8 @@
     $("drawer").classList.toggle("tabbed", !tabs.hidden);
     if (active === "tasks") $("inbox").setAttribute("aria-current", "page");
     else $("inbox").removeAttribute("aria-current");
-    tabs.replaceChildren(...TABS.map(([key, en, cn]) => {
-      const b = button(key === active ? "on" : "", "", tr(en, cn));
+    tabs.replaceChildren(...TABS.map(([key, en]) => {
+      const b = button(key === active ? "on" : "", "", tr(en));
       b.dataset.panel = key;
       b.setAttribute("aria-current", String(key === active));
       b.addEventListener("click", () => openPanel(key));
@@ -504,17 +503,17 @@
   const dock = el("section", "termdock");
   dock.id = "termdock";
   dock.hidden = true;
-  dock.setAttribute("aria-label", tr("Terminal", "终端"));
+  dock.setAttribute("aria-label", tr("Terminal"));
   const grip = el("div", "term-grip");
   const bar = el("div", "term-bar"), termTabs = el("div", "term-tabs");
-  const add = button("icon", tr("New terminal", "新建终端"), icon("plus"));
-  const interrupt = button("quiet", tr("Send Ctrl-C", "发送 Ctrl-C"), "^C");
-  const clear = button("quiet", tr("Clear the screen", "清屏"), tr("Clear", "清屏"));
-  const hide = button("icon", tr("Hide the terminal", "隐藏终端"), icon("down"));
+  const add = button("icon", tr("New terminal"), icon("plus"));
+  const interrupt = button("quiet", tr("Send Ctrl-C"), "^C");
+  const clear = button("quiet", tr("Clear the screen"), tr("Clear"));
+  const hide = button("icon", tr("Hide the terminal"), icon("down"));
   bar.append(termTabs, add, el("span", "grow"), interrupt, clear, hide);
   const screenNode = el("div", "terminal-screen");
   const keys = el("textarea", "term-input");
-  keys.setAttribute("aria-label", tr("Terminal input", "终端输入"));
+  keys.setAttribute("aria-label", tr("Terminal input"));
   keys.autocapitalize = "off"; keys.spellcheck = false; keys.setAttribute("autocorrect", "off");
   const status = el("div", "term-status");
   // a long folder is cut at the end of the line: the whole of it is a pointer away
@@ -533,13 +532,13 @@
     const send = (text) => current && owner === view.session
       && post("terminal", { action: "input", session: owner, id: current.id, text })
       .catch((err) => { status.textContent = err.message; });
-    const name = (t, i) => t.name || `${tr("Terminal", "终端")} ${i + 1}`;
+    const name = (t, i) => t.name || `${tr("Terminal")} ${i + 1}`;
     function drawTermTabs() {
       termTabs.replaceChildren(...list.map((t, i) => {
         const tab = el("span", `term-tab${t.id === current?.id ? " on" : ""}`);
         const pick = button("", "", name(t, i));
         pick.addEventListener("click", () => choose(t));
-        const close = button("icon", tr("Close this terminal", "关闭此终端"), icon("close"));
+        const close = button("icon", tr("Close this terminal"), icon("close"));
         close.addEventListener("click", () => guard(closeTerminal)(t));
         tab.append(pick, close);
         return tab;
@@ -568,7 +567,7 @@
         if (found.output) { screen.write(found.output); lastOutput = Date.now(); draw(); }
         cursor = found.cursor;
         status.textContent = found.exit === null || found.exit === undefined ? short(found.cwd)
-          : `${tr("Exited", "已退出")} (${found.exit}) · ${short(found.cwd)}`;
+          : `${tr("Exited")} (${found.exit}) · ${short(found.cwd)}`;
       } catch (err) { if (live(version, sid)) status.textContent = err.message; }
       finally { if (polling === request) polling = null; }
     }
@@ -625,8 +624,7 @@
       if (!live(version, sid)) return;
       if (!view.session) {
         list = []; current = null; owner = ""; drawTermTabs(); screen.reset(); draw();
-        status.textContent = tr("A terminal belongs to a conversation. Send a first message, or create one.",
-          "终端属于某个会话。请先发送一条消息，或新建会话。");
+        status.textContent = tr("A terminal belongs to a conversation. Send a first message, or create one.");
         return;
       }
       if (owner !== sid) { owner = sid; current = null; }
@@ -671,10 +669,10 @@
       layout();
       if (loading?.version === revision) return loading.promise;
       const version = revision;
-      status.textContent = tr("Loading…", "加载中…");
+      status.textContent = tr("Loading…");
       const promise = load(version).catch((err) => {
         if (version !== revision || dock.hidden) return;
-        const retry = button("quiet", "", tr("Try again", "重试"));
+        const retry = button("quiet", "", tr("Try again"));
         retry.addEventListener("click", show);
         status.replaceChildren(document.createTextNode(err.message + " "), retry);
       }).finally(() => { if (loading?.version === version) loading = null; });
@@ -763,6 +761,22 @@
     } else if (wasBusy && !busy) soon(400);                 // a turn has ended: what it changed shows
     wasBusy = busy;
     drawHeader();
+  });
+  addEventListener("freehand-language", () => {
+    drawAll();
+    tabs.setAttribute("aria-label", tr("Side panel"));
+    if (view.drawer) drawTabs(view.drawer);
+    const menu = document.querySelector(".workspace-overview");
+    if (!menu) return;
+    drawChangeCount();
+    const editor = menu.querySelector(".overview-editor .menu-label");
+    if (editor) editor.textContent = editorLabel();
+    const action = menu.querySelector(".git-action");
+    if (action && summary?.quick) {
+      const { label, action: key } = summary.quick;
+      action.querySelector(".menu-label").textContent = tr(label);
+      action.title = describe(key);
+    }
   });
   addEventListener("focus", () => soon(100));
   window.freehandPanels = { drawTabs, openPanel, togglePanel, terminal, refresh, summary: () => summary };

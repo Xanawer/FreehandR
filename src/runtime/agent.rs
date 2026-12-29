@@ -1204,6 +1204,12 @@ earlier reasoning could not be carried over.",
         }
     }
 
+    /// After a setting that the model is told about has changed.
+    pub(crate) fn refresh_prompt(&mut self) {
+        self.refresh_tools();
+        self.load_prompt();
+    }
+
     /// Give tool calls left without a result (a crash mid-turn) an error result, so the next request is valid.
     pub fn repair_tool_pairs(&mut self) -> usize {
         let added = self.provider.pair_calls(&mut self.items, NO_RESULT);
@@ -2713,11 +2719,23 @@ because waiting does not start a server"),
 
     /// Headless: work on task.md until the model replies without a tool call or a stop condition is reached.
     pub fn run(&mut self) -> Result<i32, TurnError> {
+        self.run_recorded(|_, _| Ok(()), |(), _| {})
+    }
+
+    /// `run`, with a caller's record of a new session's first turn. `begin` gets the task, under the session lock.
+    pub fn run_recorded<T>(
+        &mut self,
+        begin: impl FnOnce(&mut Agent, &str) -> Result<T, TurnError>,
+        end: impl FnOnce(T, &mut Agent),
+    ) -> Result<i32, TurnError> {
         let _lock = self.session_lock()?;
         let resumed = self.start().map_err(TurnError::Io)?;
+        let mut guard = None;
         if !resumed {
             let task = std::fs::read_to_string(self.h.join("task.md")).unwrap_or_else(|_| "No task given.".into());
+            guard = Some(begin(self, &task)?);
             self.items = vec![self.provider.user(&[json!({"type": "input_text", "text": task})])];
+            self.journal("user", json!({"text": task}));
             self.save_transcript(true)?;
             let msg = format!(
                 "start: model={} effort={} api={}",
@@ -2730,7 +2748,11 @@ because waiting does not start a server"),
             let msg = format!("resumed at turn {} ({} items)", ival(&self.meta, "turn"), self.items.len());
             self.log(&msg);
         }
-        let (status, summary) = self.run_turn(false)?;
+        let result = self.run_turn(false);
+        if let Some(guard) = guard {
+            end(guard, self);
+        }
+        let (status, summary) = result?;
         self.finish(&status, &summary);
         Ok(if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 })
     }

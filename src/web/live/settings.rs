@@ -13,7 +13,24 @@ fn change(session: &mut Session, key: &str, value: &Value) -> std::result::Resul
 }
 
 impl Conversation {
+    pub fn refresh_preferences(&self) {
+        let mut v = self.inner.lock().unwrap();
+        let Some(mut session) = v.session.take() else { return };
+        let suggested = v.cfg.get("next_question") == Some(&Value::Bool(true));
+        let changed = session::apply_conversation_settings(&mut session.agent);
+        v.refresh(&session);
+        v.session = Some(session);
+        if changed {
+            if suggested && v.cfg.get("next_question") != Some(&Value::Bool(true)) {
+                self.cancel_prediction(&mut v);
+            }
+            let state = self.state_of(&v);
+            self.emit(&mut v, json!({"type":"flags","state":state}));
+        }
+    }
+
     pub(super) fn apply_pending(&self, v: &mut Inner, session: &mut Session) -> Option<String> {
+        session::apply_conversation_settings(&mut session.agent);
         let mut pending = std::mem::take(&mut v.pending);
         for key in ["connection_model", "model"] {
             if let Some(model) = pending.remove(key) {
@@ -34,6 +51,15 @@ impl Conversation {
     }
 
     pub fn configure(&self, key: &str, value: &Value) -> Result<Value> {
+        if session::CONVERSATION_DEFAULTS.iter().any(|(name, _)| *name == key) {
+            // An older page sets these here, for its conversation and the new ones. They are one setting now.
+            if !value.is_boolean() {
+                return Err(Error::refused(format!("{key} must be true or false.")));
+            }
+            session::save_setting(key, value.clone()).map_err(Error::refused)?;
+            self.refresh_preferences();
+            return Ok(self.state());
+        }
         let mut v = self.inner.lock().unwrap();
         match key {
             "connection_model" => {
@@ -63,11 +89,6 @@ impl Conversation {
                     } else {
                         format!("{m} takes the effort {}.", offered.join(", "))
                     }));
-                }
-            }
-            "progress_updates" | "next_question" => {
-                if !value.is_boolean() {
-                    return Err(Error::refused(format!("{key} must be true or false.")));
                 }
             }
             "compaction" => compaction::validate(Some(value)).map_err(Error::refused)?,

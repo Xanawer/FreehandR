@@ -197,7 +197,6 @@ impl Chat {
         }
         self.started = None;
         self.queued.clear();
-        self.options.clear();
         // The service applies its pending selection before idle; do not apply it twice on reopen.
         self.next_model = None;
         // Re-read full tool output, attachments, settings, and the final reply, even if the stream was truncated.

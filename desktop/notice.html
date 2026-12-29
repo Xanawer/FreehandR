@@ -75,8 +75,22 @@ const LIFE = 7000, MOST = 3;
 const stack = document.getElementById("stack");
 const bridge = window.freehandNotice;
 const WORDS = {
-  en: { done: "Reply is ready", now: "now", close: "Dismiss", stopped: "Stopped" },
-  zh: { done: "回复已完成", now: "刚刚", close: "关闭", stopped: "已停止" },
+  "en": { done: "Reply is ready", now: "now", close: "Dismiss", stopped: "Stopped" },
+  "zh-CN": { done: "回复已完成", now: "刚刚", close: "关闭", stopped: "已停止" },
+  "zh-TW": { done: "回覆已完成", now: "剛剛", close: "關閉", stopped: "已停止" },
+  "fr": { done: "Réponse prête", now: "À l’instant", close: "Fermer", stopped: "Arrêté" },
+  "de": { done: "Antwort ist fertig", now: "Gerade eben", close: "Schließen", stopped: "Angehalten" },
+  "es": { done: "Respuesta lista", now: "Ahora", close: "Cerrar", stopped: "Detenido" },
+  "ja": { done: "返信が届きました", now: "たった今", close: "閉じる", stopped: "停止しました" },
+  "ko": { done: "답변이 준비되었습니다", now: "방금", close: "닫기", stopped: "중지됨" },
+  "pt-BR": { done: "Resposta pronta", now: "Agora", close: "Fechar", stopped: "Interrompido" },
+  "it": { done: "Risposta pronta", now: "Ora", close: "Chiudi", stopped: "Interrotto" },
+  "ru": { done: "Ответ готов", now: "Только что", close: "Закрыть", stopped: "Остановлено" },
+  "uk": { done: "Відповідь готова", now: "Щойно", close: "Закрити", stopped: "Зупинено" },
+  "pl": { done: "Odpowiedź gotowa", now: "Teraz", close: "Zamknij", stopped: "Zatrzymano" },
+  "tr": { done: "Yanıt hazır", now: "Şimdi", close: "Kapat", stopped: "Durduruldu" },
+  "vi": { done: "Đã có câu trả lời", now: "Vừa xong", close: "Đóng", stopped: "Đã dừng" },
+  "id": { done: "Balasan siap", now: "Baru saja", close: "Tutup", stopped: "Dihentikan" },
 };
 const CHECK = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"'
   + ' stroke-linejoin="round"><path d="M3 6.4 5.1 8.4 9 3.9"/></svg>';
@@ -139,7 +153,8 @@ function ring(ok) {
 }
 
 function show(note) {
-  const words = WORDS[String(note.lang || "").startsWith("zh") ? "zh" : "en"];
+  const lang = note.lang === "zh" ? "zh-CN" : note.lang;
+  const words = Object.hasOwn(WORDS, lang) ? WORDS[lang] : WORDS.en;
   document.documentElement.classList.toggle("dark", Boolean(note.dark));
   document.documentElement.lang = note.lang || "en";
   for (const slot of [...stack.children]) if (note.id && slot.dataset.id === note.id) remove(slot);
@@ -154,7 +169,8 @@ function show(note) {
   art.append(icon, mark);
   const text = el("div", "text"), head = el("div", "head"), status = el("div", "status");
   head.append(el("span", "title", note.title || "FreehandR"), el("span", "when", words.now));
-  status.append(el("span", "body", note.ok ? words.done : (note.body || words.stopped)));
+  const detail = note.body && note.body !== "Stopped" ? note.body : words.stopped;
+  status.append(el("span", "body", note.ok ? words.done : detail));
   text.append(head, status);
   const close = el("button", "close");
   close.title = words.close;

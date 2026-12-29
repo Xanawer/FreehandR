@@ -1,15 +1,16 @@
 // Human-operated workbench. Nothing here runs an agent turn or silently adds text to the model's context.
 "use strict";
 (() => {
-  const sections = [["files", "Files", "文件"], ["git", "Git", "Git"], ["terminal", "Terminal", "终端"],
-    ["preview", "Web preview", "网页预览"], ["tasks", "Activity", "活动"], ["workspaces", "Workspaces", "工作空间"],
-    ["usage", "Usage", "用量"], ["trash", "Trash", "废纸篓"],
-    ["skills", "Skills", "技能管理"], ["appearance", "Appearance", "外观"],
-    ["health", "About", "关于"], ["compaction", "Context", "上下文"], ["shortcuts", "Shortcuts", "快捷键"]];
-  const prefs = recall("freehand.appearance", { language: "en", font: "system", size: 14, density: "comfortable" });
-  // The active language may change after the startup preferences were loaded.
-  const tr = (en, zh) => document.documentElement.lang === "zh-CN" ? zh || en : en;
-  const label = (key) => { const s = sections.find((s) => s[0] === key); return tr(s[1], s[2]); };
+  const sections = [["files", "Files"], ["git", "Git"], ["terminal", "Terminal"],
+    ["preview", "Web preview"], ["tasks", "Activity"], ["workspaces", "Workspaces"],
+    ["usage", "Usage"], ["trash", "Trash"],
+    ["skills", "Skills"], ["appearance", "Appearance"],
+    ["health", "About"], ["compaction", "Context"], ["shortcuts", "Shortcuts"]];
+  const prefs = recall("freehand.appearance", { font: "system", size: 14, density: "comfortable" });
+  prefs.language ??= window.freehandI18n.browserLanguage();
+  const { languages, tr } = window.freehandI18n;
+  if (!languages.has(prefs.language)) prefs.language = "en";
+  const label = (key) => { const s = sections.find((s) => s[0] === key); return tr(s[1]); };
   const defaultKeys = { new: "Mod+N", switcher: "Mod+K", settings: "Mod+,", sidebar: "Mod+B",
     files: "Alt+1", git: "Alt+2", terminal: "Mod+J", tasks: "Alt+4", health: "Alt+5", panel: "Mod+Alt+B" };
   let recordingKey = false;
@@ -120,18 +121,21 @@
   const modelListDrafts = new Map();
   const updateConnectionChecks = () => document.querySelectorAll("[data-connection-check]")
     .forEach((node) => node.updateCheck());
+
+  // Some servers send a shorter message for the same error. Keep the server text in English and diagnostics.
   const discoveryMessage = (error) => {
-    const messages = {
-      discovery_unauthorized: "认证失败（HTTP 401），请检查 API 密钥或重新登录。",
-      discovery_forbidden: "访问被拒绝（HTTP 403），请检查凭据权限。",
-      discovery_unsupported: "未找到模型列表接口或接口不受支持，请检查地址；仍可手动填写模型 ID。",
-      discovery_timeout: "连接检查超时，可稍后重试。",
-      discovery_credentials: "凭据不可用，请检查密钥变量或重新登录。",
-      discovery_signin: "无法刷新登录，请检查网络或重新登录。",
-      discovery_network: "无法访问服务，请检查地址、网络和 TLS 证书。",
-      discovery_unknown: "无法加载模型列表，服务可能不支持此功能；仍可手动填写模型 ID。",
+    if (document.documentElement.lang === "en") return error.message;
+    const fallback = {
+      discovery_unauthorized: "Authentication failed (HTTP 401). Check the API key or sign in again.",
+      discovery_forbidden: "Access denied (HTTP 403). Check this credential's permissions.",
+      discovery_timeout: "Connection check timed out. Try again later.",
+      discovery_credentials: "Credentials are unavailable. Check the key variable or sign in again.",
+      discovery_signin: "Could not refresh the sign-in. Check the network or sign in again.",
+      discovery_network: "Could not reach the service. Check the address, network and TLS certificates.",
+      discovery_unknown: "Could not load models. This service may not support model discovery; "
+        + "a model ID can still be entered manually.",
     };
-    return tr(error.message, messages[error.code]);
+    return tr(fallback[error.code] || error.message);
   };
   const checkConnection = (id, sid, force = false) => {
     const previous = connectionChecks.get(id);
@@ -163,8 +167,8 @@
   const connectionCheckCard = (id, sid, current = () => true, changed = () => {}) => {
     const status = el("span", "connection-check-status");
     status.setAttribute("role", "status");
-    const retry = button(tr("Check again", "重新检查"), () => checkConnection(id, sid, true));
-    const node = card(tr("Connection check", "连接检查"), "", retry);
+    const retry = button(tr("Check again"), () => checkConnection(id, sid, true));
+    const node = card(tr("Connection check"), "", retry);
     node.classList.add("connection-check");
     node.dataset.connectionCheck = id;
     node.querySelector(".what").append(status);
@@ -174,12 +178,13 @@
       if (node.hidden) return;
       const check = connectionChecks.get(id);
       retry.disabled = Boolean(check?.pending);
-      retry.textContent = check ? tr("Check again", "重新检查") : tr("Check connection", "检查连接");
-      status.textContent = !check ? tr("Lists models using the saved address and credentials.",
-        "使用已保存的地址和凭据获取模型列表。") : tr("Saved · ", "已保存 · ") + (check.pending
-        ? tr("Checking connection…", "正在检查连接…") : check.error ? discoveryMessage(check.error)
-          : check.models?.length ? tr(`${check.models.length} models found.`, `已获取 ${check.models.length} 个模型。`)
-            : tr("No models listed; a model ID can still be entered manually.", "未返回模型，仍可手动填写模型 ID。"));
+      retry.textContent = check ? tr("Check again") : tr("Check connection");
+      status.textContent = !check ? tr("Lists models using the saved address and credentials.")
+        : tr("Saved · ") + (check.pending
+        ? tr("Checking connection…") : check.error ? discoveryMessage(check.error)
+          : check.models?.length ? tr(check.models.length === 1 ? "$1 model found."
+            : "$1 models found.", check.models.length)
+            : tr("No models listed; a model ID can still be entered manually."));
       if (active(node) && (rendered !== check || pending !== check?.pending)) {
         rendered = check; pending = check?.pending; changed(check);
       }
@@ -195,21 +200,20 @@
     && (!body.closest("#drawer") || !$("drawer").hidden);
   const size = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : fileSize(n || 0);
   const newSession = async () => { await ensureSession(); return Boolean(view.session); };
-  const explainFolder = (body) => body.append(panelEmpty("folder", tr("No conversation yet", "还没有会话"), tr(
-    "A conversation's files, Git and preview show here. Starting one does not call a model.",
-    "会话的文件、Git 与预览会显示在这里。新建会话不会调用模型。"), button(tr("Start a conversation", "新建会话"),
+  const explainFolder = (body) => body.append(panelEmpty("folder", tr("No conversation yet"), tr(
+    "A conversation's files, Git and preview show here. Starting one does not call a model."),
+      button(tr("Start a conversation"),
     async () => { if (await newSession()) open(selected); }, "ink")));
   function feedback(path, lines = "", line = "") {
     guard(async () => {
       const quote = (line || window.getSelection()?.toString() || "").slice(0, 4000);
-      const note = await askText(tr("Review feedback", "评审反馈"), tr(
-        "Describe the change you want. It will be added to your draft, not sent automatically.",
-        "描述需要修改的内容。反馈会加入草稿，不会自动发送给模型。"));
+      const note = await askText(tr("Review feedback"), tr(
+        "Describe the change you want. It will be added to your draft, not sent automatically."));
       if (!note) return;
       const reference = `${path}${lines ? ":" + lines : ""}`;
       putInInput(`Review: ${reference}\n${quote ? "```\n" + quote + "\n```\n" : ""}${note}`);
       keepDraft(); saveDrafts(); input.focus();
-      toast(tr("Feedback added to draft", "反馈已加入草稿"));
+      toast(tr("Feedback added to draft"));
     })();
   }
   async function editor(path = ".", line = 1, sid = view.session) {
@@ -221,6 +225,19 @@
       "Absolute destination path, including the new name. Existing files are never overwritten.");
     if (destination) { await post("save-as", { path, destination }, sid); toast("Copy saved"); }
   }
+  // A gateway routes different brands of models. Its own mark stays the same when the model changes.
+  const connectionService = (p, presets) => p.config?.gateway ? null
+    : subscriptions.includes(p.config?.auth) ? presets.find((x) => x.id === p.config.auth)
+      : presets.find((x) => (x.id === p.preset || x.name === p.name) && !oauthServices.includes(x.id))
+        || presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config?.api_base || "")
+          && x.config.provider === p.config?.provider && !subscriptions.includes(x.config.auth));
+  const connectionMark = (p, presets) => {
+    const name = p.name || "";
+    if (p.icon || p.config?.gateway) return brandTile([], name, p.icon);
+    const service = connectionService(p, presets);
+    return service ? serviceTile(service.id, name) : brandTile([p.config?.model || p.default_model], name);
+  };
+
   // where Models is: a connection open, adding one, or one's advanced settings; forgotten when Settings opens
   const oauthServices = ["codex", "claude", "claude-code", "opencode"];
   const subscriptions = ["chatgpt", ...oauthServices];
@@ -230,19 +247,22 @@
   let settingsHost = null, settingsKey = "";
   // A page of the settings window, drawn into *host*; open() of the same page later draws it there again.
   async function render(key, host, options = {}) {
+    await ready;
+    if (!active(host)) return;
     settingsHost = host; settingsKey = key;
     const body = el("div", "workbench");
     body.dataset.section = key;
     host.replaceChildren(body);
-    body.append(text(tr("Loading…", "加载中…")));
+    body.append(text(tr("Loading…")));
     try {
       await panels[key](body, view.session, options);
     } catch (error) {
       if (active(body)) body.replaceChildren(text(error.message, "wb-error"),
-        button(tr("Try again", "重试"), () => render(key, host, options)));
+        button(tr("Try again"), () => render(key, host, options)));
     }
   }
   async function open(key = selected) {
+    await ready;
     if (key === "terminal") { window.freehandPanels?.terminal.show(); return; }
     if (settingsTab[key]) {
       if (settingsHost?.isConnected && settingsHost.closest("dialog")?.open && settingsKey === key) {
@@ -251,45 +271,46 @@
       openSettings(settingsTab[key]);                 // not awaited: it settles when the window closes
       return;
     }
-    if (!sections.some((s) => s[0] === key)) return;
+    const section = sections.find(([id]) => id === key);
+    if (!section) return;
     selected = key;
     const sid = view.session;
     const body = el("div", "workbench");
     body.dataset.section = key;
-    openDrawer("workbench", label(key), [iconButton("refresh", tr("Refresh", "刷新"), () => open(key), "refresh")],
+    openDrawer("workbench", section[1], [iconButton("refresh", "Refresh", () => open(key), "refresh")],
       [body]);
     if (["files", "git", "preview"].includes(key) && !sid) { explainFolder(body); return; }
-    body.append(text(tr("Loading…", "加载中…")));
+    body.append(text(tr("Loading…")));
     try {
       await panels[key](body, sid);
     } catch (error) {
       if (active(body)) body.replaceChildren(text(error.message, "wb-error"),
-        button(tr("Try again", "重试"), () => open(key)));
+        button(tr("Try again"), () => open(key)));
     }
   }
   // These counts are by day of use, across services. Do not mix them into the provider's usage totals.
   function tuningPanel() {
     const box = el("section", "tuning-report"), result = el("div");
     const session = view.session;
-    const choices = [["1", tr("Today", "今天")], ["7", tr("7 days", "7 天")], ["30", tr("30 days", "30 天")]];
-    if (session) choices.push(["session", tr("This chat · 30 days", "本会话 · 30 天")]);
+    const choices = [["1", tr("Today")], ["7", tr("7 days")], ["30", tr("30 days")]];
+    if (session) choices.push(["session", tr("This chat · 30 days")]);
     const range = select(choices, "7", () => load());
-    range.setAttribute("aria-label", tr("Savings period", "节省统计时段"));
+    range.setAttribute("aria-label", tr("Savings period"));
     result.setAttribute("aria-live", "polite");
-    const states = { off: tr("Off", "已关闭"), active: tr("Active", "运行中"), idle: tr("Idle", "空闲"),
-      degraded: tr("Degraded", "异常"), unavailable: tr("Unavailable", "不可用") };
+    const states = { off: tr("Off"), active: tr("Active"), idle: tr("Idle"),
+      degraded: tr("Degraded"), unavailable: tr("Unavailable") };
     const num = (n) => n.toLocaleString();
     function proofControls() {
       const group = el("div", "proof-controls"), status = el("span"), header = el("div", "proof-line");
       const panel = el("div", "proof-content");
       const labels = {
-        verified: tr("Verified", "已核验"), partial: tr("Older estimates excluded", "未计入旧估算"),
-        empty: tr("No recorded reductions in this chat.", "本会话没有压缩记录。"),
-        unavailable: tr("No proof references for these older counts.", "旧记录没有核验依据。"),
-        mismatch: tr("Counts differ from the recount.", "统计与复核结果不符。"),
+        verified: tr("Verified"), partial: tr("Older estimates excluded"),
+        empty: tr("No recorded reductions in this chat."),
+        unavailable: tr("No proof references for these older counts."),
+        mismatch: tr("Counts differ from the recount."),
       };
       const verify = async (preview) => {
-        status.textContent = tr("Checking local logs…", "正在核验本地记录…");
+        status.textContent = tr("Checking local logs…");
         panel.replaceChildren();
         try {
           const { report, previews } = await post("tuning-proof", { preview }, session);
@@ -304,51 +325,48 @@
             link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
           };
           const actions = el("div", "proof-line");
-          actions.append(button(preview ? tr("Hide proof", "隐藏对比") : tr("View proof", "查看依据"),
-            () => verify(!preview)), button(tr("Export counts", "导出统计"), download));
+          actions.append(button(preview ? tr("Hide proof") : tr("View proof"),
+            () => verify(!preview)), button(tr("Export counts"), download));
           panel.append(el("div", "proof-totals", ["rtk", "pxpipe"].map((key) => {
             const r = report[key], title = key === "rtk" ? "RTK" : "PXPipe";
-            return tr(`${title}: ${num(r.recorded.tokens_saved)} recorded / ${num(r.recounted.tokens_saved)} recounted`,
-              `${title}：记录 ${num(r.recorded.tokens_saved)} / 复核 ${num(r.recounted.tokens_saved)}`);
+            return tr("$1: $2 recorded / $3 recounted", title, num(r.recorded.tokens_saved), num(r.recounted.tokens_saved));
           }).join("  ·  ")), actions);
           if (!preview) {
-            panel.append(text(tr("View proof reveals private tool output. Exports contain counts only.",
-              "查看依据会显示私有工具输出，导出仅包含统计。"), "lede fine-print"));
+            panel.append(text(tr("View proof reveals private tool output. Exports contain counts only."), "lede fine-print"));
             return;
           }
           const detail = el("div"), options = previews.map((_, i) => {
             const r = report.rows[i], helper = r.helper === "rtk" ? "RTK" : "PXPipe";
-            return [String(i), `${helper} · ${tr("Request", "请求")} ${r.request} · ${num(r.tokens_before)} → ${num(r.tokens_after)}`];
+            return [String(i), `${helper} · ${tr("Request")} ${r.request} · ${num(r.tokens_before)} → ${num(r.tokens_after)}`];
           });
           const show = (i) => {
             const r = report.rows[i], pair = el("div", "proof-pair");
-            for (const [key, label] of [["before", tr("Before", "之前")], ["after", tr("After", "之后")]]) {
+            for (const [key, label] of [["before", tr("Before")], ["after", tr("After")]]) {
               const side = el("div");
               side.append(el("b", "", label), el("pre", "", previews[i][key]));
               pair.append(side);
             }
             detail.replaceChildren(pair);
-            if (r.provider_input_tokens != null) detail.append(text(tr(
-              `Provider-reported input: ${num(r.provider_input_tokens)} tokens for the whole request, not savings.`,
-              `服务商报告：整条请求输入 ${num(r.provider_input_tokens)} 个词元，并非节省量。`), "lede fine-print"));
+            if (r.provider_input_tokens != null) detail.append(text(tr("Provider-reported input: $1 tokens for the "
+              + "whole request, not savings.", num(r.provider_input_tokens)), "lede fine-print"));
           };
           const choose = select(options, "0", show);
-          choose.setAttribute("aria-label", tr("Result to compare", "选择对比结果"));
+          choose.setAttribute("aria-label", tr("Result to compare"));
           panel.append(choose, detail, text(tr("Excerpts: first 20 batches, one timing line per PXPipe batch. "
-            + "Counts use the full text.", "节选前 20 批，每批 PXPipe 显示一行。按全文统计。"), "lede fine-print"));
+            + "Counts use the full text."), "lede fine-print"));
           show(0);
         } catch (e) { status.className = ""; status.textContent = e.message; }
       };
       header.append(status);
       if (session) {
-        status.textContent = tr("Check this chat against its logs and trace · 30 days", "对照日志和请求记录核验本会话 · 30 天");
-        header.append(button(tr("Verify this chat", "核验本会话"), async () => {
+        status.textContent = tr("Check this chat against its logs and trace · 30 days");
+        header.append(button(tr("Verify this chat"), async () => {
           if (range.value !== "session") {
             range.value = "session";
             await load(true);
           } else await verify(false);
         }));
-      } else status.textContent = tr("Open a conversation to verify its savings.", "打开会话以核验节省量。");
+      } else status.textContent = tr("Open a conversation to verify its savings.");
       group.append(header, panel);
       return { group, verify };
     }
@@ -357,27 +375,27 @@
       title.append(el("b", "", name), el("span", `plan ${s.health}`, states[s.health]));
       const figure = el("div", "tuning-figure");
       figure.append(el("b", "", num(s.tokens_saved)), el("span", "", body
-        ? tr("body tokens saved", "正文节省的词元") : tr("receipt tokens saved", "回执节省的词元")));
+        ? tr("body tokens saved") : tr("receipt tokens saved")));
       card.append(title, figure);
       const line = (label, value) => {
         const row = el("div", "tuning-stat");
         row.append(el("span", "", label), el("span", "", value));
         card.append(row);
       };
-      line(tr("Before → after", "处理前 → 处理后"), `${num(s.tokens_before)} → ${num(s.tokens_after)}`);
-      if (s.legacy_estimate?.edits) line(tr("Legacy estimate (excluded)", "旧估算（未计入）"), num(s.legacy_estimate.tokens_saved));
-      line(tr("Compressed / eligible", "压缩 / 符合条件"), `${num(s.compressed)} / ${num(s.eligible)}`);
-      line(tr("Failures / timeouts", "失败 / 超时"), `${num(s.failed)} / ${num(s.timeouts)}`);
-      line(tr("Mean helper time", "平均耗时"), s.avg_ms == null ? "—" : `${num(s.avg_ms)} ms`);
+      line(tr("Before → after"), `${num(s.tokens_before)} → ${num(s.tokens_after)}`);
+      if (s.legacy_estimate?.edits) line(tr("Legacy estimate (excluded)"), num(s.legacy_estimate.tokens_saved));
+      line(tr("Compressed / eligible"), `${num(s.compressed)} / ${num(s.eligible)}`);
+      line(tr("Failures / timeouts"), `${num(s.failed)} / ${num(s.timeouts)}`);
+      line(tr("Mean helper time"), s.avg_ms == null ? "—" : `${num(s.avg_ms)} ms`);
       const last = s.last_success && new Date(s.last_success * 1000);
-      line(tr("Last compression", "上次压缩"), last ? last.toLocaleString(undefined,
+      line(tr("Last compression"), last ? last.toLocaleString(undefined,
         { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "—");
       if (s.eligible || s.skipped) {
-        const details = el("details"), counts = [tr(`${num(s.edits)} edits`, `修改 ${num(s.edits)} 处`),
-          tr(`${num(s.skipped)} skipped`, `跳过 ${num(s.skipped)} 次`),
-          tr(`${num(s.unchanged)} unchanged`, `未改动 ${num(s.unchanged)} 次`),
-          tr(`${num(s.incomplete)} incomplete`, `未完成 ${num(s.incomplete)} 次`)];
-        details.append(el("summary", "", tr("Activity and reasons", "活动与原因")), el("div", "", counts.join(" · ")));
+        const details = el("details"), counts = [tr("$1 edits", num(s.edits)),
+          tr("$1 skipped", num(s.skipped)),
+          tr("$1 unchanged", num(s.unchanged)),
+          tr("$1 incomplete", num(s.incomplete))];
+        details.append(el("summary", "", tr("Activity and reasons")), el("div", "", counts.join(" · ")));
         for (const [reason, n] of Object.entries(s.reasons)) {
           details.append(el("div", "", `${reason.replaceAll("_", " ")}: ${num(n)}`));
         }
@@ -396,20 +414,18 @@
         const proof = proofControls();
         result.replaceChildren(cards, proof.group);
         if (check === true) await proof.verify(false);
-        if (!data.telemetry) result.prepend(text(tr("Local recording is off. Only earlier activity appears here.",
-          "本地记录已关闭，仅显示以前的活动。"), "lede warn"));
-        if (!data.rtk.enabled && !data.pxpipe.enabled) result.append(text(tr(
-          "Turn on a helper in General → Token savings to record activity.", "在常规 → 节省词元中启用助手以记录活动。"),
+        if (!data.telemetry) result.prepend(text(tr("Local recording is off. Only earlier activity appears here."), "lede warn"));
+        if (!data.rtk.enabled && !data.pxpipe.enabled) result.append(text(tr("Turn on a helper in General → Token "
+          + "savings to record activity."),
         "lede fine-print"));
       } catch (e) {
         if (id === revision) result.replaceChildren(text(e.message, "lede warn"));
       }
     }
-    box.append(heading(tr("Token savings", "节省词元"), range,
-      iconButton("refresh", tr("Refresh savings", "刷新统计"), load)), result,
+    box.append(heading(tr("Token savings"), range,
+      iconButton("refresh", tr("Refresh savings"), load)), result,
       text(tr("Measured locally with o200k_base across services. RTK counts each result once. PXPipe counts "
-        + "confirmed timing lines, including repeats. These are separate measures, not billing credits.",
-      "仅本机 · 所有服务。使用 o200k_base 测量。RTK 每个结果统计一次。PXPipe 统计已确认的回执修改，包含重复历史。两者不能相加，也不代表账单减免。"), "lede fine-print"));
+        + "confirmed timing lines, including repeats. These are separate measures, not billing credits."), "lede fine-print"));
     load();
     return box;
   }
@@ -417,13 +433,13 @@
   // Spending through the period as one rising line: what was spent by each day, each session counted whole on the
   // day it was last used (by month for all time). A shape of the spending, not an invoice.
   const money = (n) => n > 0 && n < 0.01 ? "<$0.01"
-    : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    : `$${n.toLocaleString(document.documentElement.lang, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   function usageBuckets(found, period) {
     const byMonth = period === "year";
     const key = (t) => { const d = new Date(t * 1000);
       return byMonth ? `${d.getFullYear()}-${d.getMonth()}` : d.toDateString(); };
     const buckets = [], now = new Date();
-    const name = (d) => d.toLocaleDateString(undefined, byMonth ? { month: "short" }
+    const name = (d) => d.toLocaleDateString(freehandI18n.dateLocale(), byMonth ? { month: "short" }
       : { month: "short", day: "numeric" });
     if (byMonth) {                                  // the whole year, the months still to come drawn empty
       for (let m = 0; m < 12; m++) { const d = new Date(now.getFullYear(), m, 1);
@@ -452,12 +468,12 @@
       const mins = Math.max(0, Math.round((t * 1000 - Date.now()) / 60000)), d = Math.floor(mins / 1440);
       const h = Math.floor(mins % 1440 / 60), m = mins % 60;
       const span = d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
-      return tr(`Resets in ${span}`, `${span} 后重置`);
+      return tr("Resets in $1", span);
     };
-    const name = (w) => w.minutes >= 10080 ? tr("Weekly limit", "每周限额")
-      : w.minutes >= 1440 ? tr(`${Math.round(w.minutes / 1440)}-day limit`, `${Math.round(w.minutes / 1440)} 天限额`)
-        : w.minutes ? tr(`${Math.round(w.minutes / 60)}h limit`, `${Math.round(w.minutes / 60)} 小时限额`)
-          : tr("Limit", "限额");
+    const name = (w) => w.minutes >= 10080 ? tr("Weekly limit")
+      : w.minutes >= 1440 ? tr("$1-day limit", Math.round(w.minutes / 1440))
+        : w.minutes ? tr("$1h limit", Math.round(w.minutes / 60))
+          : tr("Limit");
     for (const item of items) {
       const group = el("div", "usage-limit-group"), head = el("div", "usage-limit-head");
       head.append(el("b", "", item.name));
@@ -470,51 +486,47 @@
           const ring = el("span", "ring" + (left <= 10 ? " low" : ""));
           ring.style.setProperty("--left", String(left));
           ring.setAttribute("aria-hidden", "true");
-          row.append(what, el("span", "left", tr(`${left}% left`, `剩余 ${left}%`)), ring);
+          row.append(what, el("span", "left", tr("$1% left", left)), ring);
           group.append(row);
         }
       } else {
         const missing = item.state === "missing", hint = el("div", "usage-limit-hint");
-        hint.append(text(missing ? tr(`${item.name} reports what is left of a plan only through the ${item.source}, `
-          + "which is not installed on this computer. Install it and sign in to see your limits here.",
-          `${item.name} 只通过 ${item.source} 提供订阅的剩余额度，而这台电脑尚未安装。安装并登录后即可在这里查看。`)
-          : item.state === "signed_out" ? tr(`The ${item.source} is installed but not signed in.`,
-            `${item.source} 已安装但尚未登录。`)
-            : tr(`The ${item.source} could not report your limits.`, `${item.source} 未能返回额度。`)
-              + (item.detail ? ` ${item.detail}` : "")));
+        hint.append(text(missing ?
+          tr("$1 reports what is left of a plan only through the $2, which is not installed on this "
+              + "computer. Install it and sign in to see your limits here.", item.name, item.source)
+            : item.state === "signed_out" ? tr("The $1 is installed but not signed in.",
+              item.source)
+              : tr("The $1 could not report your limits.", item.source)
+                + (item.detail ? ` ${item.detail}` : "")));
         const steps = el("div", "steps");
         for (const command of missing ? [item.install, item.login] : [item.login]) {
           if (command) steps.append(el("code", "", command));
         }
         if (missing && item.can_install) {
-          steps.append(button(tr("Install Codex CLI…", "安装 Codex CLI…"), async () => {
+          steps.append(button(tr("Install Codex CLI…"), async () => {
             // the button only asks; what will run is spelled out, and nothing runs until the person agrees
-            const yes = await confirmDialog(tr("Install the Codex CLI?", "安装 Codex CLI？"),
-              tr(`Freehand will run “${item.install}” on this computer. That downloads OpenAI's Codex command-line `
-                + "program from the npm registry and installs it for your user account, next to your other global "
-                + "npm programs. Nothing else is changed, and Freehand does not read Codex's sign-in. Afterwards, "
-                + `run “${item.login}” in a terminal to sign in. You can remove it later with `
-                + "“npm uninstall -g @openai/codex”.",
-              `Freehand 将在这台电脑上运行“${item.install}”：从 npm 仓库下载 OpenAI 的 Codex 命令行程序，并安装到`
-                + "你的用户账号下（与其他全局 npm 程序放在一起）。不会改动其他内容，Freehand 也不会读取 Codex 的登录"
-                + `信息。安装后请在终端运行“${item.login}”登录。之后可用“npm uninstall -g @openai/codex”卸载。`),
-              tr("Install", "安装"));
+            const yes = await confirmDialog(tr("Install the Codex CLI?"),
+              tr("Freehand will run “$1” on this computer. That downloads OpenAI's Codex command-line "
+                  + "program from the npm registry and installs it for your user account, next to your "
+                  + "other global npm programs. Nothing else is changed, and Freehand does not read "
+                  + "Codex's sign-in. Afterwards, run “$2” in a terminal to sign in. You can remove it "
+                  + "later with “npm uninstall -g @openai/codex”.", item.install, item.login),
+              tr("Install"));
             if (!yes) return;
             const done = await post("limits-install", { service: item.id, confirm: true });
-            if (!done.ok) toast(tr("Codex CLI was not installed.", "Codex CLI 未能安装。")
+            if (!done.ok) toast(tr("Codex CLI was not installed.")
               + (done.detail ? ` ${done.detail}` : ""));
             await again();
           }, "ink"));
         }
-        steps.append(button(tr("Check again", "重新检查"), again));
+        steps.append(button(tr("Check again"), again));
         hint.append(steps);
         group.append(hint);
       }
       const foot = el("p", "lede fine-print", item.state === "ok"
-        ? tr(`Reported by the ${item.source} for the account it is signed in to. `,
-          `由 ${item.source} 按其登录的账号报告。`) : "");
+        ? tr("Reported by the $1 for the account it is signed in to. ", item.source) : "");
       if (item.manage) {
-        const link = el("a", "", tr("Manage usage ↗", "管理用量 ↗"));
+        const link = el("a", "", tr("Manage usage ↗"));
         link.href = item.manage; link.target = "_blank"; link.rel = "noopener noreferrer";
         foot.append(link);
       }
@@ -529,7 +541,7 @@
     const top = Math.max(...buckets.map((b) => b.cost), 0.01);
     const chart = el("div", "usage-chart");
     chart.setAttribute("role", "img");
-    chart.setAttribute("aria-label", tr("Estimated cost over time", "预估费用随时间变化"));
+    chart.setAttribute("aria-label", tr("Estimated cost over time"));
     const plot = el("div", "plot"), hits = el("div", "hits"), tip = el("div", "usage-tip");
     const centre = (i) => (i + 0.5) / n * 100;
     const heights = buckets.map((b) => b.cost > 0 ? b.cost / top * 100 : 0);
@@ -540,7 +552,7 @@
       tip.style.bottom = `calc(${heights[i]}% + 12px)`;
       tip.style.transform = `translateX(${-at}%)`;                  // the first and last stay inside the card
       tip.replaceChildren(el("span", "", label), el("b", "", money(buckets[i].cost)),
-        el("span", "", tr(`${money(total)} to date`, `累计 ${money(total)}`)));
+        el("span", "", tr("$1 to date", money(total))));
       chart.classList.add("reading");
     };
     buckets.forEach((b, i) => {
@@ -580,8 +592,8 @@
     const paint = el("div", "paint"), ranked = [...models].sort((a, b) => b[1].cost - a[1].cost);
     const middle = el("div", "middle"), centre = (big, small) => middle.replaceChildren(el("b", "", big),
       el("span", "", small));
-    const whole = () => centre(money(cost), tr(`${ranked.length} model${ranked.length === 1 ? "" : "s"}`,
-      `${ranked.length} 个模型`));
+    const whole = () => centre(money(cost), tr(ranked.length === 1 ? "$1 model" : "$1 models",
+      ranked.length));
     // where each priced model's stretch starts and ends, as fractions of the way round
     const spans = [];
     let at = 0;
@@ -607,15 +619,15 @@
     const names = ranked.map(([m]) => modelLabel(m) || "Unknown model");
     const lines = [];
     ranked.forEach(([name, m], i) => {
-      const shown = modelLabel(name) || tr("Unknown model", "未知模型");
+      const shown = modelLabel(name) || tr("Unknown model");
       const twin = names.filter((n) => n === shown).length > 1;
       const share = cost > 0 && m.cost > 0 ? Math.max(1, Math.round(m.cost / cost * 100)) : 0;
       const line = el("div", "usage-model"), what = el("div", "what"), dot = el("span", "dot");
       dot.style.background = spans[i] ? hue((spans[i][0] + spans[i][1]) / 2) : "var(--fill-strong)";
       what.append(el("b", "", shown), el("span", "", [twin ? name : "",
-        tr(`${m.count} conversation${m.count === 1 ? "" : "s"}`, `${m.count} 个会话`)].filter(Boolean).join(" · ")));
+        tr(m.count === 1 ? "$1 conversation" : "$1 conversations", m.count)].filter(Boolean).join(" · ")));
       line.append(dot, what, el("span", "share", share ? `${share}%` : ""),
-        el("span", "amount", m.cost > 0 || m.priced ? money(m.cost) : tr("No price", "无价格")));
+        el("span", "amount", m.cost > 0 || m.priced ? money(m.cost) : tr("No price")));
       line.title = name || "";
       line.addEventListener("mouseenter", () => pick(i));
       legend.append(line);
@@ -646,6 +658,8 @@
     return box;
   }
   const panels = {
+    // Leave mounted controls in English for the observer. Rebuilding the drawer to change languages
+    // would lose the selected folder, draft commit message or live preview.
     async files(body, sid) {
       // where the list was, per conversation: back from a file, or the tab opened again, it is there still
       let { folder, root, order, mode } = filesAt.get(sid) || { folder: ".", root: "work", order: "name", mode: "all" };
@@ -653,7 +667,7 @@
       // the filter says what it is in the field itself, as a search field does
       const search = el("input", "wb-filter");
       search.type = "search";
-      search.placeholder = tr("Filter this folder", "筛选当前文件夹");
+      search.placeholder = "Filter this folder";
       search.setAttribute("aria-label", search.placeholder);
       search.autocomplete = "off";
       search.spellcheck = false;
@@ -699,8 +713,8 @@
           frag.append(item);
         }
         if (!found.length) {
-          frag.append(text(search.value ? tr("Nothing here matches.", "没有匹配的文件。")
-            : tr("This folder is empty.", "此文件夹为空。"), "lede empty"));
+          frag.append(text(search.value ? "Nothing here matches."
+            : "This folder is empty.", "lede empty"));
         }
         tree.replaceChildren(frag);
       };
@@ -719,7 +733,7 @@
         const steps = [];
         const relative = pathKey(folder).startsWith(pathKey(data.root)) ? pathKey(folder).slice(data.root.length) : "";
         const inside = relative.split("/").filter(Boolean);
-        const top = root === "session" ? tr("Conversation data", "会话数据") : baseName(data.root) || data.root;
+        const top = root === "session" ? "Conversation data" : baseName(data.root) || data.root;
         [top, ...inside].forEach((name, i) => {
           const target = joinPath(data.root, inside.slice(0, i).join("/"));
           if (i) steps.push(el("span", "crumb-sep", "/"));
@@ -750,25 +764,25 @@
       };
       const tools = el("button", "icon");
       tools.type = "button";
-      tools.title = tr("View options and actions", "显示选项与操作");
-      tools.setAttribute("aria-label", tr("Folder actions", "文件夹操作"));
+      tools.title = "View options and actions";
+      tools.setAttribute("aria-label", "Folder actions");
       tools.setAttribute("aria-haspopup", "menu");
       tools.append(icon("more"));
       const show = (toRoot, toMode) => () => { root = toRoot; mode = toMode; folder = "."; guard(load)(); };
       const sort = (by) => () => { order = by; filesAt.set(sid, { folder, root, order, mode }); render(); };
       tools.addEventListener("click", () => popMenu(tools, [
-        tr("Show", "显示"),
-        [tr("All files", "全部文件"), show("work", "all"), "", "", root === "work" && mode === "all"],
-        [tr("Changed files", "改动的文件"), show("work", "changed"), "", "", root === "work" && mode === "changed"],
-        [tr("Conversation data", "会话数据"), show("session", "all"), "", "", root === "session"],
+        "Show",
+        ["All files", show("work", "all"), "", "", root === "work" && mode === "all"],
+        ["Changed files", show("work", "changed"), "", "", root === "work" && mode === "changed"],
+        ["Conversation data", show("session", "all"), "", "", root === "session"],
         "-",
-        tr("Sort by", "排序"),
-        [tr("Name", "名称"), sort("name"), "", "", order === "name"],
-        [tr("Recently modified", "最近修改"), sort("modified"), "", "", order === "modified"],
+        "Sort by",
+        ["Name", sort("name"), "", "", order === "name"],
+        ["Recently modified", sort("modified"), "", "", order === "modified"],
         "-",
-        [tr("Open working folder", "打开工作文件夹"), () => post("open-folder", {}, sid)],
-        [tr("Open in editor", "在编辑器中打开"), () => editor(".", 1, sid)],
-        [tr("Move to project…", "迁移到项目…"), guard(promote)],
+        ["Open working folder", () => post("open-folder", {}, sid)],
+        ["Open in editor", () => editor(".", 1, sid)],
+        ["Move to project…", guard(promote)],
       ]));
       const bar = row(bread, tools);
       bar.classList.add("files-bar");
@@ -779,9 +793,8 @@
       const data = await request("git", {}, sid);
       if (!active(body)) return;
       if (data.repo === false) {                      // nothing went wrong and nothing would change on a second try
-        body.replaceChildren(panelEmpty("gitbranch", tr("Not a Git repository", "不是 Git 仓库"), tr(
-          "This conversation's folder is not inside a Git repository, so there are no changes or history to show.",
-          "此会话的文件夹不在 Git 仓库内，因此没有可显示的改动或历史。")));
+        body.replaceChildren(panelEmpty("gitbranch", "Not a Git repository",
+          "This conversation's folder is not inside a Git repository, so there are no changes or history to show."));
         return;
       }
       const content = el("div", "git-content"), tabs = el("div", "wb-tabs git-tabs");
@@ -819,20 +832,20 @@
         }
       };
       const summary = el("span", "git-branch");
-      const branch = el("b", "", data.branch || tr("Detached HEAD", "游离 HEAD"));
+      const branch = el("b", "", data.branch || "Detached HEAD");
       // cut with a mark when the panel is narrow: the whole name is in the hint
       branch.title = data.branch || "";
       summary.append(icon("gitbranch"), branch);
       const sync = data.ahead || data.behind ? `↑${data.ahead} ↓${data.behind}`
-        : data.upstream ? tr("Up to date", "已同步") : tr("No upstream", "未设置上游");
+        : data.upstream ? "Up to date" : "No upstream";
       summary.append(el("span", "git-sync", sync));
-      summary.title = [data.root, data.upstream || tr("No upstream", "未设置上游")].join("\n");
-      const more = iconButton("more", tr("Git actions", "Git 操作"), () => popMenu(more, [
-        ...["fetch", "pull", "push"].map((action) => [tr(cap(action)), () => guard(remote)(action)]),
-        [tr("Open in editor", "在编辑器中打开"), () => guard(() => editor(".", 1, sid))()],
+      summary.title = [data.root, data.upstream || "No upstream"].join("\n");
+      const more = iconButton("more", "Git actions", () => popMenu(more, [
+        ...["fetch", "pull", "push"].map((action) => [cap(action), () => guard(remote)(action)]),
+        ["Open in editor", () => guard(() => editor(".", 1, sid))()],
         "-",
-        [tr("Stash (including untracked)", "贮藏（含未跟踪文件）"), () => guard(op)("stash")],
-        [tr("Pop stash", "恢复最近的贮藏"), () => guard(op)("stash-pop")],
+        ["Stash (including untracked)", () => guard(op)("stash")],
+        ["Pop stash", () => guard(op)("stash-pop")],
       ]), "git-options");
       more.setAttribute("aria-haspopup", "menu");
       const heading = row(summary, more);
@@ -853,10 +866,10 @@
             if (!active(body)) return;
             // coloured as the conversation's diffs are, and opened with the file rather than below the fold
             patch.innerHTML = diff.patch ? diffHtml(diff.patch) : "";
-            if (!diff.patch) patch.textContent = tr("No textual difference.", "没有文本差异。");
-            if (diff.cut) patch.append(text(tr("Diff truncated", "差异已截断")));
+            if (!diff.patch) patch.textContent = "No textual difference.";
+            if (diff.cut) patch.append(text("Diff truncated"));
             list.querySelectorAll(".wb-row").forEach((r) => r.classList.toggle("on", r.dataset.path === file.path));
-            detail.replaceChildren(row(text(tr(staged ? "Staged" : "Working tree", staged ? "已暂存" : "工作目录")),
+            detail.replaceChildren(row(text(staged ? "Staged" : "Working tree"),
               button("Preview", () => previewFile(sid, data.root + "/" + file.path)),
               button("Feedback", () => feedback(file.path)),
               button("Editor", () => editor(data.root + "/" + file.path, 1, sid))), patch);
@@ -871,7 +884,7 @@
             const code = `${f.index}${f.worktree}`.trim() || "M";
             const fresh = code[0] === "?";           // git's own "??" says nothing to a person; U as editors have it
             const state = el("span", `git-st st-${fresh ? "U" : code[0]}`, fresh ? "U" : code);
-            if (fresh) state.title = tr("Untracked", "未跟踪");
+            if (fresh) state.title = "Untracked";
             // a long path gives up its folders first: the file's own name is what tells one row from the next
             const cut = f.path.replace(/\/+$/, "").lastIndexOf("/") + 1;
             name.replaceChildren(state, el("span", "file-dir", f.path.slice(0, cut)),
@@ -879,16 +892,16 @@
             name.title = f.path;
             const line = row(check, name);
             if (f.unchecked) {
-              line.title = tr("A content filter this repository configures was not run, so this file may not have "
-                + "changed", "此仓库配置的内容过滤器未运行，该文件可能并未改动");
-              line.append(el("span", "git-unchecked", tr("not checked", "未计算")));
+              line.title = "A content filter this repository configures was not run, so this file may not have "
+                + "changed";
+              line.append(el("span", "git-unchecked", "not checked"));
             }
             line.dataset.path = f.path;
             if (f.index !== " " && f.index !== "?") line.append(button("Staged", () => show(f, true)));
             list.append(line);
           }
-          if (!data.files.length) list.append(panelEmpty("checkCircle", tr("Nothing to commit", "没有可提交的内容"),
-            tr("Working tree clean", "工作区干净")));
+          if (!data.files.length) list.append(panelEmpty("checkCircle", "Nothing to commit",
+            "Working tree clean"));
           const message = field("Commit message");
           message.wrap.classList.add("git-message");
           message.input.placeholder = "Commit message";
@@ -947,7 +960,7 @@
                 "Delete"))
                 await op("branch-delete", { branch, confirm: true });
             }), button("Merge…", async () => {
-              if (await danger("Merge branch?", `Merge ${branch} into ${data.branch}?`, "Merge"))
+              if (await danger("Merge branch?", tr("Merge $1 into $2?", branch, data.branch), "Merge"))
                 await op("merge", { branch });
             })));
           content.append(button("Create & switch branch…", async () => {
@@ -1000,7 +1013,7 @@
       const tool = iconButton;
       const address = textBox(saved[sid] || "", "text", "localhost:3000");
       address.className = "preview-address";
-      address.setAttribute("aria-label", tr("Development server URL", "开发服务器地址"));
+      address.setAttribute("aria-label", "Development server URL");
       const stage = el("div", "preview-stage");
       const problem = el("p", "preview-problem");
       // a page as wide as the panel, or as a phone is
@@ -1021,27 +1034,25 @@
         frame.src = u.href;
         saved[sid] = typed; keep("freehand.previewURLs", saved);
         stage.replaceChildren(frame);
-        problem.textContent = tr("A blank page? The server may refuse to be framed: open it in your browser.",
-          "页面空白？服务器可能禁止嵌入，请在浏览器中打开。");
+        problem.textContent = "A blank page? The server may refuse to be framed: open it in your browser.";
       };
       const connect = () => { try { load(); } catch (error) { problem.textContent = error.message; } };
       const form = el("form", "preview-bar");
-      const wide = tool("monitor", tr("As wide as the panel", "与面板同宽"), () => { phone = false;
+      const wide = tool("monitor", "As wide as the panel", () => { phone = false;
         keep("freehand.previewPhone", false); fit(); }, "toggle");
-      const narrow = tool("phone", tr("As wide as a phone", "手机宽度"), () => { phone = true;
+      const narrow = tool("phone", "As wide as a phone", () => { phone = true;
         keep("freehand.previewPhone", true); fit(); }, "toggle");
       const devices = el("span", "preview-devices");
       devices.append(wide, narrow);
-      form.append(tool("refresh", tr("Load again", "重新加载"), connect), address, devices,
-        tool("external", tr("Open in your browser", "在浏览器中打开"), () => {
+      form.append(tool("refresh", "Load again", connect), address, devices,
+        tool("external", "Open in your browser", () => {
           connect(); if (frame.src) window.open(frame.src, "_blank", "noopener,noreferrer");
         }));
       form.addEventListener("submit", (event) => { event.preventDefault(); connect(); });
-      const terminal = button(tr("Open a terminal", "打开终端"), () => window.freehandPanels?.terminal.show());
-      const go = button(tr("Open", "打开"), connect, "ink");
-      stage.append(panelEmpty("globe", tr("Preview a local site", "预览本地网站"), tr("Start your dev server in a "
-        + "terminal, then type its address above. Only addresses on this computer open here.", "先在终端里启动开发"
-        + "服务器，再在上方输入它的地址。这里只能打开本机地址。"), terminal, go));
+      const terminal = button("Open a terminal", () => window.freehandPanels?.terminal.show());
+      const go = button("Open", connect, "ink");
+      stage.append(panelEmpty("globe", "Preview a local site", "Start your dev server in a "
+        + "terminal, then type its address above. Only addresses on this computer open here.", terminal, go));
       fit();
       body.replaceChildren(form, stage, problem);
       if (saved[sid]) connect();
@@ -1051,7 +1062,7 @@
       // running, a button pressed keeps its state, and a card that leaves the tab folds away instead of vanishing.
       let filter = "running", first = true, items = [];
       const cards = new Map(), list = el("div", "act-list"), tabs = el("div", "wb-tabs act-tabs");
-      const bar = el("div", "act-bar"), all = el("button", "btn act-all", tr("Mark all reviewed", "全部标为已查看"));
+      const bar = el("div", "act-bar"), all = el("button", "btn act-all", tr("Mark all reviewed"));
       all.type = "button";
       bar.append(tabs, all);
       body.replaceChildren(bar, list);
@@ -1059,12 +1070,13 @@
       const unread = (s) => !s.busy && s.updated > reviewedAt(s) + 1;
       const failed = (s) => !s.busy && ["error", "failed", "interrupted"].includes(s.status);
       // failed ones wait here until looked at, as the unread do: reviewed, they leave, and All still lists them
-      const tests = { running: (s) => s.busy, failed: (s) => failed(s) && unread(s), unread, all: () => true };
+      const tests = { answers: (s) => s.question_count > 0, running: (s) => s.busy,
+        failed: (s) => failed(s) && unread(s), unread, all: () => true };
       const ago = (ts) => {
         const m = Math.round(Math.max(Date.now() / 1000 - ts, 0) / 60);
-        return m < 1 ? tr("just now", "刚刚") : m < 60 ? tr(`${m} min ago`, `${m} 分钟前`)
-          : m < 1440 ? tr(`${Math.round(m / 60)} h ago`, `${Math.round(m / 60)} 小时前`)
-            : tr(`${Math.round(m / 1440)} d ago`, `${Math.round(m / 1440)} 天前`);
+        return m < 1 ? tr("just now") : m < 60 ? tr("$1 min ago", m)
+          : m < 1440 ? tr("$1 h ago", Math.round(m / 60))
+            : tr("$1 d ago", Math.round(m / 1440));
       };
       const clock = (since) => {
         const t = Math.max(0, Math.floor(Date.now() / 1000 - since));
@@ -1072,13 +1084,13 @@
         return t < 60 ? `${t}s` : t < 3600 ? `${Math.floor(t / 60)}:${pad(t % 60)}`
           : `${Math.floor(t / 3600)}:${pad(Math.floor(t / 60) % 60)}:${pad(t % 60)}`;
       };
-      const doingText = (d) => !d ? tr("Working in another window", "在另一个窗口中运行")
-        : { thinking: tr("Working", "工作中"), writing: tr("Writing a reply", "正在写回复"),
-          retrying: tr("Retrying…", "正在重试…"), compacting: tr("Compacting the context…", "正在压缩上下文…"),
-          tool: tr(`Using ${d.text}…`, `正在使用 ${d.text}…`) }[d.kind] || d.text || tr("Working…", "运行中…");
-      const statusText = (s) => ({ replied: tr("Done", "已完成"), error: tr("Failed", "失败"),
-        failed: tr("Failed", "失败"), interrupted: tr("Interrupted", "已中断") })[s.status]
-        || (s.status ? s.status.replace(/_/g, " ") : tr("Idle", "空闲"));
+      const doingText = (d) => !d ? tr("Working in another window")
+        : { thinking: tr("Working"), writing: tr("Writing a reply"),
+          retrying: tr("Retrying…"), compacting: tr("Compacting the context…"),
+          tool: tr("Using $1…", d.text) }[d.kind] || d.text || tr("Working…");
+      const statusText = (s) => ({ replied: tr("Done"), error: tr("Failed"),
+        failed: tr("Failed"), interrupted: tr("Interrupted") })[s.status]
+        || (s.status ? s.status.replace(/_/g, " ") : tr("Idle"));
       const leave = (card) => {                       // fold away, then go; the list says so when it is empty
         if (card.classList.contains("leaving")) return;
         card.style.height = `${card.offsetHeight}px`;
@@ -1094,8 +1106,8 @@
           leave(cards.get(id)); cards.delete(id);
         }
         drawTabs();
-        toast(ids.length === 1 ? tr("Marked as reviewed", "已标为已查看")
-          : tr(`${ids.length} marked as reviewed`, `已将 ${ids.length} 个标为已查看`), [tr("Undo", "撤销"), () => {
+        toast(ids.length === 1 ? tr("Marked as reviewed")
+          : tr("$1 marked as reviewed", ids.length), [tr("Undo"), () => {
           for (const [id, at] of before) unmarkSeen(id, at);
           drawSessions();
           load().catch(() => {});
@@ -1121,44 +1133,52 @@
       const fill = (card, s) => {
         const [dot, main, side, actions] = card.children;
         const [title, sub, now] = main.children;
-        const kind = s.busy ? "working" : failed(s) ? "failed" : unread(s) ? "unread" : "idle";
+        const answering = filter === "answers";
+        const kind = answering ? "answers" : s.busy ? "working" : failed(s) ? "failed" : unread(s) ? "unread" : "idle";
         if (card.dataset.kind !== kind) {
           card.dataset.kind = kind;
           dot.className = `act-dot ${kind}`;
           if (kind === "working") dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
           actions.replaceChildren();
-          if (s.busy) {
+          dot.replaceChildren();
+          if (answering) {
+            dot.append(icon("questionCircle"));
+          } else if (s.busy) {
             // a small round stop, there while the row is pointed at or reached by keyboard
             const stop = el("button", "icon act-stop");
             stop.type = "button";
-            stop.title = tr("Stop", "停止");
-            stop.setAttribute("aria-label", tr("Stop", "停止"));
+            stop.title = tr("Stop");
+            stop.setAttribute("aria-label", tr("Stop"));
             stop.append(icon("stop"));
             stop.addEventListener("click", guard(async () => {
               stop.disabled = true;
-              stop.title = tr("Stopping…", "正在停止…");
+              stop.title = tr("Stopping…");
               await api(`/api/sessions/${s.id}/interrupt`, {});
             }));
             actions.append(stop);
           } else if (kind !== "idle") {
             const done = el("button", "icon act-review");
             done.type = "button";
-            done.title = tr("Mark reviewed", "标为已查看");
+            done.title = tr("Mark reviewed");
             done.setAttribute("aria-label", done.title);
             done.append(icon("check"));
             done.addEventListener("click", () => review([s.id]));
             actions.append(done);
           }
         }
-        const nextTitle = s.title || tr("(no title)", "（无标题）");
+        const nextTitle = s.title || tr("(no title)");
         if (title.textContent !== nextTitle) title.textContent = nextTitle;
         // where, with what, and how far it has got: one quiet line
-        const project = s.project === "No project" ? tr("Conversation", "对话") : s.project;
-        const progress = s.busy ? [s.steps ? tr(`${s.steps} steps`, `${s.steps} 步`) : "",
-          s.commands ? tr(`${s.commands} commands`, `${s.commands} 条命令`) : ""] : [];
+        const project = s.project === "No project" ? tr("Conversation") : s.project;
+        const progress = s.busy && !answering ? [s.steps ? tr(s.steps === 1 ? "$1 step"
+          : "$1 steps", s.steps) : "",
+          s.commands ? tr(s.commands === 1 ? "$1 command" : "$1 commands", s.commands) : ""] : [];
         const nextSub = [project, s.branch, modelLabel(s.model), ...progress].filter(Boolean).join(" · ");
         if (sub.textContent !== nextSub) sub.textContent = nextSub;
-        if (s.busy) {
+        if (answering) {
+          const count = s.question_count === 1 ? tr("1 question") : tr("$1 questions", s.question_count);
+          side.replaceChildren(count, icon("chev"));
+        } else if (s.busy) {
           // what the conversation's own live line says: its latest step's description, kept while the model
           // thinks between steps; a command only when its step has none, as the conversation shows it
           const d = s.doing, raw = d?.kind === "command" && !d.label;
@@ -1197,13 +1217,11 @@
           }
         }
       };
-      const empty = () => panelEmpty("activity", { running: tr("Nothing running", "没有运行中的会话"),
-        failed: tr("Nothing failed", "没有失败的会话"), unread: tr("All caught up", "都看过了"),
-        all: tr("No conversations", "没有会话") }[filter], {
-        running: tr("Conversations that are working appear here, with what they are doing.",
-          "正在运行的会话会显示在这里，以及它们此刻在做什么。"),
-        all: "" }[filter] ?? tr("Reviewed ones leave this list; All still has them.",
-        "标为已查看后会离开这个列表，“全部”里仍然能找到。"));
+      const empty = () => panelEmpty("activity", { running: tr("Nothing running"),
+        failed: tr("Nothing failed"), unread: tr("All caught up"),
+        all: tr("No conversations") }[filter], {
+        running: tr("Conversations that are working appear here, with what they are doing."),
+        all: "" }[filter] ?? tr("Reviewed ones leave this list; All still has them."));
       const drawEmpty = () => {
         const none = !list.querySelector(".act-card:not(.leaving)"), shown = list.querySelector(".act-empty");
         if (none && !shown) { const e = empty(); e.classList.add("act-empty"); list.append(e); }
@@ -1213,6 +1231,7 @@
       const drawTabs = () => {
         for (const tab of tabs.children) {
           const n = tab.dataset.filter === "all" ? 0 : items.filter(tests[tab.dataset.filter]).length;
+          tab.hidden = tab.dataset.filter === "answers" && !n;
           tab.classList.toggle("on", tab.dataset.filter === filter);
           tab.querySelector(".count").textContent = n ? String(n) : "";
         }
@@ -1237,14 +1256,17 @@
         const data = await request("tasks");
         if (!active(body)) return;
         items = data.items;
-        // opened with nothing running, it shows what finished since it was looked at: what its badge counted
-        if (first && !items.some((s) => s.busy) && items.some(unread)) filter = "unread";
+        // Prioritize questions on open, but never interrupt someone browsing another tab on a refresh.
+        const answers = items.some(tests.answers);
+        if (first || (filter === "answers" && !answers)) {
+          filter = answers ? "answers" : !items.some(tests.running) && items.some(unread) ? "unread" : "running";
+        }
         first = false;
         renderTasks();
       };
-      for (const [key, en, zh] of [["running", "Running", "运行中"], ["failed", "Failed", "失败"],
-        ["unread", "Needs review", "待查看"], ["all", "All", "全部"]]) {
-        const tab = el("button", "btn", tr(en, zh));
+      for (const [key, en] of [["answers", "To answer"], ["running", "Running"], ["failed", "Failed"],
+        ["unread", "Needs review"], ["all", "All"]]) {
+        const tab = el("button", "btn", tr(en));
         tab.type = "button";
         tab.dataset.filter = key;
         tab.append(el("span", "count"));
@@ -1282,47 +1304,45 @@
       const data = await request("workspaces");
       if (!active(body)) return;
       const total = data.items.reduce((n, w) => n + w.bytes, 0);
-      body.replaceChildren(card(tr("Space used", "已用空间"), tr(`${size(data.free)} free on this disk`,
-        `磁盘剩余 ${size(data.free)}`), value(size(total))), el("h3", "", tr("Folders", "目录")));
+      body.replaceChildren(card(tr("Space used"), tr("$1 free on this disk",
+        size(data.free)), value(size(total))), el("h3", "", tr("Folders")));
       for (const w of data.items) {
         const owners = w.owners.map((o) => o.title || o.id);
-        const files = `${w.files}${w.partial ? "+" : ""} ${tr(w.files === 1 ? "file" : "files", "个文件")}`;
-        const row = card(owners.length ? owners.join(", ") : tr("Not used by a conversation", "未被会话使用"),
+        const files = `${w.files}${w.partial ? "+" : ""} ${tr(w.files === 1 ? "file" : "files")}`;
+        const row = card(owners.length ? owners.join(", ") : tr("Not used by a conversation"),
           `${short(w.path)} · ${files}`, value(size(w.bytes)));
         row.querySelector(".what span")?.classList.add("mono");
         const live = w.owners.filter((o) => !o.trash);
-        if (live.length === 1) row.append(button(tr("Open", "打开"), () => openSession(live[0].id)));
-        if (!w.owners.length) row.append(button(tr("Clean up…", "清理…"), async () => {
-          const confirm = await askText(tr("Permanently remove workspace", "永久删除工作空间"), tr(`Type ${w.id} to `
-            + "delete these files. This cannot be undone. Export anything important first.",
-          `输入 ${w.id} 以删除这些文件。此操作无法撤销，请先导出重要内容。`));
+        if (live.length === 1) row.append(button(tr("Open"), () => openSession(live[0].id)));
+        if (!w.owners.length) row.append(button(tr("Clean up…"), async () => {
+          const confirm = await askText(tr("Permanently remove workspace"),
+            tr("Type $1 to delete these files. This cannot be undone. Export anything important first.", w.id));
           if (confirm) { await post("cleanup", { id: w.id, confirm }); await open("workspaces"); }
         }, "danger"));
         body.append(row);
       }
-      if (!data.items.length) body.append(el("div", "card empty", tr("No workspaces yet.", "还没有工作空间。")));
+      if (!data.items.length) body.append(el("div", "card empty", tr("No workspaces yet.")));
       body.append(text(tr("A project folder is yours and is never cleaned up here. A workspace of a conversation in "
-        + "the Trash stays until that conversation is deleted for good.", "项目目录属于你，这里不会清理。废纸篓中会话"
-        + "的工作空间会保留，直到该会话被永久删除。")));
+        + "the Trash stays until that conversation is deleted for good.")));
     },
-    async usage(body) {
+    async usage(body, sid, { period = "week", service: selectedService } = {}) {
       const data = await request("usage");
       if (!active(body)) return;
-      let period = "week";
       // The page is about one service at a time: what a plan covered is not money spent with a key. It opens on the
       // service of the conversation in view (or the one a new conversation would use).
       // Rows that do not say their service (a server from before they did) are all shown: none can be told apart.
       const known = data.items.some((s) => s.service);
       const current = known ? (view.state || view.overview || {}).service || "" : "";
       const services = [...new Set([current, ...data.items.map((s) => s.service)].filter(Boolean))];
-      let service = current, limitItems = [];
+      let service = selectedService ?? current, limitItems = [];
+      body.languageOptions = () => ({ period, service });
       const mine = (s) => !service || s.service === service;
       const onPlan = () => Boolean(service) && data.items.some((s) => s.service === service && s.plan);
-      const PERIODS = [["week", tr("7 days", "7 天")], ["month", tr("This month", "本月")],
-        ["year", tr("This year", "本年")]];
+      const PERIODS = [["week", tr("7 days")], ["month", tr("This month")],
+        ["year", tr("This year")]];
       const periods = seg(PERIODS, period, (v) => { period = v; draw(); });
       periods.setAttribute("role", "group");
-      periods.setAttribute("aria-label", tr("Period", "时间范围"));
+      periods.setAttribute("aria-label", tr("Period"));
       const tokens = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M`
         : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(n);
       const since = (p, back = 0) => {
@@ -1351,33 +1371,32 @@
         const whole = money(cost), cents = /^\$[\d,]+\.\d\d$/.test(whole) ? whole.slice(-3) : "";
         const figure = el("b", "", cents ? whole.slice(0, -3) : whole);
         if (cents) figure.append(el("small", "", cents));
-        const caption = onPlan() ? { month: tr("Covered by your plan this month, at API prices",
-          "本月由订阅承担（按 API 价格折算）"), week: tr("Covered by your plan in the last 7 days, at API prices",
-          "最近 7 天由订阅承担（按 API 价格折算）"), year: tr("Covered by your plan this year, at API prices",
-          "今年由订阅承担（按 API 价格折算）") }[period]
-          : { month: tr("Spent this month", "本月花费"), week: tr("Spent in the last 7 days",
-            "最近 7 天花费"), year: tr("Spent this year", "今年花费") }[period];
+        const caption = onPlan() ? { month: tr("Covered by your plan this month, at API prices"),
+          week: tr("Covered by your plan in the last 7 days, at API prices"),
+          year: tr("Covered by your plan this year, at API prices") }[period]
+          : { month: tr("Spent this month"), week: tr("Spent in the last 7 days"),
+            year: tr("Spent this year") }[period];
         total.append(el("span", "label", caption), figure);
         if (change !== null) {
-          const was = { month: tr("the same days last month", "上月同期"), week: tr("the 7 days before",
-            "前 7 天"), year: tr("the same days last year", "去年同期") }[period];
+          const was = { month: tr("the same days last month"),
+            week: tr("the 7 days before"), year: tr("the same days last year") }[period];
           const pct = `${Math.abs(Math.round(change * 100))}%`;
           total.append(el("span", "change", change >= 0
-            ? tr(`↑ ${pct} on ${was}`, `较${was}上升 ${pct}`) : tr(`↓ ${pct} on ${was}`, `较${was}下降 ${pct}`)));
+            ? tr("↑ $1 on $2", pct, was) : tr("↓ $1 on $2", pct, was)));
         }
         head.append(total, periods);
         overview.append(head);
         // nothing spent in the period: a sentence that says so, not an empty chart that looks broken
         overview.append(cost > 0 ? usageChart(found, period)
-          : el("div", "usage-empty", onPlan() ? tr("Nothing used on this plan in this period.",
-            "这段时间没有使用该订阅。") : tr("Nothing spent in this period.", "这段时间没有花费。")));
+          : el("div", "usage-empty", onPlan() ? tr("Nothing used on this plan in this period.")
+            : tr("Nothing spent in this period.")));
         const figures = el("div", "usage-figures");
         const stat = (label, n) => { const box = el("div", "usage-stat");
           box.append(el("span", "", label), el("b", "", n)); return box; };
-        figures.append(stat(tr("Conversations", "会话"), found.length.toLocaleString()),
-          stat(tr("Per conversation", "平均每个会话"), found.length ? money(cost / found.length) : "—"),
-          stat(tr("Input tokens", "输入 tokens"), tokens(found.reduce((n, s) => n + (s.input || 0), 0))),
-          stat(tr("Output tokens", "输出 tokens"), tokens(found.reduce((n, s) => n + (s.output || 0), 0))));
+        figures.append(stat(tr("Conversations"), found.length.toLocaleString(document.documentElement.lang)),
+          stat(tr("Per conversation"), found.length ? money(cost / found.length) : "—"),
+          stat(tr("Input tokens"), tokens(found.reduce((n, s) => n + (s.input || 0), 0))),
+          stat(tr("Output tokens"), tokens(found.reduce((n, s) => n + (s.output || 0), 0))));
         overview.append(figures);
         result.replaceChildren(overview);
 
@@ -1388,17 +1407,16 @@
           models.set(s.model, m);
         }
         if (!models.size) return;
-        result.append(el("h3", "", tr("By model", "按模型")), modelRing(models, cost));
+        result.append(el("h3", "", tr("By model")), modelRing(models, cost));
         if (found.some((s) => s.cost_known === false)) {
-          result.append(text(tr("Some models have no known price, so the totals leave them out.",
-            "部分模型没有已知价格，总计未包含它们。")));
+          result.append(text(tr("Some models have no known price, so the totals leave them out.")));
         }
       };
       // asked apart from the totals: a service may take seconds to answer, and the page should not wait for it
       const limitsBox = el("div", "usage-limits-slot");
       const drawLimits = () => {
         const shown = limitItems.filter((item) => !service || item.service === service);
-        limitsBox.replaceChildren(...(shown.length ? [el("h3", "", tr("Plan limits", "订阅额度")),
+        limitsBox.replaceChildren(...(shown.length ? [el("h3", "", tr("Plan limits")),
           planLimits(shown, () => loadLimits(true))] : []));
       };
       const loadLimits = async (fresh) => {
@@ -1409,14 +1427,13 @@
       };
       loadLimits(false);
       const filter = el("label", "usage-filter");
-      filter.append(el("span", "", tr("Service", "服务")), select([["", tr("All services", "全部服务")],
+      filter.append(el("span", "", tr("Service")), select([["", tr("All services")],
         ...services.map((name) => [name, name])], service, (value) => { service = value; drawLimits(); draw(); }));
       filter.hidden = !services.length;
       body.replaceChildren(filter, limitsBox, result,
         text(data.note, "lede fine-print"),
         text(tr("A conversation counts in the period it was last used in, whole; this is not an invoice. Not every "
-          + "service reports its quota, and none is made up here.", "会话按最后使用时间整体计入；这不是账单。并非所有服务"
-          + "都会报告额度，这里不会编造。"), "lede fine-print"));
+          + "service reports its quota, and none is made up here."), "lede fine-print"));
       body.append(tuningPanel());
       draw();
     },
@@ -1425,21 +1442,21 @@
       if (!active(body)) return;
       body.replaceChildren();
       for (const s of data.items) {
-        const forget = button(tr("Delete…", "删除…"), async () => {
-          if (!await danger(tr("Delete for good?", "永久删除？"), tr(`“${s.title || s.id}” and its history cannot `
-            + "be brought back. The files it changed stay as they are.", `“${s.title || s.id}”及其记录将无法恢复。`
-            + "它改动过的文件保持不变。"), tr("Delete", "删除"))) return;
+        const forget = button(tr("Delete…"), async () => {
+          if (!await danger(tr("Delete for good?"),
+            tr("“$1” and its history cannot be brought back. The files it changed stay as they are.",
+              s.title || s.id), tr("Delete"))) return;
           await post("purge", { id: s.id, confirm: s.id }); await open("trash");
         }, "danger");
-        forget.title = tr("Delete permanently", "永久删除");
-        body.append(card(s.title || s.id, s.cwd ? short(s.cwd) : tr("No project", "无项目"),
-          button(tr("Restore", "恢复"), async () => {
+        forget.title = tr("Delete permanently");
+        body.append(card(s.title || s.id, s.cwd ? short(s.cwd) : tr("No project"),
+          button(tr("Restore"), async () => {
             const done = await post("restore", { id: s.id }); await loadOverview(); await openSession(done.id);
           }), forget));
       }
-      if (!data.items.length) body.append(el("div", "card empty", tr("Trash is empty.", "废纸篓是空的。")));
+      if (!data.items.length) body.append(el("div", "card empty", tr("Trash is empty.")));
       body.append(text(tr("Restoring brings back the history, attachments and snapshots. Deleting for good does not "
-        + "touch the files a conversation changed.", "恢复会带回记录、附件与快照。永久删除不会改动会话改过的文件。")));
+        + "touch the files a conversation changed.")));
     },
     async compaction(body) {
       const data = await request("advanced");
@@ -1451,57 +1468,57 @@
         const current = scope === "current";
         const saved = current ? view.state.compaction || {} : defaults;
         let enabled = Boolean(saved.enabled);
-        const threshold = textBox(saved.threshold_tokens ?? "", "number", tr("Auto", "自动"));
+        const threshold = textBox(saved.threshold_tokens ?? "", "number", tr("Auto"));
         const reserve = textBox(saved.reserve_tokens ?? 16384, "number");
         const recent = textBox(saved.keep_recent_tokens ?? 20000, "number");
         threshold.min = "1";
         reserve.min = recent.min = "0";
-        threshold.setAttribute("aria-label", tr("Start at (tokens)", "触发阈值（tokens）"));
-        reserve.setAttribute("aria-label", tr("Headroom (tokens)", "预留空间（tokens）"));
-        recent.setAttribute("aria-label", tr("Keep recent (tokens)", "保留最近（tokens）"));
-        const overrides = field(tr("Per-model overrides (JSON)", "按模型覆盖（JSON）"),
+        threshold.setAttribute("aria-label", tr("Start at (tokens)"));
+        reserve.setAttribute("aria-label", tr("Headroom (tokens)"));
+        recent.setAttribute("aria-label", tr("Keep recent (tokens)"));
+        const overrides = field(tr("Per-model overrides (JSON)"),
           saved.model_overrides ? JSON.stringify(saved.model_overrides, null, 2) : "", "textarea");
         overrides.input.placeholder = '{ "model-name": { "threshold_tokens": 150000 } }';
         const tuning = el("div", "settings-block");
-        tuning.append(el("h3", "", tr("When to summarize", "何时压缩")),
-          card(tr("Start at", "触发阈值"), tr("Tokens in context. Empty: the window, less the headroom",
-            "上下文中的 tokens。留空：窗口减去预留空间"), unit(threshold, "tokens")),
-          card(tr("Headroom", "预留空间"), tr("Kept free for the model's reply", "为模型回复预留"),
+        tuning.append(el("h3", "", tr("When to summarize")),
+          card(tr("Start at"), tr("Tokens in context. Empty: the window, less the headroom"),
+            unit(threshold, "tokens")),
+          card(tr("Headroom"), tr("Kept free for the model's reply"),
             unit(reserve, "tokens")),
-          card(tr("Keep recent", "保留最近"), tr("The newest messages, kept word for word", "最新消息原样保留"),
+          card(tr("Keep recent"), tr("The newest messages, kept word for word"),
             unit(recent, "tokens")),
-          disclosure(tr("Per-model overrides", "按模型覆盖"), overrides.wrap));
+          disclosure(tr("Per-model overrides"), overrides.wrap));
         tuning.hidden = !enabled;
-        const target = select([["defaults", tr("New conversations", "新会话")],
-          ...(sid ? [["current", tr("This conversation and new ones", "当前会话及新会话")]] : [])], scope,
+        const target = select([["defaults", tr("New conversations")],
+          ...(sid ? [["current", tr("This conversation and new ones")]] : [])], scope,
         (v) => { scope = v; draw(); });
-        target.setAttribute("aria-label", tr("Apply to", "应用于"));
-        const save = button(tr("Save", "保存"), async () => {
+        target.setAttribute("aria-label", tr("Apply to"));
+        const save = button(tr("Save"), async () => {
           const next = { enabled, threshold_tokens: threshold.value.trim() ? Number(threshold.value) : null,
             reserve_tokens: Number(reserve.value), keep_recent_tokens: Number(recent.value) };
           if (overrides.input.value.trim()) next.model_overrides = JSON.parse(overrides.input.value);
           if (current) {
             const result = await api(`/api/sessions/${sid}/config`, { key: "compaction", value: next });
             if (view.session === sid) setState(result.state);
-            toast(result.state.busy ? tr("Applies after the current turn", "将在当前轮次结束后生效")
-              : tr("Context settings saved", "上下文设置已保存"));
+            toast(result.state.busy ? tr("Applies after the current turn")
+              : tr("Context settings saved"));
           } else {
             await post("advanced", { values: { compaction: next } });
             defaults = next;
-            toast(tr("Defaults saved for new conversations", "已保存新会话默认值"));
+            toast(tr("Defaults saved for new conversations"));
           }
         }, "ink");
         body.replaceChildren(
-          card(tr("Summarize automatically", "自动压缩"), tr("Off: the model manages its own context. On: older "
-            + "messages are summarized once the context fills up, and the original is archived.", "关闭：模型自主管理"
-            + "上下文。开启：上下文将满时总结较早消息，并归档原文。"), toggle(enabled, (on) => {
+          card(tr("Summarize automatically"), tr("Off: the model manages its own context. On: older "
+            + "messages are summarized once the context fills up, and the original is archived."),
+              toggle(enabled, (on) => {
             enabled = on; tuning.hidden = !on;
-          }, tr("Summarize automatically", "自动压缩"))),
-          ...(sid ? [card(tr("Apply to", "应用于"), "", target)] : []),
+          }, tr("Summarize automatically"))),
+          ...(sid ? [card(tr("Apply to"), "", target)] : []),
           tuning,
           actions("", save),
           text(tr("A summary loses detail and costs tokens of its own. A start above the window, less the headroom, "
-            + "is capped there.", "摘要会丢失细节，并产生额外用量。超过“窗口减预留”的阈值会被截到该值。")));
+            + "is capped there.")));
       };
       draw();
     },
@@ -1515,7 +1532,7 @@
         if (!active(body)) return;
       }
       if (modelsView.advanced) {
-        const back = button(tr("Back to Models", "返回模型"), () => {
+        const back = button(tr("Back to Models"), () => {
           modelsView.advanced = null; panels.models(body, sid, options);
         }, "quiet-btn back-link");
         back.prepend(icon("back"));
@@ -1533,29 +1550,72 @@
       const ordered = [...data.presets.filter((p) => subscriptions.includes(p.id)),
         ...data.presets.filter((p) => ![...subscriptions, "custom", "ollama", "lmstudio"].includes(p.id)),
         ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
-      // the service a connection is to; none for a gateway, which routes each model where its name says, whatever
-      // the endpoint left beside it
-      const serviceOf = (p) => p.config.gateway ? null : subscriptions.includes(p.config.auth)
-        ? data.presets.find((x) => x.id === p.config.auth)
-        : data.presets.find((x) => x.name === p.name && !oauthServices.includes(x.id))
-        || data.presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config.api_base || "")
-          && x.config.provider === p.config.provider
-          && !subscriptions.includes(x.config.auth));
-      const mark = (p) => {
-        const initial = ((p.name || "?").trim() || "?").slice(0, 1).toUpperCase(), service = serviceOf(p);
-        if (p.config.gateway) return brandTile([], initial);
-        return service ? serviceTile(service.id, initial) : brandTile([p.config.model || p.default_model], initial);
+      const iconSettings = (p, line, sub) => {
+        const icons = el("div", "connection-icons"), label = tr("Connection icon");
+        icons.setAttribute("role", "group");
+        icons.setAttribute("aria-label", label);
+        const defaults = autoMonogram(p.name), letters = el("input"), custom = el("input");
+        letters.type = "text";
+        letters.placeholder = defaults.text;
+        letters.autocomplete = "off";
+        letters.title = tr("One or two characters");
+        letters.setAttribute("aria-label", letters.title);
+        custom.type = "color";
+        custom.title = tr("Custom color");
+        custom.setAttribute("aria-label", custom.title);
+        const auto = button(tr("Auto"), () => update(null));
+        auto.setAttribute("aria-label", auto.textContent);
+        const titles = [tr("Blue"), tr("Violet"), tr("Pink"), tr("Orange"), tr("Green"), tr("Cyan")];
+        const colors = connectionColors.map((color, i) => {
+          const swatch = el("button", "icon-swatch");
+          swatch.type = "button";
+          swatch.style.backgroundColor = color;
+          swatch.title = titles[i];
+          swatch.setAttribute("aria-label", swatch.title);
+          swatch.onclick = () => pick(color);
+          return swatch;
+        });
+        const sync = (choice) => {
+          letters.value = choice?.text || "";
+          custom.value = choice?.color || defaults.color;
+          auto.setAttribute("aria-pressed", String(!choice));
+          colors.forEach((node, i) => node.setAttribute("aria-pressed", String(choice?.color === connectionColors[i])));
+        };
+        // Clicking a color also commits a focused text field. Keep those writes in order.
+        let pending = Promise.resolve();
+        const update = (choice) => {
+          sync(choice);
+          pending = pending.then(guard(async () => {
+            try {
+              await post("connection", { operation: "icon", id: p.id, icon: choice });
+              p.icon = choice;
+              line.querySelector(".svc-mark").replaceWith(connectionMark(p, data.presets));
+            } catch (error) { sync(p.icon); throw error; }
+          }));
+        };
+        const pick = (color) => {
+          const text = [...letters.value.trim()].slice(0, 2).join("") || defaults.text;
+          update({ text, color });
+        };
+        letters.onchange = custom.onchange = () => pick(custom.value);
+        letters.onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) letters.blur(); };
+        const palette = el("div", "icon-palette");
+        palette.append(...colors, custom);
+        icons.append(auto, letters, palette);
+        sync(p.icon);
+        return sub(label, "", icons);
       };
+      const serviceOf = (p) => connectionService(p, data.presets);
       // a model as people say it (Claude Opus 5.5), with the gateway's word for where it comes from (acme);
       // the exact ID stays in the tooltip and in what is saved
       const modelOf = (p) => p.config.model || p.default_model || "";
       const nameOf = (id) => id ? [modelLabel(id), modelSource(id)].filter(Boolean).join(" · ") : "";
       const signs = (p) => p.config.provider === "copilot" || subscriptions.includes(p.config.auth)
         || (serviceOf(p)?.id === "chatgpt");
-      const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
+      const state = (p) => p.credential?.ready ? ["ok", tr("Ready")]
         : signs(p) || p.config.auth === "google" || externalSignIns.includes(p.config.auth)
-          ? ["warn", tr("Needs you to sign in", "需要登录")]
-          : ["warn", tr("Needs an API key", "需要 API 密钥")];
+          ? ["warn", tr("Needs you to sign in")]
+          : ["warn", tr("Needs an API key")];
       const save = async (p, change, key = null) => {
         await post("connection", { id: p.id, name: p.name, config: { ...p.config, ...change }, key });
         await loadOverview();
@@ -1578,22 +1638,21 @@
           const words = el("div", "what");
           const id = modelOf(current), title = el("b", "raw", id ? modelLabel(id) : current.name);
           title.title = id;
-          words.append(el("span", "eyebrow", tr("New conversations use", "新会话将使用")), title,
+          words.append(el("span", "eyebrow", tr("New conversations use")), title,
             el("span", `status ${tone}`, [current.name, modelSource(id), said].filter(Boolean).join(" · ")));
           // the model's brand in the large tile: what new conversations use is a model, not a route
-          const tile = brandTile([id], ((current.name || "?").trim() || "?").slice(0, 1).toUpperCase());
+          const tile = brandTile([id], current.name);
           tile.classList.add("large");
           hero.append(tile, words);
         } else {
-          hero.append(el("div", "what", tr("No model is set up yet. Pick a service below to start.",
-            "还没有可用的模型。在下面选择一个服务开始。")));
+          hero.append(el("div", "what", tr("No model is set up yet. Pick a service below to start.")));
         }
         nodes.push(hero);
         if (modelsView.adding) nodes.push(...adding());
         else {
-          const add = button(tr("Add connection", "添加连接"), () => { modelsView.adding = "pick"; draw(); }, "quiet-btn");
+          const add = button(tr("Add connection"), () => { modelsView.adding = "pick"; draw(); }, "quiet-btn");
           add.prepend(icon("plus"));
-          nodes.push(heading(tr("Your connections", "你的连接"), add));
+          nodes.push(heading(tr("Your connections"), add));
           for (const p of data.items) nodes.push(...row(p, p.id === data.active));
         }
         body.replaceChildren(...nodes);
@@ -1611,19 +1670,19 @@
         shown.title = modelOf(p);
         sub.append(shown, el("span", `state ${tone}`, said));
         what.append(sub);
-        line.append(mark(p), what);
+        line.append(connectionMark(p, data.presets), what);
         if (isDefault) {
           const badge = el("span", "svc-default");
-          badge.append(icon("check"), el("span", "", tr("Default", "默认")));
-          badge.title = tr("New conversations use this connection", "新会话使用这个连接");
+          badge.append(icon("check"), el("span", "", tr("Default")));
+          badge.title = tr("New conversations use this connection");
           line.append(badge);
         } else {
-          const use = button(tr("Make default", "设为默认"), async () => {
+          const use = button(tr("Make default"), async () => {
             await post("connection", { id: p.id, operation: "activate" });
             await loadOverview();
             data = await request("connections");
             if (active(body)) draw();
-            toast(tr(`New conversations will use ${p.name}`, `新会话将使用 ${p.name}`));
+            toast(tr("New conversations will use $1", p.name));
           });
           use.classList.add("reveal");
           line.append(use);
@@ -1643,9 +1702,9 @@
         });
         if (!open) return [line];
         line.classList.add("open");
-        return [line, ...details(p, isDefault)];
+        return [line, ...details(p, isDefault, line)];
       };
-      const details = (p, isDefault) => {
+      const details = (p, isDefault, line) => {
         const rows = [];
         const sub = (title, detail, ...controls) => { const c = card(title, detail, ...controls);
           c.classList.add("conn-sub"); return c; };
@@ -1654,74 +1713,68 @@
           if (p.credential?.cliproxy) {
             const source = p.credential.source;
             const detail = source === "client-key" ? "~/.config/cliproxyapi/client-key"
-              : source === "environment" ? "CLIPROXY_API_KEY" : source === "saved" ? tr("Saved key", "已保存密钥")
-                : tr("Check ~/.config/cliproxyapi/client-key or CLIPROXY_API_KEY.",
-                  "请检查 ~/.config/cliproxyapi/client-key 或 CLIPROXY_API_KEY。");
-            return sub(tr("CLIProxy client key", "CLIProxy 客户端密钥"), detail);
+              : source === "environment" ? "CLIPROXY_API_KEY" : source === "saved" ? tr("Saved key")
+                : tr("Check ~/.config/cliproxyapi/client-key or CLIPROXY_API_KEY.");
+            return sub(tr("CLIProxy client key"), detail);
           }
-          if (p.config.auth === "none") return sub(tr("Key", "密钥"), tr("Not needed for this service.", "这个服务不需要密钥。"));
+          if (p.config.auth === "none") return sub(tr("Key"), tr("Not needed for this service."));
           if (p.config.provider === "copilot") {
             return sub("GitHub Copilot", p.credential?.ready
-              ? tr("Signed in with your Copilot subscription.", "已用你的 Copilot 订阅登录。")
-              : tr("Requires the optional official SDK; uses your Copilot subscription.",
-                "需要安装可选的官方 SDK；使用你的 Copilot 订阅。"),
-            button(tr("Sign in with GitHub", "使用 GitHub 登录"), () => signIn(() => request("connections")
+              ? tr("Signed in with your Copilot subscription.")
+              : tr("Requires the optional official SDK; uses your Copilot subscription."),
+            button(tr("Sign in with GitHub"), () => signIn(() => request("connections")
               .then((d) => { data = d; if (active(body)) draw(); }), "copilot"), "ink"));
           }
           if (oauthServices.includes(p.config.auth)) {
             const service = p.config.auth, label = serviceOf(p).name;
             const refresh = async () => { data = await request("connections"); if (active(body)) draw(); };
-            if (!p.credential?.ready) return sub(label, tr("Sign in to use this connection.", "登录后使用此连接。"),
-              button(tr("Sign in", "登录"), () => signIn(refresh, service), "ink"));
-            if (service === "claude-code") return sub(label, tr("Linked to Claude Code.", "已连接 Claude Code。"),
-              button(tr("Disconnect", "断开连接"), async () => {
-                if (!await danger(tr("Disconnect Claude Code?", "断开 Claude Code？"),
-                  tr("Claude Code stays signed in. Freehand will stop using it.", "Claude Code 仍会保持登录，Freehand 将不再使用它。"),
-                  tr("Disconnect", "断开连接"))) return;
+            if (!p.credential?.ready) return sub(label, tr("Sign in to use this connection."),
+              button(tr("Sign in"), () => signIn(refresh, service), "ink"));
+            if (service === "claude-code") return sub(label, tr("Linked to Claude Code."),
+              button(tr("Disconnect"), async () => {
+                if (!await danger(tr("Disconnect Claude Code?"),
+                  tr("Claude Code stays signed in. Freehand will stop using it."),
+                  tr("Disconnect"))) return;
                 await api("/api/logout", { service });
                 await refresh();
               }, "quiet-btn"));
-            return sub(label, tr("Signed in", "已登录"), button(tr("Sign out", "退出登录"), async () => {
-              if (!await danger(tr(`Sign out of ${label}?`, `退出 ${label}？`),
-                tr("Removes the local sign-in for all connections using this account.", "删除此账户的本地登录。"),
-                tr("Sign out", "退出登录"))) return;
+            return sub(label, tr("Signed in"), button(tr("Sign out"), async () => {
+              if (!await danger(tr("Sign out of $1?", label),
+                tr("Removes the local sign-in for all connections using this account."),
+                tr("Sign out"))) return;
               await api("/api/logout", { service });
               await refresh();
             }, "quiet-btn"));
           }
           if (signs(p)) {
-            if (p.credential?.ready) return sub(tr("ChatGPT", "ChatGPT"), tr("Signed in with your ChatGPT plan.",
-              "已用你的 ChatGPT 订阅登录。"));
-            return sub(tr("ChatGPT", "ChatGPT"), tr("Sign in with your ChatGPT plan to use it.",
-              "用你的 ChatGPT 订阅登录后即可使用。"), button(tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
+            if (p.credential?.ready) return sub(tr("ChatGPT"), tr("Signed in with your ChatGPT plan."));
+            return sub(tr("ChatGPT"), tr("Sign in with your ChatGPT plan to use it."),
+              button(tr("Sign in with ChatGPT"),
               () => signIn(() => request("connections").then((d) => { data = d; if (active(body)) draw(); })), "ink"));
           }
           if (externalSignIns.includes(p.config.auth)) return sub(p.credential?.label || p.config.auth,
             p.credential?.problem || (p.config.auth === "command"
-              ? tr("Your command prints the key when a request needs one. Change it in config.json.",
-                "请求需要密钥时由你的命令输出。可在 config.json 中修改。")
-              : tr("Requests are signed with the account on this computer.", "请求使用本机上的账户签名。")));
+              ? tr("Your command prints the key when a request needs one. Change it in config.json.")
+              : tr("Requests are signed with the account on this computer.")));
           // Vertex AI: Google's own tools keep the sign-in; there is no key to paste here
-          if (p.config.auth === "google") return sub(tr("Google Cloud sign-in", "Google Cloud 登录"),
-            p.credential?.ready ? tr("Found on this computer.", "已在本机找到。")
-              : tr("Run `gcloud auth application-default login`, and install freehand-ai[vertex].",
-                "请运行 `gcloud auth application-default login`，并安装 freehand-ai[vertex]。"));
-          const box = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
+          if (p.config.auth === "google") return sub(tr("Google Cloud sign-in"),
+            p.credential?.ready ? tr("Found on this computer.")
+              : tr("Run `gcloud auth application-default login`, and install freehand-ai[vertex]."));
+          const box = textBox("", "password", tr("Paste your API key"));
           box.autocomplete = "new-password";
           box.setAttribute("aria-label", "API key");
-          const keep = button(tr("Save key", "保存密钥"), async () => {
+          const keep = button(tr("Save key"), async () => {
             if (!box.value.trim()) { box.focus(); return; }
             await save(p, {}, box.value.trim());
-            toast(tr("Key saved", "密钥已保存"));
+            toast(tr("Key saved"));
           }, "ink");
-          const where = { environment: tr("From your environment.", "来自环境变量。"),
-            saved: tr("Saved on this computer.", "已保存在本机。") }[p.credential?.source];
+          const where = { environment: tr("From your environment."),
+            saved: tr("Saved on this computer.") }[p.credential?.source];
           if (where && !modelsView.replacing) {
-            const change = button(tr("Replace", "更换"), () => { modelsView.replacing = true; draw(); });
-            return sub(tr("API key", "API 密钥"), where, change);
+            const change = button(tr("Replace"), () => { modelsView.replacing = true; draw(); });
+            return sub(tr("API key"), where, change);
           }
-          const r = sub(tr("API key", "API 密钥"), where || tr("Paste the key from your account with this service.",
-            "粘贴你在这个服务上的账户密钥。"), box, keep);
+          const r = sub(tr("API key"), where || tr("Paste the key from your account with this service."), box, keep);
           r.classList.add("key-entry");
           box.addEventListener("keydown", (event) => { if (event.key === "Enter") keep.click(); });
           if (!where) setTimeout(() => box.isConnected && box.focus());
@@ -1735,22 +1788,22 @@
         const currentModel = p.config.model || "";
         let listed = connectionChecks.get(p.id)?.models;
         const picker = select([], "");
-        picker.setAttribute("aria-label", tr("Model", "模型"));
+        picker.setAttribute("aria-label", tr("Model"));
         const fillPicker = () => {
           const names = [...new Set([currentModel, ...(p.models || listed || [])].filter(Boolean))];
           picker.replaceChildren();
           const option = (value, label) => { const o = el("option", "", label); o.value = value; o.title = value;
             picker.append(o); };
           const fallback = p.default_model ? nameOf(p.default_model) : "";
-          option("", fallback ? tr(`Service default (${fallback})`, `服务默认（${fallback}）`)
-            : tr("Service default", "服务默认"));
+          option("", fallback ? tr("Service default ($1)", fallback)
+            : tr("Service default"));
           names.forEach((n) => option(n, nameOf(n)));
-          option("\u0000other", tr("Other model…", "其他模型…"));
+          option("\u0000other", tr("Other model…"));
           picker.value = currentModel;
         };
         fillPicker();
-        const custom = textBox(currentModel, "text", tr("Model ID", "模型 ID"));
-        custom.setAttribute("aria-label", tr("Model ID", "模型 ID"));
+        const custom = textBox(currentModel, "text", tr("Model ID"));
+        custom.setAttribute("aria-label", tr("Model ID"));
         custom.hidden = true;
         const choose = async (model) => {
           await save(p, { model });
@@ -1761,9 +1814,9 @@
             if (!view.session) { view.models = null; drawModel(); }
             data = await request("connections");
             if (active(body)) draw();
-            toast(tr(`New conversations will use ${modelLabel(model)}; another can be chosen here`,
-              `新会话将使用 ${modelLabel(model)}，可在这里更换`));
-          } else toast(tr("Model saved", "模型已保存"));
+            toast(tr("New conversations will use $1; another can be chosen here",
+              modelLabel(model)));
+          } else toast(tr("Model saved"));
         };
         picker.addEventListener("change", guard(async () => {
           if (picker.value === "\u0000other") { custom.hidden = false; custom.focus(); return; }
@@ -1773,7 +1826,7 @@
           if (custom.value.trim() === currentModel) return;
           await choose(custom.value.trim() || null);
         }));
-        const modelCard = sub(tr("Model", "模型"), "", picker, custom);
+        const modelCard = sub(tr("Model"), "", picker, custom);
         const modelDetail = el("span");
         modelCard.querySelector(".what").append(modelDetail);
         rows.push(modelCard);
@@ -1784,16 +1837,16 @@
         // asked). A change applies as it is made; there is no draft to save.
         const modelStatus = el("span", "model-list-status");
         modelStatus.setAttribute("role", "status");
-        const modelMode = seg([["all", tr("All from the service", "服务提供的全部")],
-          ["chosen", tr("Only chosen", "只显示选中的")]], "all", (v) => guard(() => setMode(v))());
+        const modelMode = seg([["all", tr("All from the service")],
+          ["chosen", tr("Only chosen")]], "all", (v) => guard(() => setMode(v))());
         modelMode.classList.add("model-list-mode");
         modelMode.setAttribute("role", "group");
-        modelMode.setAttribute("aria-label", tr("Models in the picker", "选择器里的模型"));
-        const modelsCard = sub(tr("Models in the picker", "选择器里的模型"), "", modelMode);
+        modelMode.setAttribute("aria-label", tr("Models in the picker"));
+        const modelsCard = sub(tr("Models in the picker"), "", modelMode);
         modelsCard.classList.add("model-list-card");
         modelsCard.querySelector(".what").append(modelStatus);
-        const modelFilter = textBox("", "search", tr("Search or add a model ID", "搜索或添加模型 ID"));
-        modelFilter.setAttribute("aria-label", tr("Search or add a model ID", "搜索或添加模型 ID"));
+        const modelFilter = textBox("", "search", tr("Search or add a model ID"));
+        modelFilter.setAttribute("aria-label", tr("Search or add a model ID"));
         const checklist = el("div", "model-list");
         const modelListDraft = () => {
           let draft = modelListDrafts.get(p.id);
@@ -1813,11 +1866,11 @@
           return [...new Set([...(currentModel ? [currentModel] : []), ...draft.order])];
         };
         const limitReason = (names) => (names.length > 1000
-          ? tr("At most 1000 models can be chosen.", "最多可选 1000 个模型。")
+          ? tr("At most 1000 models can be chosen.")
           : names.some((name) => name.length > 1000)
-            ? tr("Each model ID is at most 1000 characters.", "每个模型 ID 最多 1000 个字符。")
+            ? tr("Each model ID is at most 1000 characters.")
             : JSON.stringify(names).length > 100000
-              ? tr("The list is too large to save.", "列表过大，无法保存。") : "");
+              ? tr("The list is too large to save.") : "");
         const saveModels = async (names) => {
           const reason = limitReason(names);
           if (reason) { toast(reason); drawModelsList(); return; }
@@ -1878,15 +1931,12 @@
           modelTools.hidden = checklist.hidden = mode === "all";
           modelStatus.textContent = mode === "all"
             ? (listed?.length
-              ? tr(`Everything the service offers (${listed.length} right now), asked each time the picker opens.`,
-                `服务提供的全部模型（目前 ${listed.length} 个），每次打开选择器时询问。`)
-              : tr("Everything the service offers, asked each time the picker opens.",
-                "服务提供的全部模型，每次打开选择器时询问。"))
+              ? tr("Everything the service offers ($1 right now), asked each time the picker opens.", listed.length)
+              : tr("Everything the service offers, asked each time the picker opens."))
             : chosen.size
-              ? tr(`Only the ${chosen.size} turned on below. The service is not asked.`,
-                `只有下面打开的 ${chosen.size} 个，不再询问服务。`)
-              : tr("Turn on the models to list. Until then the picker shows everything the service offers.",
-                "打开要列出的模型。在此之前选择器仍显示服务提供的全部模型。");
+              ? tr("Only the $1 turned on below. The service is not asked.",
+                chosen.size)
+              : tr("Turn on the models to list. Until then the picker shows everything the service offers.");
           if (mode === "all") { checklist.replaceChildren(); return; }
           const all = candidateNames();
           const query = modelFilter.value.trim();
@@ -1901,21 +1951,21 @@
             row.dataset.name = name;
             const inUse = name === currentModel;
             row.append(el("span", "model-row-name", name));
-            if (inUse) row.append(el("span", "model-row-mark", tr("in use", "使用中")));
+            if (inUse) row.append(el("span", "model-row-mark", tr("in use")));
             // worth a word only against a list the service did give
             if (listed?.length && !discovered.has(name)) {
-              row.append(el("span", "model-row-mark", tr("not listed by the service", "服务未列出")));
+              row.append(el("span", "model-row-mark", tr("not listed by the service")));
             }
             const sw = toggle(inUse || chosen.has(name), (on) => guard(() => setChosen(name, on))(), name);
             sw.disabled = inUse;             // the composer shows the in-use model only when the list has it
-            if (inUse) sw.title = tr("The model in use is always listed", "正在使用的模型始终会列出");
+            if (inUse) sw.title = tr("The model in use is always listed");
             row.append(sw);
             checklist.append(row);
           }
           if (query && !all.includes(query)) {
             const add = el("button", "model-row model-row-add");
             add.type = "button";
-            add.append(icon("plus"), el("span", "model-row-name", tr(`Add “${query}”`, `添加“${query}”`)));
+            add.append(icon("plus"), el("span", "model-row-name", tr("Add “$1”", query)));
             add.addEventListener("click", () => guard(addTyped)());
             checklist.append(add);
           }
@@ -1944,11 +1994,11 @@
           if ([...picker.options].some((o) => o.value === selected)) picker.value = selected;
           const offered = p.models?.length ? p.models : listed;
           const detail = modelsView.pendingDefault === p.id && !offered?.length
-            ? tr("Choose a model to start using this connection.", "选择一个模型后即可开始使用这个连接。")
-            : check?.pending ? tr("Loading the models this service offers…", "正在读取这个服务提供的模型…")
+            ? tr("Choose a model to start using this connection.")
+            : check?.pending ? tr("Loading the models this service offers…")
               : !offered?.length
-                ? tr("Choose Other model to type a model ID.", "可选“其他模型…”手动填写模型 ID。")
-                : tr("Pick one, or choose Other model to type one.", "选择一个，或选“其他模型…”手动填写。");
+                ? tr("Choose Other model to type a model ID.")
+                : tr("Pick one, or choose Other model to type one.");
           modelDetail.textContent = detail;
           if (offered?.length && modelsView.pendingDefault === p.id && !p.config.model && selected !== "\u0000other") {
             guard(() => choose(offered[0]))();
@@ -1961,25 +2011,26 @@
         rows.push(modelsCard);
         if (p.credential?.ready && !connectionChecks.has(p.id)) checkConnection(p.id, sid);
         // effort in three steps, with the model's own default first
-        const efforts = [["", tr("Default", "默认")], ["low", tr("Low", "低")], ["medium", tr("Medium", "中")],
-          ["high", tr("High", "高")]];
+        const efforts = [["", tr("Default")], ["low", tr("Low")], ["medium", tr("Medium")],
+          ["high", tr("High")]];
         const effortNow = p.config.reasoning_effort || "";
         if (effortNow && !efforts.some(([v]) => v === effortNow)) efforts.push([effortNow, effortNow]);
-        rows.push(sub(tr("Thinking", "思考强度"), tr("How hard the model thinks before it answers.",
-          "模型回答前思考的深度。"), seg(efforts, effortNow, guard(async (v) => {
+        rows.push(sub(tr("Thinking"), tr("How hard the model thinks before it answers."),
+          seg(efforts, effortNow, guard(async (v) => {
           await save(p, { reasoning_effort: v || null });
-          toast(tr("Saved", "已保存"));
+          toast(tr("Saved"));
         }))));
+        rows.push(iconSettings(p, line, sub));
         const more = el("div", "card conn-sub conn-links");
-        const advanced = button(tr("Advanced settings", "高级设置"), () => {
+        const advanced = button(tr("Advanced settings"), () => {
           modelsView.advanced = p.id; panels.models(body, sid, options);
         }, "quiet-btn");
         more.append(advanced);
         if (!isDefault) {
-          more.append(button(tr("Delete connection", "删除连接"), async () => {
-            if (!await danger(tr("Delete connection?", "删除连接？"), tr(
-              "Only this saved connection is removed. Existing conversations and saved keys are kept.",
-              "仅删除此连接配置；已有会话和已保存的密钥会保留。"), tr("Delete connection", "删除连接"))) return;
+          more.append(button(tr("Delete connection"), async () => {
+            if (!await danger(tr("Delete connection?"), tr(
+              "Only this saved connection is removed. Existing conversations and saved keys are kept."),
+                tr("Delete connection"))) return;
             await post("connection", { operation: "delete", id: p.id, confirm: true });
             data = await request("connections");
             if (active(body)) draw();
@@ -1991,32 +2042,32 @@
       // adding a connection: the service first, then how to reach it
       const adding = () => {
         const nodes = [];
-        const cancel = data.items.length ? button(tr("Cancel", "取消"), () => { modelsView.adding = null; draw(); },
+        const cancel = data.items.length ? button(tr("Cancel"), () => { modelsView.adding = null; draw(); },
           "quiet-btn") : null;
         if (modelsView.adding === "pick") {
-          nodes.push(heading(tr("Add a connection", "添加连接"), ...(cancel ? [cancel] : [])),
-            text(tr("Choose the service you have an account with.", "选择你有账户的服务。")));
+          nodes.push(heading(tr("Add a connection"), ...(cancel ? [cancel] : [])),
+            text(tr("Choose the service you have an account with.")));
           const grid = el("div", "service-grid");
           for (const preset of ordered) {
             const tile = el("button", "service-tile");
             tile.type = "button";
             tile.dataset.service = preset.id;
-            const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
-              : preset.id === "codex" ? tr("OpenAI subscription, no key", "OpenAI 订阅，无需密钥")
-              : preset.id === "opencode" ? tr("OpenCode Go subscription, no key", "OpenCode Go 订阅，无需密钥")
-              : preset.id === "claude-code" ? tr("Use the installed Claude Code CLI", "使用本机的 Claude Code 命令行工具")
-              : preset.id === "claude" ? tr("Anthropic subscription, no key", "Anthropic 订阅，无需密钥")
-              : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
-              : preset.id === "cliproxy" ? tr("Local model pool", "本机模型池")
-              : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
-                : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
-                  : preset.config.auth === "google" ? tr("Google Cloud sign-in, no key", "Google Cloud 登录，无需密钥")
-                    : tr("API key", "API 密钥");
+            const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK")
+              : preset.id === "codex" ? tr("OpenAI subscription, no key")
+              : preset.id === "opencode" ? tr("OpenCode Go subscription, no key")
+              : preset.id === "claude-code" ? tr("Use the installed Claude Code CLI")
+              : preset.id === "claude" ? tr("Anthropic subscription, no key")
+              : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key")
+              : preset.id === "cliproxy" ? tr("Local model pool")
+              : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer")
+                : preset.id === "custom" ? tr("Any compatible endpoint")
+                  : preset.config.auth === "google" ? tr("Google Cloud sign-in, no key")
+                    : tr("API key");
             const words = el("span", "words");
             words.append(el("b", "", preset.id === "chatgpt" ? "ChatGPT" : preset.name.replace(/ \(local\)$/, "")),
               el("span", "", hint));
-            tile.append(preset.id === "custom" ? brandTile([], preset.name.slice(0, 1))
-              : serviceTile(preset.id, preset.name.slice(0, 1)), words);
+            tile.append(preset.id === "custom" ? brandTile([], preset.name)
+              : serviceTile(preset.id, preset.name), words);
             tile.addEventListener("click", () => { modelsView.adding = preset.id; draw(); });
             grid.append(tile);
           }
@@ -2024,25 +2075,24 @@
           return nodes;
         }
         const preset = data.presets.find((p) => p.id === modelsView.adding);
-        const back = button(tr("Other services", "选择其他服务"), () => { modelsView.adding = "pick"; draw(); },
+        const back = button(tr("Other services"), () => { modelsView.adding = "pick"; draw(); },
           "quiet-btn back-link");
         back.prepend(icon("back"));
         const name = preset.id === "chatgpt" ? "ChatGPT" : preset.id === "custom" ? "" : preset.name;
-        nodes.push(back, heading(tr(`Connect ${name || "a compatible service"}`,
-          `连接 ${name || "兼容服务"}`), ...(cancel ? [cancel] : [])));
+        nodes.push(back, heading(name ? tr("Connect $1", name)
+          : tr("Connect a compatible service"), ...(cancel ? [cancel] : [])));
         const rows = [];
         const config = { ...preset.config };
         const fieldsOf = {};
         let keyHeader = "api_key";
-        const named = textBox(name, "text", tr("e.g. Work gateway", "例如：工作网关"));
-        named.setAttribute("aria-label", tr("Name", "名称"));
+        const named = textBox(name, "text", tr("e.g. Work gateway"));
+        named.setAttribute("aria-label", tr("Name"));
         if (preset.id === "custom") {
-          rows.push(card(tr("Name", "名称"), tr("How it is listed here.", "在列表中显示的名称。"), named));
+          rows.push(card(tr("Name"), tr("How it is listed here."), named));
           fieldsOf.api_base = textBox("", "url", "https://…/v1");
-          fieldsOf.api_base.setAttribute("aria-label", tr("Address", "地址"));
-          rows.push(card(tr("Address", "地址"), tr("The service's API address, usually ending in /v1.",
-            "服务的 API 地址，通常以 /v1 结尾。"), fieldsOf.api_base));
-          const speaks = seg([["openai-chat", tr("OpenAI compatible", "OpenAI 兼容")], ["anthropic", "Anthropic"]],
+          fieldsOf.api_base.setAttribute("aria-label", tr("Address"));
+          rows.push(card(tr("Address"), tr("The service's API address, usually ending in /v1."), fieldsOf.api_base));
+          const speaks = seg([["openai-chat", tr("OpenAI compatible")], ["anthropic", "Anthropic"]],
             config.provider, (v) => {
               config.provider = v;
               sent.hidden = v !== "anthropic";
@@ -2052,82 +2102,77 @@
           // the Anthropic API has a key header of its own, which some gateways do not read
           const header = select([["api_key", "x-api-key"], ["bearer", "Authorization: Bearer"]], "api_key",
             (v) => { keyHeader = v; });
-          header.setAttribute("aria-label", tr("Key header", "密钥请求头"));
-          const sent = card(tr("Key header", "密钥请求头"), tr("How the service expects the key.",
-            "服务接收密钥的方式。"), header);
+          header.setAttribute("aria-label", tr("Key header"));
+          const sent = card(tr("Key header"), tr("How the service expects the key."), header);
           sent.hidden = config.provider !== "anthropic";
-          rows.push(card(tr("Speaks", "接口类型"), "", speaks), sent);
+          rows.push(card(tr("Speaks"), "", speaks), sent);
         } else if (config.auth === "none") {
           fieldsOf.api_base = textBox(config.api_base || "", "url", "http://localhost…");
-          fieldsOf.api_base.setAttribute("aria-label", tr("Address", "地址"));
-          rows.push(card(tr("Address", "地址"), tr("Where it runs on this computer.", "它在本机运行的地址。"),
+          fieldsOf.api_base.setAttribute("aria-label", tr("Address"));
+          rows.push(card(tr("Address"), tr("Where it runs on this computer."),
             fieldsOf.api_base));
         }
         // what a service's address leaves open (Amazon Bedrock's region, an Azure resource), and the name Azure
         // calls a model by: asked here and filled in when the connection is added
-        const placeNames = { region: [tr("Region", "区域"), tr("Where your account's models are enabled, like us-east-1.",
-          "账户中模型已启用的区域，例如 us-east-1。")], resource: [tr("Resource", "资源名"),
-          tr("Your resource's name, as it appears in its endpoint address.", "资源名称，即端点地址中的那一段。")],
-          project: [tr("Project", "项目"), tr("Your Google Cloud project's ID, as `gcloud config get project` shows it.",
-            "Google Cloud 项目 ID，即 `gcloud config get project` 显示的值。")] };
+        const placeNames = { region: [tr("Region"),
+          tr("Where your account's models are enabled, like us-east-1.")], resource: [tr("Resource"),
+          tr("Your resource's name, as it appears in its endpoint address.")],
+          project: [tr("Project"), tr("Your Google Cloud project's ID, as `gcloud config get project` shows it.")] };
         const places = Object.entries(preset.places || {}).map(([place, spec]) => {
           const [title, hint] = placeNames[place] || [place, ""];
           const box = textBox(spec.value || "", "text", { region: "us-east-1", project: "my-project" }[place]
             || "my-resource");
           box.setAttribute("aria-label", title);
           rows.push(card(title, hint, box));
-          return { place, spec, title, box };
+          return { place, spec, box };
         });
         const deployment = preset.deployment ? textBox(config.model || "", "text", config.model || "") : null;
         if (deployment) {
-          deployment.setAttribute("aria-label", tr("Deployment", "部署名"));
-          rows.push(card(tr("Deployment", "部署名"), tr("The name the model was given when it was deployed.",
-            "部署模型时为它起的名称。"), deployment));
+          deployment.setAttribute("aria-label", tr("Deployment"));
+          rows.push(card(tr("Deployment"), tr("The name the model was given when it was deployed."), deployment));
         }
-        const key = textBox("", "password", tr("Paste your API key", "粘贴 API 密钥"));
+        const key = textBox("", "password", tr("Paste your API key"));
         key.autocomplete = "new-password";
         key.setAttribute("aria-label", "API key");
         if (preset.id === "cliproxy") {
-          rows.push(card(tr("Local model pool", "本机模型池"), config.gateway.api_base),
-            card(tr("CLIProxy client key", "CLIProxy 客户端密钥"), tr(
-              "Uses ~/.config/cliproxyapi/client-key or CLIPROXY_API_KEY. Checks the model list before saving.",
-              "使用 ~/.config/cliproxyapi/client-key 或 CLIPROXY_API_KEY，保存前会检查模型列表。")));
+          rows.push(card(tr("Local model pool"), config.gateway.api_base),
+            card(tr("CLIProxy client key"), tr("Uses ~/.config/cliproxyapi/client-key or CLIPROXY_API_KEY. Checks "
+              + "the model list before saving.")));
         } else if (config.auth === "api_key") {
           const known = data.items.find((p) => p.config.api_key_env && p.config.api_key_env === config.api_key_env
             && p.credential?.ready);
-          const keyCard = card(tr("API key", "API 密钥"), known ? tr("Already on this computer; leave empty to use it.",
-            "本机已有这个服务的密钥，留空即可使用。") : tr(`From your ${name || "service"} account.`,
-            `在你的 ${name || "服务"} 账户中获取。`), key);
+          const keyCard = card(tr("API key"), known ? tr("Already on this computer; leave empty to use it.") : name
+            ? tr("From your $1 account.", name) : tr("From your service account."), key);
           if (preset.sign_in) {
             // the cloud's own account instead of a key: nothing is pasted or saved here
             const aws = preset.sign_in.auth === "aws";
-            const title = aws ? tr("AWS sign-in", "AWS 登录") : tr("Microsoft Entra sign-in", "Microsoft Entra 登录");
-            const source = textBox("", "text", aws ? "default" : tr("The Azure CLI's", "Azure CLI 的默认租户"));
-            const asks = aws ? tr("AWS profile", "AWS 配置文件") : tr("Tenant ID", "租户 ID");
+            const title = aws ? tr("AWS sign-in") : tr("Microsoft Entra sign-in");
+            const source = textBox("", "text", aws ? "default" : tr("The Azure CLI's"));
+            const asks = aws ? tr("AWS profile") : tr("Tenant ID");
             source.setAttribute("aria-label", asks);
             const sourceCard = card(asks, preset.sign_in.problem || (aws
-              ? tr("Optional. SSO, roles and access keys all work.", "可选。支持 SSO、角色和访问密钥。")
-              : tr("Optional. Uses the account of `az login`.", "可选。使用 `az login` 的账户。")), source);
+              ? tr("Optional. SSO, roles and access keys all work.")
+              : tr("Optional. Uses the account of `az login`.")), source);
             const choose = (mode) => {
               config.auth = mode;
               keyCard.hidden = mode !== "api_key";
               sourceCard.hidden = mode === "api_key";
               if (mode !== "api_key") key.value = "";
             };
-            const method = select([["api_key", tr("API key", "API 密钥")], [preset.sign_in.auth, title]], "api_key", choose);
-            method.setAttribute("aria-label", tr("Sign requests with", "请求签名方式"));
+            const method = select([["api_key", tr("API key")], [preset.sign_in.auth, title]], "api_key", choose);
+            method.setAttribute("aria-label", tr("Sign requests with"));
             fieldsOf.auth_source = source;
-            rows.push(card(tr("Sign requests with", "请求签名方式"), "", method), sourceCard);
+            rows.push(card(tr("Sign requests with"), "", method), sourceCard);
             choose("api_key");
           }
           rows.push(keyCard);
         }
         // Vertex AI: no key; requests are signed with the Google Cloud sign-in Google's own tools keep
-        if (config.auth === "google") rows.push(card(tr("Google Cloud sign-in", "Google Cloud 登录"),
-          preset.signin || tr("Found on this computer; requests are signed with it.", "已在本机找到，请求将用它签名。")));
+        if (config.auth === "google") rows.push(card(tr("Google Cloud sign-in"),
+          preset.signin || tr("Found on this computer; requests are signed with it.")));
         let asDefault = true;
-        rows.push(card(tr("Use for new conversations", "用于新会话"), "", toggle(true, (on) => { asDefault = on; },
-          tr("Use for new conversations", "用于新会话"))));
+        rows.push(card(tr("Use for new conversations"), "", toggle(true, (on) => { asDefault = on; },
+          tr("Use for new conversations"))));
         nodes.push(...rows);
         const unique = (n) => {
           const taken = new Set(data.items.map((p) => p.name));
@@ -2139,20 +2184,18 @@
           if (config.auth === "api_key") delete config.auth_source;
           if (places.length) {
             let address = preset.address;
-            for (const { place, spec, title, box } of places) {
+            for (const { place, spec, box } of places) {
               const value = box.value.trim();
-              if (!new RegExp(`^(?:${spec.pattern})$`).test(value)) throw new Error(tr(`Enter ${spec.what}.`,
-                `请填写有效的${title}。`));
+              if (!new RegExp(`^(?:${spec.pattern})$`).test(value)) throw new Error(tr(`Enter ${spec.what}.`));
               address = address.replace(`{${place}}`, value);
             }
             config.api_base = address;
           }
           if (deployment) {
-            if (!deployment.value.trim()) throw new Error(tr("Enter the deployment's name.", "请填写部署名。"));
+            if (!deployment.value.trim()) throw new Error(tr("Enter the deployment's name."));
             config.model = deployment.value.trim();
           }
-          if (preset.id === "custom" && !config.api_base) throw new Error(tr("Enter the service's address.",
-            "请填写服务地址。"));
+          if (preset.id === "custom" && !config.api_base) throw new Error(tr("Enter the service's address."));
           if (preset.id === "custom") config.auth = !key.value.trim() ? "none"
             : config.provider === "anthropic" ? keyHeader : "api_key";
           // a connection to this service that never worked (a new install's own) is finished, not doubled
@@ -2173,28 +2216,26 @@
           modelsView.adding = null;
           modelsView.open = result?.id || null;
           if (active(body)) draw();
-          toast(tr("Connection added", "连接已添加"));
+          toast(tr("Connection added"));
         };
         if (preset.id === "copilot") {
           const ready = data.items.some((p) => p.config.provider === "copilot" && p.credential?.ready);
-          nodes.push(actions(tr("Authorize with a GitHub device code. Requires freehand-ai[copilot].",
-            "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
-          button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
+          nodes.push(actions(tr("Authorize with a GitHub device code. Requires freehand-ai[copilot]."),
+          button(ready ? tr("Add") : tr("Sign in with GitHub"),
             () => ready ? create() : signIn(create, "copilot"), "ink")));
         } else if (oauthServices.includes(preset.id)) {
           const hint = preset.id === "claude-code"
-            ? tr("Uses Claude Code on this computer for sign-in and requests. It opens a browser if needed.",
-              "使用本机的 Claude Code 登录和发送请求。需要时会打开浏览器。")
-            : tr("Your browser will open for sign-in. No API key needed.", "在浏览器中登录，无需密钥。");
+            ? tr("Uses Claude Code on this computer for sign-in and requests. It opens a browser if needed.")
+            : tr("Your browser will open for sign-in. No API key needed.");
           nodes.push(actions(hint,
-            button(preset.ready ? tr("Add", "添加") : tr("Sign in", "登录"),
+            button(preset.ready ? tr("Add") : tr("Sign in"),
               () => preset.ready ? create() : signIn(create, preset.id), "ink")));
         } else if (preset.id === "chatgpt") {
           const ready = data.items.some((p) => serviceOf(p)?.id === "chatgpt" && p.credential?.ready);
-          nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
-            button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
+          nodes.push(actions(tr("Opens ChatGPT in your browser to sign in."),
+            button(ready ? tr("Add") : tr("Sign in with ChatGPT"),
               () => ready ? create() : signIn(create), "ink")));
-        } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
+        } else nodes.push(actions("", button(tr("Add connection"), create, "ink")));
         return nodes;
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
@@ -2213,23 +2254,20 @@
         if (signin?.consent) {
           // Copilot's runtime runs with its keychain off: the person agrees to a credential file before any device
           // code is issued, instead of authorizing on GitHub and being refused afterwards.
-          const ask = el("div", "card signin-consent", tr("Freehand runs the official Copilot runtime with its "
-            + "system keychain turned off, so your GitHub sign-in is kept in a file under "
-            + `${signin.consent} instead of the keychain.`,
-            "Freehand 运行官方 Copilot 运行时时关闭了系统钥匙串，因此你的 GitHub 登录信息会保存在 "
-            + `${signin.consent} 下的文件中，而不是钥匙串里。`));
+          const ask = el("div", "card signin-consent",
+            tr("Freehand runs the official Copilot runtime with its system keychain turned off, so your "
+                + "GitHub sign-in is kept in a file under $1 instead of the keychain.", signin.consent));
           ask.setAttribute("role", "group");
-          ask.append(actions("", button(tr("Cancel", "取消"), () => ask.remove()),
-            button(tr("Continue", "继续"), () => { ask.remove(); return signIn(then, service, true); }, "ink")));
+          ask.append(actions("", button(tr("Cancel"), () => ask.remove()),
+            button(tr("Continue"), () => { ask.remove(); return signIn(then, service, true); }, "ink")));
           body.querySelector(".signin-consent")?.remove();
           body.prepend(ask);
           return;
         }
         let opened = false;
-        const notice = el("div", "card signin-notice", tr("Starting sign-in…", "正在启动登录…"));
-        if (service === "claude-code") notice.textContent = tr(
-          "Connecting to Claude Code. If a browser opens on this computer, finish signing in there.",
-          "正在连接 Claude Code。如果本机打开浏览器，请在其中完成登录。");
+        const notice = el("div", "card signin-notice", tr("Starting sign-in…"));
+        if (service === "claude-code") notice.textContent = tr("Connecting to Claude Code. If a browser opens on "
+          + "this computer, finish signing in there.");
         notice.setAttribute("role", "status");
         body.prepend(notice);
         try {
@@ -2238,21 +2276,21 @@
             if (signin?.url && !opened) {
               opened = true;
               window.open(signin.url, "_blank", "noopener");
-              const link = el("a", "", tr("Open sign-in page", "打开登录页面"));
+              const link = el("a", "", tr("Open sign-in page"));
               link.href = signin.url; link.target = "_blank"; link.rel = "noopener noreferrer";
               notice.replaceChildren(text(signin.code
-                ? tr(`Enter code ${signin.code} on GitHub.`, `在 GitHub 上输入设备码 ${signin.code}。`)
-                : tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
+                ? tr("Enter code $1 on GitHub.", signin.code)
+                : tr("Finish signing in in your browser.")), link);
             }
             if (signin?.done) { await then(); notice.remove(); return; }
             await new Promise((r) => setTimeout(r, 1500));
             const next = await api(withCwd("/api/settings")).catch(() => null);
             if (next?.signin?.service && next.signin.service !== service) {
-              throw new Error(tr("Another sign-in started.", "已开始另一次登录。"));
+              throw new Error(tr("Another sign-in started."));
             }
             if (next?.signin) signin = next.signin;
           }
-          if (active(body)) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
+          if (active(body)) throw new Error(tr("Sign-in timed out. Try again."));
         } catch (error) {
           if (active(body)) notice.replaceChildren(text(error.message, "wb-error"));
           notice.setAttribute("role", "alert");
@@ -2273,32 +2311,29 @@
         return card(title, detail, word ? unit(node, word) : node);
       };
       let network = values.unbounded_connection_retries ?? true;
-      const policy = field(tr("Shell environment policy", "Shell 环境策略"), values.shell_environment_policy
+      const policy = field(tr("Shell environment policy"), values.shell_environment_policy
         ? JSON.stringify(values.shell_environment_policy, null, 2) : "", "textarea");
-      policy.input.setAttribute("aria-label", tr("Shell environment policy", "Shell 环境策略"));
-      policy.wrap.querySelector("span").append(el("small", "", tr("Which variables commands see (JSON)",
-        "命令可以读取哪些环境变量（JSON）")));
-      const save = button(tr("Save", "保存"), async () => {
+      policy.input.setAttribute("aria-label", tr("Shell environment policy"));
+      policy.wrap.querySelector("span").append(el("small", "", tr("Which variables commands see (JSON)")));
+      const save = button(tr("Save"), async () => {
         const next = { unbounded_connection_retries: network };
         for (const [key, node] of Object.entries(nodes)) next[key] = node.value.trim() ? Number(node.value) : null;
         const typed = policy.input.value.trim();
         try { next.shell_environment_policy = typed ? JSON.parse(typed) : null; }
-        catch { throw new Error(tr("The shell environment policy must be JSON.", "Shell 环境策略必须是 JSON。")); }
+        catch { throw new Error(tr("The shell environment policy must be JSON.")); }
         await post("advanced", { values: next });
-        toast(tr("Saved for new conversations", "已保存，新会话生效"));
+        toast(tr("Saved for new conversations"));
       }, "ink");
-      body.replaceChildren(disclosure(tr("Commands and network", "命令与网络"),
-        number("bash_timeout_s", tr("Command timeout", "命令超时"), tr("How long one shell command may run",
-          "单条 shell 命令的最长运行时间"), "s"),
-        number("request_max_retries", tr("Request retries", "请求重试"), tr("When a request fails", "请求失败时")),
-        number("stream_max_retries", tr("Reconnects", "重连次数"), tr("When a reply's stream breaks", "回复流中断时")),
-        number("stream_idle_timeout_ms", tr("Silence before reconnecting", "重连前的静默时长"), "", "ms"),
-        number("retry_budget_s", tr("Retry wait budget", "累计重试等待上限"), tr("Optional; excludes request time",
-          "可选；不含请求本身的耗时"), "s"),
-        card(tr("Wait for the network", "等待网络恢复"), tr("Keep retrying while the connection is down",
-          "断网时持续重试"), toggle(network, (on) => { network = on; }, tr("Wait for the network", "等待网络恢复"))),
+      body.replaceChildren(disclosure(tr("Commands and network"),
+        number("bash_timeout_s", tr("Command timeout"), tr("How long one shell command may run"), "s"),
+        number("request_max_retries", tr("Request retries"), tr("When a request fails")),
+        number("stream_max_retries", tr("Reconnects"), tr("When a reply's stream breaks")),
+        number("stream_idle_timeout_ms", tr("Silence before reconnecting"), "", "ms"),
+        number("retry_budget_s", tr("Retry wait budget"), tr("Optional; excludes request time"), "s"),
+        card(tr("Wait for the network"), tr("Keep retrying while the connection is down"),
+          toggle(network, (on) => { network = on; }, tr("Wait for the network"))),
         policy.wrap,
-        actions(tr("New conversations use these.", "新会话使用这些设置。"), save)));
+        actions(tr("New conversations use these."), save)));
     },
     async connections(body, sid, options = {}) {
       let data = await request("connections");
@@ -2306,8 +2341,8 @@
       let selected = data.items.find((p) => p.id === options.connectionId)
         || data.items.find((p) => p.id === data.active);
       let dirty = false;
-      const discard = async () => !dirty || await confirmDialog(tr("Discard unsaved changes?", "放弃未保存的修改？"),
-        tr("The saved connection will not change.", "不会修改已保存的连接。"), tr("Discard changes", "放弃修改"));
+      const discard = async () => !dirty || await confirmDialog(tr("Discard unsaved changes?"),
+        tr("The saved connection will not change."), tr("Discard changes"));
       const reload = async (id) => {
         options.selected?.(id);
         if (options.saved) await options.saved();
@@ -2321,16 +2356,11 @@
       const status = (p) => {
         const source = p.credential?.source;
         const signs = subscriptions.includes(p.config.auth) || p.config.provider === "copilot";
-        const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
-          "client-key": tr("Local client key", "本机客户端密钥"),
-          "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
-        return [p.config.model || p.default_model || tr("Service default", "服务默认"),
-          said || (signs ? tr("Sign in below", "请在下方登录") : tr("Needs a key", "需要密钥")), !said];
-      };
-      // a connection's mark: its service's brand, or for a gateway or a custom endpoint the brand of its model
-      const brands = (p) => {
-        const preset = data.presets.find((x) => x.id === p.preset || x.name === p.name);
-        return [preset && serviceBrand(preset.id), p.config?.model || p.default_model];
+        const said = { environment: tr("Key from environment"), saved: tr("Key saved"),
+          "client-key": tr("Local client key"),
+          "sign-in": tr("Signed in"), none: tr("No key needed") }[source];
+        return [p.config.model || p.default_model || tr("Service default"),
+          said || (signs ? tr("Sign in below") : tr("Needs a key")), !said];
       };
       const redraw = async (profile) => {
         selected = profile; dirty = false;
@@ -2352,36 +2382,36 @@
           const isDefault = p.id && p.id === data.active, editing = p === profile || (p.id && p.id === profile.id);
           if (isDefault) row.classList.add("svc-current");
           if (editing) { row.classList.add("selected"); row.setAttribute("aria-current", "true"); }
-          const tile = brandTile(brands(p), ((p.name || "+").trim() || "+").slice(0, 1).toUpperCase());
+          const tile = connectionMark(p, data.presets);
           const what = el("div", "what");
           // a name the person gave is theirs: "Gateway" stays Gateway in Chinese too
-          what.append(el("b", p.name ? "raw" : "", p.name || tr("New connection", "新连接")));
+          what.append(el("b", p.name ? "raw" : "", p.name || tr("New connection")));
           if (p.id) {
             const [model, state, missing] = status(p);
             const line = el("span", "svc-line");
             line.append(el("span", "svc-detail mono", model), el("span", missing ? "state warn" : "state", state));
             what.append(line);
-          } else what.append(el("span", "", tr("Not saved yet", "尚未保存")));
+          } else what.append(el("span", "", tr("Not saved yet")));
           row.append(tile, what);
           if (isDefault) {
             const badge = el("span", "svc-default");
-            badge.append(icon("check"), el("span", "", tr("Default", "默认")));
-            badge.title = tr("New conversations use this connection", "新会话使用这个连接");
+            badge.append(icon("check"), el("span", "", tr("Default")));
+            badge.title = tr("New conversations use this connection");
             row.append(badge);
           } else if (p.id) {
-            const makeDefault = button(tr("Make default", "设为默认"), async () => {
-              if (dirty) throw new Error(tr("Save or cancel your changes first.", "请先保存或取消修改。"));
+            const makeDefault = button(tr("Make default"), async () => {
+              if (dirty) throw new Error(tr("Save or cancel your changes first."));
               await post("connection", { id: p.id, operation: "activate" });
               await loadOverview();
               await reload(p.id);
-              toast(tr(`New conversations will use ${p.name}`, `新会话将使用 ${p.name}`));
+              toast(tr("New conversations will use $1", p.name));
             });
             makeDefault.classList.add("reveal");
             row.append(makeDefault);
           }
           if (p.id && !editing) {
             row.tabIndex = 0;
-            row.title = tr("Edit this connection", "编辑这个连接");
+            row.title = tr("Edit this connection");
             row.addEventListener("click", guard(async (event) => {
               if (!event.target.closest("button")) await pick(p);
             }));
@@ -2395,7 +2425,7 @@
         };
         for (const p of data.items) list.append(rowOf(p));
         if (!profile.id) list.append(rowOf(profile));
-        const add = button(tr("Add connection", "添加连接"), async () => {
+        const add = button(tr("Add connection"), async () => {
           if (!await discard()) return;
           const preset = data.presets[0];
           await redraw({ name: "", config: { ...preset.config }, preset: preset.id });
@@ -2403,19 +2433,19 @@
         add.prepend(icon("plus"));
         add.disabled = !profile.id;
         const editor = el("div", "connection-editor");
-        const title = profile.id ? tr(`Edit ${profile.name}`, `编辑 ${profile.name}`)
-          : tr("New connection", "新连接");
-        body.replaceChildren(heading(tr("Connections", "连接"), add), list, heading(title), editor);
+        const title = profile.id ? tr("Edit $1", profile.name)
+          : tr("New connection");
+        body.replaceChildren(heading(tr("Connections"), add), list, heading(title), editor);
         const footer = [];
-        if (profile.id && profile.id !== data.active) footer.push(button(tr("Delete connection", "删除连接"),
+        if (profile.id && profile.id !== data.active) footer.push(button(tr("Delete connection"),
           async () => {
-            if (!await danger(tr("Delete connection?", "删除连接？"), tr(
-              "Only this saved connection is removed. Existing conversations and saved keys are kept.",
-              "仅删除此连接配置；已有会话和已保存的密钥会保留。"), tr("Delete connection", "删除连接"))) return;
+            if (!await danger(tr("Delete connection?"), tr(
+              "Only this saved connection is removed. Existing conversations and saved keys are kept."),
+                tr("Delete connection"))) return;
             await post("connection", { operation: "delete", id: profile.id, confirm: true });
             await reload(data.active);
           }, "danger quiet-btn delete"));
-        footer.push(button(profile.id ? tr("Cancel changes", "取消修改") : tr("Cancel", "取消"), async () => {
+        footer.push(button(profile.id ? tr("Cancel changes") : tr("Cancel"), async () => {
           if (await discard()) await redraw(data.items.find((p) => p.id === (profile.id || data.active)));
         }));
         await panels.modelConfiguration(editor, true, { ...options, connection: profile, footer,
@@ -2444,22 +2474,22 @@
       if (!active(body)) return;
       const profile = options.connection;
       const values = profile ? profile.config : data.values;
-      const profileName = textBox(profile?.name || "", "text", tr("e.g. Work gateway", "例如：工作网关"));
+      const profileName = textBox(profile?.name || "", "text", tr("e.g. Work gateway"));
       profileName.setAttribute("aria-label", "Connection name");
       let makeDefault = false, removeKey = false;
       const protocols = { "openai-responses": "OpenAI Responses", "openai-chat": "OpenAI Chat Completions",
         anthropic: "Anthropic Messages", copilot: "GitHub Copilot (official SDK)" };
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
-      const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
-        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["codex", "Codex OAuth"], ["claude", "Claude OAuth"],
+      const authentication = select([["auto", tr("Automatic")], ["api_key", tr("API key")],
+        ["chatgpt", tr("ChatGPT sign-in")], ["codex", "Codex OAuth"], ["claude", "Claude OAuth"],
         ["claude-code", "Claude Code OAuth"], ["opencode", "OpenCode Go"],
-        ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
-        ["bearer", tr("API key as a bearer token", "API 密钥（Bearer 令牌）")],
-        ["aws", tr("AWS sign-in", "AWS 登录")], ["azure", tr("Microsoft Entra sign-in", "Microsoft Entra 登录")],
+        ["google", tr("Google Cloud sign-in")],
+        ["bearer", tr("API key as a bearer token")],
+        ["aws", tr("AWS sign-in")], ["azure", tr("Microsoft Entra sign-in")],
         // only a terminal can set the command, so it is listed where there is one
-        ...(values.auth === "command" ? [["command", tr("Key from a command", "由命令输出密钥")]] : []),
-        ["none", tr("No authentication", "无需认证")]],
+        ...(values.auth === "command" ? [["command", tr("Key from a command")]] : []),
+        ["none", tr("No authentication")]],
       values.auth || "auto");
       authentication.setAttribute("aria-label", "Authentication");
       const fields = {};
@@ -2474,8 +2504,8 @@
         return card(title, detail, word ? unit(node, word) : node);
       };
       const ready = profile?.credential?.ready;
-      const key = textBox("", "password", profile && !ready ? tr("Paste your API key", "粘贴 API 密钥")
-        : tr("Leave empty to keep the saved key", "留空保留已保存的密钥"));
+      const key = textBox("", "password", profile && !ready ? tr("Paste your API key")
+        : tr("Leave empty to keep the saved key"));
       key.autocomplete = "new-password";
       key.setAttribute("aria-label", profile ? "API key" : "Endpoint key");
       const jsonField = (name, title, detail) => {
@@ -2485,43 +2515,39 @@
         fields[name] = f.input;
         return f.wrap;
       };
-      const signInHint = text(tr("Save this connection, then sign in under Models. Use the official endpoint only.",
-        "保存连接后，请在“模型”页面登录。仅限使用官方接口。"));
+      const signInHint = text(tr("Save this connection, then sign in under Models. Use the official endpoint only."));
       const showSignIn = () => { signInHint.hidden = !subscriptions.includes(authentication.value); };
       authentication.addEventListener("change", showSignIn);
       showSignIn();
-      const model = entry("model", profile ? tr("Model", "模型") : tr("Default model", "默认模型"),
-        profile ? tr("Any model ID the service offers; empty uses its default.",
-          "服务支持的任意模型 ID；留空使用服务默认值。")
-          : tr("Exact model ID. Custom IDs are welcome; empty uses the service default.",
-            "填写完整模型 ID，也支持自定义模型；留空使用服务默认值。"), data.defaults?.models?.[provider.value] || "");
+      const model = entry("model", profile ? tr("Model") : tr("Default model"),
+        profile ? tr("Any model ID the service offers; empty uses its default.")
+          : tr("Exact model ID. Custom IDs are welcome; empty uses the service default."),
+            data.defaults?.models?.[provider.value] || "");
       model.classList.add("model-row");
-      fields.model.setAttribute("aria-label", tr("Default model", "默认模型"));
+      fields.model.setAttribute("aria-label", tr("Default model"));
       provider.addEventListener("change", () => {
         fields.model.placeholder = data.defaults?.models?.[provider.value] || "";
       });
-      const effort = entry("reasoning_effort", tr("Reasoning effort", "推理强度"),
-        tr("A level your model supports, such as low, medium or high.",
-          "填写模型支持的级别，例如 low、medium 或 high。"), data.defaults?.reasoning_effort || "high");
+      const effort = entry("reasoning_effort", tr("Reasoning effort"),
+        tr("A level your model supports, such as low, medium or high."), data.defaults?.reasoning_effort || "high");
       const tierSelect = (value, inherited = false) => {
-        const choices = [["", inherited ? tr("Inherit connection", "继承连接设置")
-          : tr("Unspecified (server default)", "未指定（跟随服务端）")],
-        ["default", tr("Standard (default)", "标准（default）")],
-        ["priority", tr("Priority (fast mode)", "优先（priority）")],
-        ["auto", tr("Automatic (auto)", "自动（auto）")], ["flex", "Flex (flex)"],
+        const choices = [["", inherited ? tr("Inherit connection")
+          : tr("Unspecified (server default)")],
+        ["default", tr("Standard (default)")],
+        ["priority", tr("Priority (fast mode)")],
+        ["auto", tr("Automatic (auto)")], ["flex", "Flex (flex)"],
         ["fast", "Fast (fast)"], ["ultrafast", "Ultrafast (ultrafast)"], ["scale", "Scale (scale)"]];
         // Preserve explicit values from newer APIs or compatible services when editing other settings.
         if (value && !choices.some(([key]) => key === value)) choices.push([value, value]);
         return select(choices, value || "");
       };
       const tier = tierSelect(values.service_tier);
-      tier.setAttribute("aria-label", tr("Processing tier", "处理档位"));
+      tier.setAttribute("aria-label", tr("Processing tier"));
       fields.service_tier = tier;
-      const tierCard = card(tr("Processing tier", "处理档位"), tr(
+      const tierCard = card(tr("Processing tier"), tr(
         "Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on the service; "
-          + "Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to new conversations only.",
-        "未指定时不发送档位，不改变模型和推理强度。支持情况和计费由服务决定，优先处理可能费用更高；"
-          + "ChatGPT 订阅支持情况尚未确认。保存后仅影响新会话。"), tier);
+          + "Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to new conversations only."),
+            tier);
       const tierRows = [tierCard];
       const showTiers = () => {
         for (const row of tierRows) row.hidden = provider.value !== "openai-responses";
@@ -2529,20 +2555,17 @@
       provider.addEventListener("change", showTiers);
       showTiers();
       const connection = [
-        card(tr("Protocol", "协议"), tr("How Freehand talks to the service", "Freehand 与服务通信的方式"), provider),
-        entry("api_base", tr("Endpoint", "接口地址"), tr("Empty: the service's own. OpenAI APIs usually include /v1.",
-          "留空使用服务默认地址。OpenAI 兼容接口通常需要包含 /v1。"), "https://…"),
-        card(tr("Authentication", "认证方式"), tr("Automatic prefers ChatGPT on OpenAI's own endpoint. "
-          + "Use API key for compatible services, or no authentication for a local server.",
-        "自动模式在 OpenAI 官方接口优先使用 ChatGPT 登录；兼容服务选择 API 密钥，本地服务可选择无需认证。"), authentication),
-        entry("api_key_env", tr("Key variable", "密钥变量"), tr("Environment first, then saved credentials. "
-          + "Use a separate variable for a custom service to avoid reusing another service's key.",
-        "优先读取环境变量，其次读取已保存的凭据。自定义服务请使用独立变量名，避免误用其他服务的密钥。"),
+        card(tr("Protocol"), tr("How Freehand talks to the service"), provider),
+        entry("api_base", tr("Endpoint"),
+          tr("Empty: the service's own. OpenAI APIs usually include /v1."), "https://…"),
+        card(tr("Authentication"), tr("Automatic prefers ChatGPT on OpenAI's own endpoint. "
+          + "Use API key for compatible services, or no authentication for a local server."), authentication),
+        entry("api_key_env", tr("Key variable"), tr("Environment first, then saved credentials. "
+          + "Use a separate variable for a custom service to avoid reusing another service's key."),
         "CUSTOM_API_KEY"),
       ];
-      const sourceCard = entry("auth_source", tr("Profile or tenant", "配置文件或租户"), tr(
-        "Optional: the AWS profile or the Microsoft Entra tenant to sign in with.",
-        "可选：登录所用的 AWS 配置文件或 Microsoft Entra 租户。"), "default");
+      const sourceCard = entry("auth_source", tr("Profile or tenant"), tr("Optional: the AWS profile or the "
+        + "Microsoft Entra tenant to sign in with."), "default");
       connection.splice(3, 0, sourceCard);
       let signedBy = authentication.value;
       const showSource = () => {
@@ -2554,28 +2577,25 @@
       };
       authentication.addEventListener("change", showSource);
       showSource();
-      const keyState = { environment: tr("From the environment variable", "来自环境变量"),
+      const keyState = { environment: tr("From the environment variable"),
         "client-key": "~/.config/cliproxyapi/client-key",
-        saved: tr("Saved on this computer. Paste a new one to replace it.", "已保存在本机。粘贴新密钥即可替换。") };
+        saved: tr("Saved on this computer. Paste a new one to replace it.") };
       const keyCard = profile
-        ? card(tr("API key", "API 密钥"), keyState[profile.credential?.source]
-          || tr("Needed before this connection can be used.", "设置后才能使用这个连接。"), key)
-        : card(tr("Endpoint key", "接口密钥"), tr("Optional replacement. Stored in auth.json, not config.json. "
-          + "A key from the environment takes priority.",
-        "可选，用于保存或替换密钥。仅保存在 auth.json，不写入 config.json；环境变量中的密钥优先。"), key);
+        ? card(tr("API key"), keyState[profile.credential?.source]
+          || tr("Needed before this connection can be used."), key)
+        : card(tr("Endpoint key"), tr("Optional replacement. Stored in auth.json, not config.json. "
+          + "A key from the environment takes priority."), key);
       if (profile && !ready && profile.id) keyCard.classList.add("needs");
       if (!profile) connection.push(keyCard);
-      if (profile?.credential?.saved) connection.push(card(tr("Remove saved key", "移除已保存的密钥"), tr(
-        "Applied when saving. Shared key variables affect other connections too; environment variables stay unchanged.",
-        "保存时生效。不会删除环境变量；使用同一密钥变量的其他连接也会受影响。"),
-      toggle(false, (on) => { removeKey = on; forgetChoices(); }, tr("Remove saved key", "移除已保存的密钥"))));
+      if (profile?.credential?.saved) connection.push(card(tr("Remove saved key"), tr(
+        "Applied when saving. Shared key variables affect other connections too; "
+          + "environment variables stay unchanged."),
+      toggle(false, (on) => { removeKey = on; forgetChoices(); }, tr("Remove saved key"))));
       const budgets = [
-        entry("context_window", tr("Context window", "上下文窗口"), tr(
-          "Tokens available for context. Your entry overrides the connection's catalog defaults.",
-          "上下文可用 Token 数；手动填写可覆盖目录建议值。"), "", "tokens"),
-        entry("max_output_tokens", tr("Output token limit", "输出 Token 上限"), tr(
-          "Maximum tokens per reply. ChatGPT and Codex ignore this setting.",
-          "每次回复的 Token 上限；ChatGPT 和 Codex 登录模式不使用此项。"), "", "tokens"),
+        entry("context_window", tr("Context window"), tr("Tokens available for context. Your entry overrides the "
+          + "connection's catalog defaults."), "", "tokens"),
+        entry("max_output_tokens", tr("Output token limit"), tr("Maximum tokens per reply. ChatGPT and Codex ignore "
+          + "this setting."), "", "tokens"),
       ];
       const limitNote = text("", "model-limit-note");
       limitNote.setAttribute("role", "status");
@@ -2623,19 +2643,13 @@
           } else fields[name].removeAttribute("data-catalog");
         }
         limitNote.textContent = filled ? tr(
-          "Model limits filled in · Saved for this model only. Your entries are kept; service limits may differ.",
-          "已自动填入模型限额 · 自动值仅为此模型保存，保留手动填写值；服务实际限额可能不同。")
+          "Model limits filled in · Saved for this model only. Your entries are kept; service limits may differ.")
           : Object.keys(saved).length && !manualLimits.size ? tr(
-            "This model inherits connection defaults. Empty output uses the runtime default.",
-            "此模型沿用连接默认限额，输出上限留空时使用运行时默认值。")
-          : found ? tr("Your manual limits are kept. You can also set limits for individual models below.",
-            "已保留手动限额，也可在下方为单个模型设置限额。")
-          : failed ? tr("Could not read the local catalog. You can still enter limits manually.",
-            "暂时无法读取本地目录，仍可手动填写限额。")
-          : id ? tr("No limits in the local catalog. Enter your service's limits, or leave empty for defaults.",
-            "本地目录暂无此模型的限额。可按服务说明填写，或留空使用默认值。")
-          : tr("Choose or type a model ID to fill limits from the local catalog. No network lookup is needed.",
-            "选择或输入模型 ID，即可从本地目录填入限额，无需联网查询。");
+            "This model inherits connection defaults. Empty output uses the runtime default.")
+          : found ? tr("Your manual limits are kept. You can also set limits for individual models below.")
+          : failed ? tr("Could not read the local catalog. You can still enter limits manually.")
+          : id ? tr("No limits in the local catalog. Enter your service's limits, or leave empty for defaults.")
+          : tr("Choose or type a model ID to fill limits from the local catalog. No network lookup is needed.");
       };
       fields.model.addEventListener("input", () => {
         ++limitsRevision;
@@ -2644,27 +2658,24 @@
       });
       fields.model.addEventListener("change", () => { void refreshLimits(); });
       const requestFields = [
-        jsonField("gateway", tr("Gateway (JSON)", "网关（JSON）"), tr(
+        jsonField("gateway", tr("Gateway (JSON)"), tr(
           "Uses api_base, api_key_env, accounts and optional anthropic_api_base. Overrides the endpoint; "
-            + "routes by model name.",
-          "包含 api_base、api_key_env、accounts，可另设 anthropic_api_base。覆盖上面的地址，并按模型名称路由。")),
-        jsonField("request_extra", tr("Extra request parameters (JSON)", "额外请求参数（JSON）"), tr(
-          "Chat Completions only. For example: {\"temperature\": 0.7}. Not applied to Responses or Anthropic.",
-          "仅用于 Chat Completions，例如 {\"temperature\": 0.7}；不作用于 Responses 或 Anthropic。")),
+            + "routes by model name.")),
+        jsonField("request_extra", tr("Extra request parameters (JSON)"), tr(
+          "Chat Completions only. For example: {\"temperature\": 0.7}. Not applied to Responses or Anthropic.")),
       ];
       const modelOptions = el("div", "model-overrides");
-      modelOptions.append(el("h4", "", tr("Per-model overrides", "单模型覆盖")), text(tr(
-        "Settings for one model ID of this connection. Empty fields use the connection's own.",
-        "按完整模型 ID 单独设置；留空沿用连接的设置。")));
+      modelOptions.append(el("h4", "", tr("Per-model overrides")), text(tr(
+        "Settings for one model ID of this connection. Empty fields use the connection's own.")));
       const modelRows = [];
       const addModel = (id = "", values = {}) => {
         const box = el("div", "connection-model-row");
-        const idField = field(tr("Model ID", "模型 ID"), id);
+        const idField = field(tr("Model ID"), id);
         idField.input.setAttribute("aria-label", "Override model ID");
         const inputs = {};
-        for (const [key, title] of [["reasoning_effort", tr("Reasoning effort", "推理强度")],
-          ["context_window", tr("Context window", "上下文窗口")],
-          ["max_output_tokens", tr("Output token limit", "输出 Token 上限")]]) {
+        for (const [key, title] of [["reasoning_effort", tr("Reasoning effort")],
+          ["context_window", tr("Context window")],
+          ["max_output_tokens", tr("Output token limit")]]) {
           const f = field(title, values[key] ?? "", key === "reasoning_effort" ? "text" : "number");
           f.input.setAttribute("aria-label", `Override ${key}`);
           inputs[key] = f.input;
@@ -2679,18 +2690,18 @@
         const modelTier = tierSelect(values.service_tier, true);
         modelTier.setAttribute("aria-label", "Override service_tier");
         inputs.service_tier = modelTier;
-        const tierRow = field(tr("Processing tier", "处理档位"), "");
+        const tierRow = field(tr("Processing tier"), "");
         tierRow.input.replaceWith(modelTier);
         tierRows.push(tierRow.wrap);
         box.append(tierRow.wrap);
         showTiers();
         // Request bodies remain opt-in raw JSON; they are never implied to work for every protocol.
-        const extra = field(tr("Extra parameters (Chat only, JSON)", "额外参数（仅 Chat，JSON）"),
+        const extra = field(tr("Extra parameters (Chat only, JSON)"),
           values.request_extra ? JSON.stringify(values.request_extra, null, 2) : "", "textarea");
         extra.input.setAttribute("aria-label", "Override request_extra");
         inputs.request_extra = extra.input;
         box.prepend(idField.wrap);
-        box.append(extra.wrap, button(tr("Remove model override", "移除模型覆盖"), () => {
+        box.append(extra.wrap, button(tr("Remove model override"), () => {
           removedModelLimits.add(idField.input.value.trim());
           box.remove();
           void refreshLimits();
@@ -2701,7 +2712,7 @@
         modelOptions.insertBefore(box, addOverride);
       };
       const addOverride = el("div", "override-add");
-      addOverride.append(button(tr("Add model override", "添加模型覆盖"), () => {
+      addOverride.append(button(tr("Add model override"), () => {
         addModel(); modelOptions.dispatchEvent(new Event("input", { bubbles: true }));
       }));
       modelOptions.append(addOverride);
@@ -2709,7 +2720,7 @@
       const connectionState = () => JSON.stringify([provider.value, authentication.value, fields.api_base.value,
         fields.auth_source.value, fields.api_key_env.value, fields.gateway.value, key.value, removeKey]);
       let savedConnection = connectionState(), saving = false;
-      const choices = select([["", tr("Choose a model…", "选择模型…")]], "", (picked) => {
+      const choices = select([["", tr("Choose a model…")]], "", (picked) => {
         if (picked) {
           fields.model.value = picked;
           fields.model.dispatchEvent(new Event("input", { bubbles: true }));
@@ -2717,8 +2728,8 @@
         }
       });
       choices.setAttribute("aria-label", "Available models");
-      const available = card(tr("Available models", "可用模型"),
-        tr("From this saved connection. You can also type a custom ID below.", "来自当前编辑的已保存连接，也可以在下方填写自定义 ID。"),
+      const available = card(tr("Available models"),
+        tr("From this saved connection. You can also type a custom ID below."),
         choices);
       const checkCard = profile?.id ? connectionCheckCard(profile.id, view.session,
         () => !saving && connectionState() === savedConnection) : null;
@@ -2728,14 +2739,14 @@
         node.addEventListener("input", forgetChoices);
         node.addEventListener("change", forgetChoices);
       }
-      const browse = button(tr("Load models", "加载模型列表"), async () => {
+      const browse = button(tr("Load models"), async () => {
         if (connectionState() !== savedConnection) {
-          toast(tr("Save connection changes before loading models.", "请先保存连接配置，再加载模型列表。"));
+          toast(tr("Save connection changes before loading models."));
           return;
         }
         const connection = savedConnection;
         if (profile && !profile.id) {
-          toast(tr("Save this connection before loading models.", "请先保存连接，再加载模型列表。"));
+          toast(tr("Save this connection before loading models."));
           return;
         }
         const got = profile ? await checkConnection(profile.id, view.session) : await api(withCwd("/api/models"));
@@ -2743,24 +2754,24 @@
         if (got.error) throw got.error;
         for (const [id, info] of Object.entries(got.metadata || {})) metadata.set(id, info);
         choices.replaceChildren();
-        for (const [id, label] of [["", tr("Choose a model…", "选择模型…")],
+        for (const [id, label] of [["", tr("Choose a model…")],
           ...got.models.map((id) => [id, id])]) {
           const option = el("option", "", label); option.value = id; choices.append(option);
         }
         if (got.models.length) model.before(available);
         else {
           available.remove();
-          toast(tr("No models listed. You can still enter a custom ID.", "服务未返回模型列表，仍可手动填写模型 ID。"));
+          toast(tr("No models listed. You can still enter a custom ID."));
         }
       });
       // a link under the field it fills, so the box lines up with every other box
       browse.className = "link-btn load-models";
       model.querySelector(".what").append(browse);
-      const save = button(profile ? tr("Save", "保存") : tr("Save defaults", "保存默认配置"), async () => {
+      const save = button(profile ? tr("Save") : tr("Save defaults"), async () => {
         const selectedModel = fields.model.value.trim();
         await refreshLimits();
         if (fields.model.value.trim() !== selectedModel) throw new Error(tr(
-          "The selected model changed. Review its limits and save again.", "所选模型已更改，请确认限额后重新保存。"));
+          "The selected model changed. Review its limits and save again."));
         const next = { provider: provider.value, auth: authentication.value };
         // Preserve advanced image budgets that have no dedicated form field.
         if (values.image_max_bytes) next.image_max_bytes = values.image_max_bytes;
@@ -2769,7 +2780,7 @@
         for (const entry of modelRows.filter((r) => r.box.isConnected)) {
           const id = entry.id.value.trim();
           if (!id || Object.hasOwn(overrides, id)) throw new Error(tr(
-            "Each override needs a unique model ID.", "每项覆盖需要填写不重复的模型 ID。"));
+            "Each override needs a unique model ID."));
           overrides[id] = {};
           const bytes = values.model_options?.[id]?.image_max_bytes;
           if (bytes) overrides[id].image_max_bytes = bytes;
@@ -2778,7 +2789,7 @@
             if (!value || (key === "service_tier" && provider.value !== "openai-responses")) continue;
             if (key === "request_extra") {
               try { overrides[id][key] = JSON.parse(value); }
-              catch { throw new Error(tr("Extra parameters must be valid JSON.", "额外参数必须是有效 JSON。")); }
+              catch { throw new Error(tr("Extra parameters must be valid JSON.")); }
             } else overrides[id][key] = ["reasoning_effort", "service_tier"].includes(key) ? value : Number(value);
           }
         }
@@ -2800,23 +2811,21 @@
             try {
               next[name] = JSON.parse(typed);
               if (!next[name] || Array.isArray(next[name]) || typeof next[name] !== "object") throw new Error();
-            } catch { throw new Error(tr(`${name} must be a JSON object.`, `${name} 必须是 JSON 对象。`)); }
+            } catch { throw new Error(tr("$1 must be a JSON object.", name)); }
           } else next[name] = !typed ? null : numbers.has(name) ? Number(typed) : typed;
         }
         next.model_options = Object.keys(overrides).length ? overrides : null;
         const name = next.gateway?.api_key_env || next.api_key_env
           || (next.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY");
         if (key.value && !/^[A-Z_][A-Z0-9_]{0,100}$/.test(name)) {
-          throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
-            "请使用大写密钥变量名，例如 CUSTOM_API_KEY。"));
+          throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY."));
         }
         if ([...oauthServices, ...externalSignIns].includes(next.auth) && (key.value || removeKey)) {
-          throw new Error(tr("Clear the API key change before switching to a sign-in.", "请先清除密钥更改，再切换到登录方式。"));
+          throw new Error(tr("Clear the API key change before switching to a sign-in."));
         }
         if (authentication.value === "chatgpt" && (next.provider !== "openai-responses" || next.gateway
             || next.api_base && next.api_base.replace(/\/+$/, "") !== "https://api.openai.com/v1")) {
-          throw new Error(tr("ChatGPT sign-in is only for the official OpenAI Responses endpoint.",
-            "ChatGPT 登录仅用于 OpenAI 官方 Responses 接口。"));
+          throw new Error(tr("ChatGPT sign-in is only for the official OpenAI Responses endpoint."));
         }
         // Lock the submitted draft so a late refresh cannot discard edits made during the save.
         // the whole page, Models' way back included, not only the form
@@ -2835,16 +2844,15 @@
           } else await post("advanced", { values: next });
           if (!profile && key.value) {
             try { await post("endpoint-key", { name, key: key.value }); }
-            catch (error) { throw new Error(tr("Defaults saved, but the key was not saved: ",
-              "默认配置已保存，但密钥保存失败：") + error.message); }
+            catch (error) { throw new Error(tr("Defaults saved, but the key was not saved: ") + error.message); }
             key.value = "";
           }
           savedConnection = connectionState();
           await loadOverview();
           if (!view.session) { view.models = null; drawModel(); log.replaceChildren(welcome()); }
           if (options.saved) await options.saved(result);
-          toast(profile && !options.isDefault && !makeDefault ? tr("Connection saved", "连接已保存")
-            : tr("Defaults saved for new conversations", "已保存新会话默认值"));
+          toast(profile && !options.isDefault && !makeDefault ? tr("Connection saved")
+            : tr("Defaults saved for new conversations"));
         } finally {
           saving = false;
           for (const [node, disabled] of controls) node.disabled = disabled;
@@ -2857,12 +2865,11 @@
         presets.addEventListener("change", guard(async () => {
           if (!await options.pickPreset(presets.value)) presets.value = profile.preset || "custom";
         }));
-        identity.push(card(tr("Service", "服务"), tr("A known service, or any compatible endpoint.",
-          "选择已知服务，或任意兼容接口。"), presets));
+        identity.push(card(tr("Service"), tr("A known service, or any compatible endpoint."), presets));
       }
-      if (profile) identity.push(card(tr("Name", "名称"), "", profileName));
-      const forNew = profile && !profile.id ? [card(tr("Use for new conversations", "用于新会话"), "",
-        toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations", "用于新会话")))] : [];
+      if (profile) identity.push(card(tr("Name"), "", profileName));
+      const forNew = profile && !profile.id ? [card(tr("Use for new conversations"), "",
+        toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations")))] : [];
       const showKey = () => {
         keyCard.hidden = provider.value === "copilot"
           || [...oauthServices, ...externalSignIns].includes(authentication.value)
@@ -2873,8 +2880,8 @@
       if (modelOnly) {
         body.replaceChildren(...identity, ...(checkCard ? [checkCard] : []), model, ...budgets, limitNote,
           effort, tierCard, keyCard, ...forNew, signInHint,
-          disclosure(tr("Endpoint and authentication", "接口与认证"), ...connection, ...requestFields),
-          disclosure(tr("Per-model overrides", "单模型覆盖"), modelOptions),
+          disclosure(tr("Endpoint and authentication"), ...connection, ...requestFields),
+          disclosure(tr("Per-model overrides"), modelOptions),
           actions("", ...(options.footer || []), save));
       }
       if (profile && !profile.id && profile.preset === "custom") body.querySelector("details").open = true;
@@ -2886,7 +2893,7 @@
       // a skill's own words for what it is for, from the description line of its front matter
       const about = (words) => ((words || "").match(/^description:\s*["']?(.+?)["']?\s*$/m) || [])[1] || "";
       const name = textBox("", "text", "release-notes"), content = field("SKILL.md", "", "textarea");
-      name.setAttribute("aria-label", tr("Skill name", "技能名称"));
+      name.setAttribute("aria-label", tr("Skill name"));
       content.input.rows = 14;
       content.input.placeholder = "---\nname: release-notes\ndescription: Write release notes from the git log\n---\n";
       let editing = false;
@@ -2909,27 +2916,27 @@
         upload.value = "";
       }));
       const rows = data.items.map((skill) => card(skill.name, about(skill.text) || short(skill.path),
-        button(tr("Edit", "编辑"), () => edit(skill)),
-        button(tr("Remove…", "移除…"), async () => {
+        button(tr("Edit"), () => edit(skill)),
+        button(tr("Remove…"), async () => {
           if (await danger("Remove skill?", skill.name, "Remove")) {
             await post("skill", { name: skill.name, remove: true, confirm: true }); await open("skills");
           }
         }, "danger")));
-      const nameRow = card(tr("Name", "名称"), tr("Letters, digits and dashes", "字母、数字和连字符"), name);
-      sheet.append(el("h3", "", tr("Write a skill", "编写技能")), nameRow, content.wrap,
-        actions(tr("Review a skill before you save it: conversations follow it.", "保存前请检查：会话会照做。"),
-          button(tr("Cancel", "取消"), () => { sheet.hidden = true; }, "quiet-btn"),
-          button(tr("Save skill", "保存技能"), async () => {
+      const nameRow = card(tr("Name"), tr("Letters, digits and dashes"), name);
+      sheet.append(el("h3", "", tr("Write a skill")), nameRow, content.wrap,
+        actions(tr("Review a skill before you save it: conversations follow it."),
+          button(tr("Cancel"), () => { sheet.hidden = true; }, "quiet-btn"),
+          button(tr("Save skill"), async () => {
             const exists = data.items.some((s) => s.name === name.value.trim());
             if (exists && !editing && !await danger("Replace skill?", "New conversations can discover these "
               + "instructions.", "Replace")) return;
             await post("skill", { name: name.value.trim(), text: content.input.value, replace: editing || exists });
             await open("skills"); toast("Skill saved");
           }, "ink")));
-      body.replaceChildren(heading(tr("Your skills", "你的技能"),
-        button(tr("Import…", "导入…"), () => upload.click()), button(tr("New skill", "新建技能"), () => edit(null))),
-      ...rows, ...(rows.length ? [] : [el("div", "card empty", tr("No skills yet. Write one, or import a SKILL.md.",
-        "还没有技能。新建一个，或导入 SKILL.md。"))]), upload, sheet);
+      body.replaceChildren(heading(tr("Your skills"),
+        button(tr("Import…"), () => upload.click()), button(tr("New skill"), () => edit(null))),
+      ...rows, ...(rows.length ? [] : [el("div", "card empty",
+        tr("No skills yet. Write one, or import a SKILL.md."))]), upload, sheet);
     },
     async appearance(body) {
       body.replaceChildren();
@@ -2937,32 +2944,31 @@
       const themeNow = ["light", "dark"].includes(document.documentElement.dataset.theme)
         ? document.documentElement.dataset.theme : "system";
       const change = (key, v) => { prefs[key] = v; keep("freehand.appearance", prefs); applyAppearance(); };
-      const font = select([["system", tr("System", "系统")], ["serif", tr("Serif", "衬线")],
-        ["mono", tr("Monospace", "等宽")]], prefs.font, (v) => change("font", v));
+      const font = select([["system", "System"], ["serif", "Serif"],
+        ["mono", "Monospace"]], prefs.font, (v) => change("font", v));
       // a size to pick from a list, as in the system's own settings, not a number to type and check
       const px = Math.min(22, Math.max(12, Number(prefs.size) || 14));
       const sizes = [...new Set([12, 13, 14, 15, 16, 17, 18, 20, 22, px])].sort((a, b) => a - b);
       const fontSize = select(sizes.map((n) => [String(n), `${n} px`]), String(px), (v) => change("size", Number(v)));
-      const language = select([["en", "English"], ["zh", "简体中文"]], prefs.language, (v) => change("language", v));
+      const language = select(languages, prefs.language, (v) => change("language", v));
       font.setAttribute("aria-label", "Font"); fontSize.setAttribute("aria-label", "Font size");
       language.setAttribute("aria-label", "Language");
-      body.append(el("h3", "", tr("Theme and spacing", "主题与间距")),    // the page itself is "Appearance"
-        card(tr("Theme", "主题"), tr("System follows your computer's light or dark setting",
-          "“系统”跟随电脑的浅色或深色设置"), seg([["system", tr("System", "系统"), "monitor"],
-          ["light", tr("Light", "浅色"), "sun"], ["dark", tr("Dark", "深色"), "moon"]], themeNow, async (choice) => {
+      body.append(el("h3", "", "Theme and spacing"),    // the page itself is "Appearance"
+        card("Theme", "System follows your computer's light or dark setting", seg([["system", "System", "monitor"],
+          ["light", "Light", "sun"], ["dark", "Dark", "moon"]], themeNow, async (choice) => {
           applyTheme(choice);                           // at once, before the server has it
           try { await api("/api/settings", { key: "web_theme", value: choice, ...locationBody() }); }
           catch (err) { toast(err.message); }
           if (active(body)) open("appearance");
         })),
-        card(tr("Density", "密度"), tr("Room between lines of lists and messages", "列表与消息的间距"),
-          seg([["comfortable", tr("Comfortable", "舒适")], ["compact", tr("Compact", "紧凑")]], prefs.density,
+        card("Density", "Room between lines of lists and messages",
+          seg([["comfortable", "Comfortable"], ["compact", "Compact"]], prefs.density,
             (v) => { change("density", v); open("appearance"); })),
-        el("h3", "", tr("Text", "文字")),
-        card(tr("Font", "字体"), tr("Of conversations and the message box", "用于对话与输入框"), font),
-        card(tr("Font size", "字号"), "", fontSize),
-        el("h3", "", tr("Language", "语言")),
-        card(tr("Language", "语言"), tr("Of Freehand's own words; the model answers in yours", "界面语言；模型会用你的语言回答"),
+        el("h3", "", "Text"),
+        card("Font", "Of conversations and the message box", font),
+        card("Font size", "", fontSize),
+        el("h3", "", "Language"),
+        card("Language", "Of Freehand's own words; the model answers in yours",
           language));
     },
     async shortcuts(body) {
@@ -2973,13 +2979,13 @@
       const stopCapture = () => { if (cancelCapture) { cancelCapture(); cancelCapture = null; } };
       if (hostDialog) hostDialog.addEventListener("close", stopCapture, { once: true });
       for (const [id, fallback] of Object.entries(defaultKeys)) {
-        const title = { new: tr("New conversation", "新建会话"), switcher: tr("Go anywhere", "快速跳转"),
-          settings: tr("Settings", "设置"), sidebar: tr("Show or hide the sidebar", "显示或隐藏侧边栏"),
-          terminal: tr("Terminal", "终端"), panel: tr("Side panel", "侧边面板"), files: tr("Files", "文件"),
-          git: "Git", tasks: tr("Activity", "活动"), health: tr("About", "关于") }[id] || label(id);
+        const title = { new: tr("New conversation"), switcher: tr("Go anywhere"),
+          settings: tr("Settings"), sidebar: tr("Show or hide the sidebar"),
+          terminal: tr("Terminal"), panel: tr("Side panel"), files: tr("Files"),
+          git: "Git", tasks: tr("Activity"), health: tr("About") }[id] || label(id);
         const bind = button(pretty(bindings[id] || fallback), () => {
           stopCapture();
-          bind.textContent = tr("Press keys…", "请按键…");
+          bind.textContent = tr("Press keys…");
           bind.classList.add("recording");
           recordingKey = true;
           const finishCapture = () => {
@@ -3008,10 +3014,10 @@
           document.addEventListener("keydown", capture, true);
         }, "keys-button");
         bind.dataset.combo = bindings[id] || fallback;
-        bind.title = tr("Choose, then press the new keys. Esc keeps this one.", "点击后按下新的组合键，Esc 保持不变。");
+        bind.title = tr("Choose, then press the new keys. Esc keeps this one.");
         body.append(card(title, "", bind));
       }
-      body.append(actions("", button(tr("Restore defaults", "恢复默认"), () => { keep("freehand.keybindings", {});
+      body.append(actions("", button(tr("Restore defaults"), () => { keep("freehand.keybindings", {});
         syncKeys(); open("shortcuts"); }, "quiet-btn")));
     },
     async health(body) {
@@ -3019,22 +3025,21 @@
       if (!active(body)) return;
       const draftError = window.freehandStorage?.error;
       const help = [];
-      help.push(card(tr("Diagnostics", "诊断信息"), tr("The service's state for a bug report, without your files or "
-        + "keys", "用于反馈问题的服务状态，不含文件与密钥"), button(tr("Copy diagnostics", "复制诊断信息"),
+      help.push(card(tr("Diagnostics"), tr("The service's state for a bug report, without your files or "
+        + "keys"), button(tr("Copy diagnostics"),
         () => copy(JSON.stringify({ ...data, home: "[local user directory]", origin: location.origin,
           draft_error: window.freehandStorage?.error || null }, null, 2)))));
-      help.push(card(tr("The message box", "输入框"), tr("What you are writing is saved as you type",
-        "输入的内容会随时保存"), button(tr("Flush drafts", "立即保存草稿"), async () => {
-        keepDraft(); saveDrafts(); await window.freehandStorage.flush(); toast(tr("Drafts saved", "草稿已保存"));
-      }), button(tr("Export current draft", "导出当前草稿"), () => {
+      help.push(card(tr("The message box"), tr("What you are writing is saved as you type"),
+        button(tr("Flush drafts"), async () => {
+        keepDraft(); saveDrafts(); await window.freehandStorage.flush(); toast(tr("Drafts saved"));
+      }), button(tr("Export current draft"), () => {
         const blob = new Blob([JSON.stringify({ text: input.value, files: view.files, images: view.images },
           null, 2)], { type: "application/json" });
         const link = el("a"); link.href = URL.createObjectURL(blob); link.download = "freehand-draft.json";
         link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 5000);
       })));
-      if (desktop?.restartService) help.push(card(tr("Restart the service", "重启服务"), tr("Running turns stop a "
-        + "restart. Terminals close; conversations and drafts are kept.", "运行中的任务会阻止重启。终端会关闭，会话与草稿"
-        + "会保留。"), button(tr("Restart service…", "重启服务…"), async () => {
+      if (desktop?.restartService) help.push(card(tr("Restart the service"), tr("Running turns stop a "
+        + "restart. Terminals close; conversations and drafts are kept."), button(tr("Restart service…"), async () => {
         if (await danger("Restart local service?", "Running agent tasks block restart. Local terminals will be "
           + "closed. Conversations and saved drafts are kept.", "Restart")) {
           keepDraft(); saveDrafts(); await window.freehandStorage.flush(); await desktop.restartService();
@@ -3043,44 +3048,49 @@
       if (desktop?.automaticUpdates) {
         const enabled = await desktop.automaticUpdates();
         if (!active(body)) return;
-        const title = tr("Automatic updates", "自动更新");
+        const title = tr("Automatic updates");
         const control = toggle(enabled, async (next) => {
           control.disabled = true;
           try { await desktop.automaticUpdates(next); }
           catch {
             control.setAttribute("aria-checked", String(!next));
-            toast(tr("Could not save update preference", "无法保存更新设置"));
+            toast(tr("Could not save update preference"));
           } finally { control.disabled = false; }
         }, title);
         const detail = desktop.platform === "darwin"
-          ? tr("Download in the background. Install manually from Finder.",
-            "后台下载，完成后在访达中手动安装。")
-          : tr("Download in the background and install on quit when idle.",
-            "后台下载，退出时没有运行中的任务才安装。");
+          ? tr("Download in the background. Install manually from Finder.")
+          : tr("Download in the background and install on quit when idle.");
         help.push(card(title, detail, control));
       }
-      if (desktop?.checkUpdates) help.push(card(tr("Updates", "更新"), "", button(tr("Check for updates", "检查更新"),
+      if (desktop?.checkUpdates) help.push(card(tr("Updates"), "", button(tr("Check for updates"),
         async () => { const result = await desktop.checkUpdates(); toast(result.message); })));
-      const config = card(tr("Configuration", "配置"), data.config_ok ? "" : data.config_error,
-        value(data.config_ok ? tr("Valid", "有效") : tr("Invalid", "无效")));
-      if (!data.config_ok) config.append(button(tr("Back up and reset…", "备份并重置…"), async () => {
+      if (desktop?.platform === "win32" && desktop.quitFreehand) {
+        const quit = button(tr("Quit Freehand completely"), () => desktop.quitFreehand());
+        quit.title = "Ctrl+Q";
+        help.push(card(tr("Application"), tr("Closing the window hides Freehand in the tray. "
+          + "Quitting also stops the local service."), quit));
+      }
+      const config = card(tr("Configuration"), data.config_ok ? "" : data.config_error,
+        value(data.config_ok ? tr("Valid") : tr("Invalid")));
+      if (!data.config_ok) config.append(button(tr("Back up and reset…"), async () => {
         if (await danger("Reset invalid configuration?", "The original file is backed up, never discarded.",
           "Back up & reset")) {
           const done = await post("repair-config", { confirm: true }); toast(`Backup: ${done.backup}`); open("health");
         }
       }, "danger"));
-      body.replaceChildren(el("h3", "", tr("Local service", "本机服务")),
-        card(tr("Status", "状态"), tr(`Started ${new Date(data.started * 1000).toLocaleString()}`,
-          `启动于 ${new Date(data.started * 1000).toLocaleString()}`), value(data.busy ? tr("Working", "运行中")
-          : tr("Healthy · idle", "正常 · 空闲"))),
-        card(tr("Process", "进程"), "", value(`PID ${data.pid}`)),
-        card("Git", "", value(data.git ? tr("Available", "可用") : tr("Not found", "未找到"))),
-        card(tr("Storage", "存储"), tr(`${size(data.ui_bytes)} of interface data · ${data.terminals} terminals`,
-          `界面数据 ${size(data.ui_bytes)} · ${data.terminals} 个终端`), value(tr(`${size(data.disk_free)} free`,
-          `剩余 ${size(data.disk_free)}`))),
+      const started = new Date(data.started * 1000).toLocaleString(freehandI18n.dateLocale());
+      body.replaceChildren(el("h3", "", tr("Local service")),
+        card(tr("Status"), tr("Started $1", started),
+          value(data.busy ? tr("Working") : tr("Healthy · idle"))),
+        card(tr("Process"), "", value(`PID ${data.pid}`)),
+        card("Git", "", value(data.git ? tr("Available") : tr("Not found"))),
+        card(tr("Storage"), tr(data.terminals === 1 ? "$1 of interface data · $2 terminal"
+          : "$1 of interface data · $2 terminals",
+          size(data.ui_bytes), data.terminals), value(tr("$1 free",
+            size(data.disk_free)))),
         config,
         ...(draftError ? [text(draftError, "lede warn")] : []),
-        el("h3", "", tr("Help", "帮助")), ...help);
+        el("h3", "", tr("Help")), ...help);
     },
   };
 
@@ -3106,18 +3116,10 @@
     }
   }, true);
   function applyAppearance() {
-    document.documentElement.lang = prefs.language === "zh" ? "zh-CN" : "en";
     document.documentElement.dataset.density = prefs.density;
     document.documentElement.dataset.font = prefs.font;
     document.documentElement.style.setProperty("--user-font-size", `${prefs.size || 14}px`);
-    const translations = { "#new span": ["New conversation", "新建会话"], "#settings span": ["Settings", "设置"],
-      "#conversations-heading": ["Conversations", "会话"], "#projects-heading": ["Projects", "项目"] };
-    for (const [selector, labels] of Object.entries(translations)) {
-      const node = document.querySelector(selector); if (node) node.textContent = tr(...labels);
-    }
-    input.placeholder = tr("Ask anything, or describe a task", "问个问题，或描述你想完成的任务");
-    if (!view.state?.title && !$("title").isContentEditable) $("title").textContent = tr("New conversation", "新建会话");
-    window.freehandLanguage?.(prefs.language);
+    return window.freehandLanguage(prefs.language);
   }
   const inbox = $("inbox");
   inbox.prepend(activityGlyph());
@@ -3142,9 +3144,18 @@
   };
   window.freehandWorkbench = { open, render, feedback, editor, resetModels, selected: () => selected,
     actions: () => sections.map((s) => ({
-      label: label(s[0]), detail: settingsTab[s[0]] ? tr("Settings", "设置") : tr("Side panel", "侧边面板"),
+      label: label(s[0]), detail: settingsTab[s[0]] ? tr("Settings") : tr("Side panel"),
       run: () => open(s[0]),
     })) };
-  applyAppearance();
+  const ready = applyAppearance();
+  addEventListener("freehand-language", () => {
+    // Refresh read-only views that format dates and costs. Don't restart settings editors or a sign-in.
+    const readOnly = ["health", "usage", "limits", "workspaces", "trash", "shortcuts"];
+    if (settingsHost && active(settingsHost) && readOnly.includes(settingsKey)) {
+      void render(settingsKey, settingsHost, settingsHost.firstElementChild?.languageOptions?.());
+    }
+    updateConnectionChecks();
+    if (view.drawer === "workbench" && selected === "tasks") void open(selected);
+  });
   syncKeys();
 })();

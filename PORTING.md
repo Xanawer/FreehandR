@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `ca4b4ec92a0e5011bfe4532681f1ee9d776e0ada` (2026-12-28, version 0.2.1) |
+| Ported from commit | `7796539ce4517cffaf365db940dd6c464ac91e52` (2026-12-29, version 0.2.1) |
 
 The `main` branch holds the Rust port, including the shared web assets, optional desktop shell and
 Python adapters for the Copilot SDK and Harbor. Use `Upstream` to read the original and compare changes.
@@ -20,8 +20,8 @@ the bundled page, keep these changes and run the [mobile layout checks](docs/des
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline ca4b4ec..Upstream -- src/freehand desktop`
-3. `git diff ca4b4ec Upstream -- src/freehand/runtime`
+2. `git log --oneline 7796539..Upstream -- src/freehand desktop`
+3. `git diff 7796539 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -302,6 +302,8 @@ HTML and omits images reached through symbolic links or viewed outside the proje
 
 ## Not ported from 0.1.6 to 0.2.1
 
+- **Going back when the API refuses an edit made while the session was closed** (`1ebb285`, #623). FreehandR takes such
+  an edit up when it opens the session, as before. Together with a rewind or a crash, a port of it could lose messages.
 - **Windows.** `osutil.py`, `winpty.py`, `safepath.py`'s junction checks, `install.ps1`, the Windows parts of the
   desktop shell and `docs/windows.md`. FreehandR builds for macOS and Linux.
 - **Automatic updates.** `managed.py`, `pip_updates.py`, `updates.py`, `tool_updates.py`, `freehand update --rollback`
@@ -323,6 +325,8 @@ HTML and omits images reached through symbolic links or viewed outside the proje
   `.state/returns.json` until a draft with them is saved. A push or pull
   request is confirmed with its branch, destination and address, and refused if one of them changes. A branch that
   follows the base branch cannot be pushed into it for a pull request.
+- **Interface languages.** The packs are upstream's. A text that differs from upstream's only in the program's name
+  uses its translation. Text that only FreehandR has is in English and Simplified Chinese.
 - **Snapshot staging.** Both versions read each changed file once, within the same limits. Python copies the files
   under their own names and runs `git add`. Rust hashes numbered copies and writes the index entries itself, so names
   that differ only in case stay apart. Rust also refreshes the index first, so unchanged files are not read each turn.

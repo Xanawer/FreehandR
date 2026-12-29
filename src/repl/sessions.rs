@@ -24,7 +24,7 @@ fn row(info: &Info, folders: bool) -> (String, String) {
         title = tui::fit(&title, 44);
     }
     let calls = info.turns;
-    detail += &format!("{} · {calls} call{}", tui::ago(info.updated), if calls == 1 { "" } else { "s" });
+    detail += &format!("{} · {calls} call{}", tui::ago(info.asked), if calls == 1 { "" } else { "s" });
     let cost = m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
     if m.get("cost_known") != Some(&Value::Bool(false)) && cost >= 0.01 {
         let approx = if m.get("auth").and_then(Value::as_str) == Some("chatgpt") { "≈" } else { "" };

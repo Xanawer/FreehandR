@@ -20,8 +20,15 @@ use std::{
     time::Duration,
 };
 
-const SIMPLE: &[&str] =
-    &["show_thinking", "web_theme", "notify", "progress_updates", "next_question", "session_titles"];
+const SIMPLE: &[&str] = &[
+    "show_thinking",
+    "web_theme",
+    "notify",
+    "progress_updates",
+    "request_user_input",
+    "next_question",
+    "session_titles",
+];
 fn preference(d: &Value) -> Result<()> {
     let (key, value) = (s(d, "key"), &d["value"]);
     if matches!(key, "rtk" | "pxpipe" | "telemetry") {
@@ -38,7 +45,7 @@ fn preference(d: &Value) -> Result<()> {
         "web_theme" => matches!(value.as_str(), Some("system" | "light" | "dark")),
         "notify" => matches!(value.as_str(), Some("bell" | "system" | "off")),
         "session_titles" => value.as_str().is_some_and(|v| session::TITLE_MODES.contains(&v)),
-        "progress_updates" | "next_question" => value.is_boolean(),
+        "progress_updates" | "request_user_input" | "next_question" => value.is_boolean(),
         _ => false,
     };
     if !valid && !(value.is_null() && SIMPLE.contains(&key)) {
@@ -339,6 +346,14 @@ pub(super) fn tools(name: &str) -> Result<Value> {
 }
 
 impl Hub {
+    /// The open conversations take up the shared preferences now, or once their turn is over.
+    pub(super) fn refresh_preferences(&self) {
+        let open: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        for conversation in open {
+            conversation.refresh_preferences();
+        }
+    }
+
     pub(super) fn settings(&self, d: &Value) -> Result<Value> {
         let cwd = self.location(d)?;
         let cfg = session::load_settings();
@@ -363,19 +378,25 @@ impl Hub {
         let skills=session::skills(cwd.as_deref().unwrap_or(&auth::home()),trusted).iter().map(|sk|{
             json!({"name":sk.name,"path":sk.path,"description":sk.description,"model_invocation":sk.model_invocation})
         }).collect::<Vec<_>>();
-        Ok(json!({"credentials":credentials(),"signin":self.signin.lock().unwrap().view(),
+        // First, so that a sign-in shown as done is also in the credentials read after it.
+        let signin = self.signin.lock().unwrap().view();
+        Ok(json!({"credentials":credentials(),"signin":signin,
             "provider":cfg.get("provider").and_then(Value::as_str).unwrap_or(providers::RESPONSES),
             "model":new.get("model"),"current":current(&cfg),"gateway":util::truthy(cfg.get("gateway")),
             "api_base":cfg.get("api_base"),"connection_name":name,"connection_credential":connections::credential(&cfg),
             "tuning":{"rtk":tuning::rtk_status(),"pxpipe":tuning::pxpipe_status()},
-            "values":values,"mcp":servers,"skills":skills,"instructions":session::user_file(),
+            "global_conversation_settings":true,"values":values,"mcp":servers,"skills":skills,
+            "instructions":session::user_file(),
             "home":auth::home(),"version":VERSION,"paths":{"config":session::settings_path(),
             "sessions":session::sessions_dir()}}))
     }
     pub(super) fn settings_post(&self, action: &str, d: &Value) -> Result<Value> {
         let service = s(d, "service");
         match action {
-            "settings" => preference(d)?,
+            "settings" => {
+                preference(d)?;
+                self.refresh_preferences();
+            }
             "login" if service == "chatgpt" || OAuth::from_id(service).is_some() => {
                 return self.signin.lock().unwrap().start(OAuth::from_id(service));
             }

@@ -11,8 +11,10 @@ use crate::util::truthy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+mod calls;
 
 pub struct Chat;
 
@@ -518,7 +520,8 @@ impl Chat {
         out
     }
 
-    pub fn from_json(data: &Value) -> Value {
+    /// `used`: the tool-call IDs of the transcript, which a made-up one must not repeat.
+    pub fn from_json(data: &Value, used: &HashSet<String>) -> Value {
         let choice =
             data.get("choices").and_then(Value::as_array).and_then(|a| a.first()).cloned().unwrap_or(json!({}));
         let msg = choice.get("message").cloned().unwrap_or(json!({}));
@@ -526,7 +529,11 @@ impl Chat {
         out.insert("role".into(), json!("assistant"));
         out.insert("content".into(), msg.get("content").filter(|c| truthy(Some(c))).cloned().unwrap_or(json!("")));
         if truthy(msg.get("tool_calls")) {
-            out.insert("tool_calls".into(), msg["tool_calls"].clone());
+            let mut list = msg["tool_calls"].clone();
+            if let Some(list) = list.as_array_mut() {
+                calls::fill_ids(list, used);
+            }
+            out.insert("tool_calls".into(), list);
         }
         let reasoning = msg
             .get("reasoning_content")
@@ -548,12 +555,12 @@ impl Chat {
                "incomplete_details": if finish == "length" { json!({"reason": "length"}) } else { Value::Null }})
     }
 
-    pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallError> {
+    pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks, used: &HashSet<String>) -> Result<Value, CallError> {
         let (mut content, mut reasoning) = (String::new(), String::new());
         let mut model = Value::Null;
         let mut finish: Option<String> = None;
         let mut reasoning_details: Vec<Value> = vec![];
-        let mut calls: BTreeMap<i64, Value> = BTreeMap::new();
+        let mut calls = calls::Assembler::default();
         let mut usage = json!({});
         let (mut done, mut started_reasoning, mut refused) = (false, false, false);
         while let Some((_event, data)) = sse.next_event()? {
@@ -612,42 +619,7 @@ impl Chat {
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                         for tc in tcs {
-                            let idx = tc.get("index").and_then(Value::as_i64).unwrap_or(calls.len() as i64);
-                            let slot = calls.entry(idx).or_insert_with(
-                                || json!({"id": null, "type": "function", "function": {"name": "", "arguments": ""}}),
-                            );
-                            if truthy(tc.get("id")) {
-                                slot["id"] = tc["id"].clone();
-                            }
-                            if let Some(f) = tc.get("function") {
-                                if let Some(add) = f.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                                    if let Some(Value::String(cur)) = slot["function"].get_mut("name") {
-                                        cur.push_str(add);
-                                    }
-                                }
-                                if let Some(add) = f.get("arguments").and_then(Value::as_str).filter(|s| !s.is_empty())
-                                {
-                                    if let Some(Value::String(cur)) = slot["function"].get_mut("arguments") {
-                                        cur.push_str(add);
-                                    }
-                                }
-                            }
-                            // Keep vendor tool-call fields (e.g. Gemini `extra_content.google.thought_signature`).
-                            if let Some(o) = tc.as_object() {
-                                for (k, v) in o {
-                                    if ["index", "id", "type", "function"].contains(&k.as_str()) || v.is_null() {
-                                        continue;
-                                    }
-                                    match (v, slot.get_mut(k)) {
-                                        (Value::Object(new), Some(Value::Object(old))) => {
-                                            for (nk, nv) in new {
-                                                old.insert(nk.clone(), nv.clone());
-                                            }
-                                        }
-                                        _ => slot[k] = v.clone(),
-                                    }
-                                }
-                            }
+                            calls.add(tc)?;
                         }
                     }
                     if let Some(f) = choice.get("finish_reason").and_then(Value::as_str).filter(|f| !f.is_empty()) {
@@ -664,6 +636,7 @@ impl Chat {
         }
         hooks.on_stream("response.output_item.done", &json!({}))?;
         hooks.on_stream("response.completed", &json!({}))?;
+        let calls = calls.finish(used);
         let mut msg = Map::new();
         msg.insert("role".into(), json!("assistant"));
         msg.insert(
@@ -677,17 +650,7 @@ impl Chat {
             },
         );
         if !calls.is_empty() {
-            let list: Vec<Value> = calls
-                .into_values()
-                .enumerate()
-                .map(|(n, mut c)| {
-                    if !truthy(c.get("id")) {
-                        c["id"] = json!(format!("call_{n}"));
-                    }
-                    c
-                })
-                .collect();
-            msg.insert("tool_calls".into(), Value::Array(list));
+            msg.insert("tool_calls".into(), Value::Array(calls));
         }
         if !reasoning.is_empty() {
             msg.insert("reasoning_content".into(), json!(reasoning));
@@ -717,7 +680,7 @@ impl Chat {
             Answer::Stream(mut s) => {
                 let ra = s.retry_after;
                 let mut sse = Sse::new(&mut s);
-                Chat::read_stream(&mut sse, hooks).map_err(|e| with_header_retry(e, ra))
+                Chat::read_stream(&mut sse, hooks, &calls::used_ids(req.items)).map_err(|e| with_header_retry(e, ra))
             }
             Answer::Json(v) => {
                 // A service that ignored "stream" answers with one JSON response, which must be a finished one.
@@ -731,7 +694,7 @@ impl Chat {
                         })
                         .unwrap_or(false)
                 })?;
-                Ok(Chat::from_json(&data))
+                Ok(Chat::from_json(&data, &calls::used_ids(req.items)))
             }
         }
     }

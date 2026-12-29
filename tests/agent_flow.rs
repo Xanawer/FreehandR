@@ -1217,3 +1217,40 @@ fn listing_models_at_another_address_does_not_send_the_openai_key() {
     let sent: Vec<Option<&str>> = reqs.iter().map(|r| r.header("authorization")).collect();
     assert_eq!(sent, [None, Some(&*format!("Bearer {KEY}"))]);
 }
+
+#[test]
+fn scripted_turns_leave_the_history_and_file_checkpoints_a_later_session_needs() {
+    let home = test_home!();
+    let fake = serve(vec![
+        responses_call("c", "echo made > made"),
+        responses_text("first answer"),
+        responses_text("second answer"),
+    ]);
+    let config = json!({"api_base": format!("{}/v1", fake.base), "api_key_env": KEY_ENV, "model": "gpt-6.1-sol"});
+    freehand::util::write_json(&home.join("config.json"), &config).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"));
+        cmd.args(args).current_dir(work.path()).env("FREEHAND_HOME", &home).output().unwrap()
+    };
+    assert!(run(&["-p", "first question"]).status.success());
+    let d = freehand::session::all_sessions().remove(0).path;
+    let id = d.file_name().unwrap().to_string_lossy().into_owned();
+    let records = || freehand::util::read_json(&d.join("messages.json")).unwrap();
+    // A turn refused because another one runs has no place in the history.
+    let lock = freehand::util::FileLock::try_exclusive(&d.join(".state/session.lock")).unwrap().unwrap();
+    assert_eq!(run(&["-p", "not this one", "--resume", &id]).status.code(), Some(2));
+    drop(lock);
+    assert!(run(&["-p", "second question", "--resume", &id]).status.success());
+    let saved = records();
+    let said: Vec<_> = saved.as_array().unwrap().iter().map(|r| r["text"].as_str().unwrap()).collect();
+    assert_eq!(said, ["first question", "second question"]);
+    assert_eq!(saved[0]["items"], 0);
+    assert!(saved[1]["items"].as_i64().unwrap() > 1);
+    let journal = std::fs::read_to_string(d.join("log/journal.jsonl")).unwrap();
+    assert_eq!(journal.lines().filter(|l| l.contains("\"kind\": \"user\"")).count(), 2, "{journal}");
+    let store = freehand::snapshots::Snapshots::new(&d, work.path());
+    let start = saved[0]["commit"].as_str().unwrap();
+    store.restore_to(start, true, false).unwrap();
+    assert!(!work.path().join("made").exists());
+}

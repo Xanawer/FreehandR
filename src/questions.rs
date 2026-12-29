@@ -21,20 +21,23 @@ pub fn spec() -> Value {
         // Responses may otherwise require request_id even when asking a new question.
         "strict": false,
         "description":
-            "Ask the user for missing information, preferences, clarification, or approval. \
-             Send one to three short, self-contained questions together. Each question accepts one option or a \
-             free-text answer. By default this returns immediately; continue independent work. \
-             Replies arrive as user messages unless you wait for them as a tool result. \
-             Requests without a draft expire when you finish the turn. If you need an answer, pass only \
-             request_id and wait=true before finishing instead of asking again. While questions are pending, \
-             use append=true only for new, independent questions. Silence is not consent.",
+            "Ask the user only when missing information, preferences, or genuine ambiguity cannot be resolved \
+             by exploration and would materially affect the outcome. Prefer reasonable assumptions over routine \
+             confirmation. Send one to three short, self-contained questions together; each accepts one option \
+             or free text. Set wait=true to wait for the reply now, or leave wait=false (default) to get a \
+             request_id and keep working on independent steps while replies arrive as user messages. If you \
+             later need an answer from a pending request, pass only request_id and wait=true instead of asking \
+             again. Unanswered requests without a draft expire when you finish the turn. While questions are \
+             pending, use append=true only for new, independent questions.",
         "parameters": {
             "type": "object",
             "properties": {
                 "wait": {"type": "boolean",
                     "description": "Wait for the answers instead of continuing. Default false."},
                 "request_id": {"type": "string",
-                    "description": "Wait for a pending request. Omit questions and append."},
+                    "description":
+                        "Pending request ID from an earlier wait=false call. \
+                         Pass with wait=true and omit questions and append."},
                 "append": {"type": "boolean",
                     "description": "Ask a separate group without replacing pending questions."},
                 "questions": {

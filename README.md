@@ -441,7 +441,9 @@ opens your browser. `freehand mcp login NAME` does it ahead of time (`--no-brows
 server's final address: redirects are not followed. Freehand tells the model the configured server
 names and how to use the CLI through Bash. It keeps the same single model tool.
 
-Suggested next questions in the desktop and browser use a separate request when you enable
+Progress updates, the model's questions and suggested next questions are one setting each for every conversation.
+A change applies to open ones after the turn in progress. Suggested next questions in the desktop and browser use a
+separate request when you enable
 `"next_question": true`. Model prices and limits are read from
 models.dev at most once a day, and `freehand models --sync` fetches them now. `freehand check`
 runs a live provider test that can incur charges. `freehand stats` and `freehand doctor` work offline.

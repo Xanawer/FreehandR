@@ -143,9 +143,11 @@ pub(super) fn patch(data: &Value) -> Result<Value> {
                     if !newer(&tx, &format!("{key}\x1f{name}"), client, seq)? {
                         continue;
                     }
-                    if item.is_null() {
-                        merged.as_object_mut().unwrap().remove(name);
-                    } else {
+                    // The page drops the oldest text drafts, in the order of the keys, also after it is loaded again.
+                    if item.is_null() || key == "freehand.drafts" {
+                        merged.as_object_mut().unwrap().shift_remove(name);
+                    }
+                    if !item.is_null() {
                         merged[name] = item.clone();
                     }
                 }

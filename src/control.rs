@@ -81,6 +81,7 @@ impl Session {
         agent.steerable = true;
         hooks::attach(&mut agent, cwd);
         agent.start()?;
+        crate::session::apply_conversation_settings(&mut agent);
         let work = agent.cfg.get("workdir").and_then(Value::as_str).map(Path::new).unwrap_or(cwd);
         let snaps = Snapshots::new(dir, work);
         Ok(Self {
@@ -118,6 +119,7 @@ impl Session {
 
     pub fn turn(&mut self, asked: &str, images: Images, emit: Listener, end: impl FnOnce(&Path, &Outcome)) -> Outcome {
         self.agent.sync();
+        crate::session::apply_conversation_settings(&mut self.agent);
         let asked = if asked.trim().is_empty() { "(see the image)" } else { asked.trim() };
         let text = self.context() + asked;
         self.run(asked, Prompt::from(&text), images, emit, end)
@@ -126,6 +128,7 @@ impl Session {
     /// Send the failed model call of `turn` again. Its message is not sent twice.
     pub fn resume(&mut self, turn: i64, emit: Listener, end: impl FnOnce(&Path, &Outcome)) -> Outcome {
         self.agent.sync();
+        crate::session::apply_conversation_settings(&mut self.agent);
         self.run("Try again", Prompt::resume(turn), vec![], emit, end)
     }
 

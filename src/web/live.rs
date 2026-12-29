@@ -453,6 +453,7 @@ impl Conversation {
             "archived":flags("archived"),"model":cfg.get("model"),"reasoning_effort":cfg.get("reasoning_effort"),
             "efforts":session::model_efforts(cfg,pending),"compaction":cfg.get("compaction"),
             "progress_updates":cfg.get("progress_updates")==Some(&Value::Bool(true)),
+            "request_user_input":cfg.get("request_user_input").is_none_or(|v| v == &Value::Bool(true)),
             "next_question":cfg.get("next_question")==Some(&Value::Bool(true)),"suggestion_turn":v.suggestion,
             "provider":key("provider"),"models_scope":models::scope(cfg),
             "connection":cfg.get("connection_id").and_then(Value::as_str).unwrap_or("current"),

@@ -3,35 +3,23 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Preferences {
-    defaults_only: bool,
     confirming: bool,
-    progress: bool,
-    question: bool,
     titles: Option<String>,
 }
 
 impl Preferences {
     pub(super) fn load() -> Self {
         let settings = session::load_settings();
-        Self {
-            progress: settings.get("progress_updates").and_then(|v| v.as_bool()).unwrap_or(true),
-            question: settings.get("next_question").and_then(|v| v.as_bool()).unwrap_or(false),
-            titles: session::title_preference(&settings).map(str::to_owned),
-            ..Default::default()
-        }
+        Self { confirming: false, titles: session::title_preference(&settings).map(str::to_owned) }
     }
 
-    fn toggle(&mut self, ui: &mut Ui, chat: &mut Chat, key: &str, on: bool, p: &Palette) -> Result<(), String> {
-        let current = !self.defaults_only && chat.dir.is_some();
-        let pending = current.then(|| chat.pending_communication(key)).flatten();
-        let active =
-            if current { pending.or_else(|| chat.cfg.get(key).and_then(|v| v.as_bool())).unwrap_or(false) } else { on };
+    fn toggle(&mut self, ui: &mut Ui, chat: &mut Chat, key: &str, active: bool, p: &Palette) -> Result<(), String> {
         let (label, detail) = match key {
             "progress_updates" => ("Progress updates", "Brief updates while the model works"),
+            "request_user_input" => ("Proactive questions", "Let the model ask you questions while it works"),
             _ => ("Next question", "Suggest a message after a reply · extra request"),
         };
         let mut changed = false;
-        let detail = if pending.is_some() { "Applies after the current turn" } else { detail };
         detail_row(ui, label, detail, p, |ui| {
             let mut value = if active { "on" } else { "off" }.to_string();
             segmented(ui, &mut value, &[("off", "Off"), ("on", "On")], p);
@@ -46,7 +34,7 @@ impl Preferences {
                 Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
                     body(
                         ui,
-                        "Each suggestion sends recent conversation text to this conversation’s model in a \
+                        "Each suggestion sends recent conversation text to that conversation’s model in a \
                         separate request. This can increase costs. These charges are outside the conversation’s cost \
                         counter. Cancelling cannot undo charges. Suggestions never send themselves.",
                         p,
@@ -65,31 +53,22 @@ impl Preferences {
             }
         }
         if changed {
-            chat.set_communication(key, !active, current)?;
-            if key == "progress_updates" {
-                self.progress = !active;
-            } else {
-                self.question = !active;
-            }
+            chat.set_communication(key, !active)?;
         }
         Ok(())
     }
 
     fn controls(&mut self, ui: &mut Ui, chat: &mut Chat, signed_in: bool, p: &Palette) -> Result<(), String> {
-        if chat.dir.is_some() {
-            setting_row(ui, "Apply changes to", p, |ui| {
-                let mut selected = if self.defaults_only { "new" } else { "current" }.to_string();
-                segmented(ui, &mut selected, &[("current", "This + new"), ("new", "New only")], p);
-                if (selected == "new") != self.defaults_only {
-                    self.defaults_only = selected == "new";
-                    self.confirming = false;
-                }
-            });
+        for (key, on) in session::conversation_settings().unwrap_or_default() {
+            self.toggle(ui, chat, key, on, p)?;
             hairline(ui, p);
         }
-        self.toggle(ui, chat, "progress_updates", self.progress, p)?;
-        hairline(ui, p);
-        self.toggle(ui, chat, "next_question", self.question, p)?;
+        let hint = if chat.busy() {
+            "These apply to every conversation. A running turn keeps the choices it started with."
+        } else {
+            "These apply to every conversation."
+        };
+        Frame::new().inner_margin(Margin::symmetric(14, 6)).show(ui, |ui| body(ui, hint, p));
         hairline(ui, p);
         let current = self.titles.as_deref().unwrap_or(session::default_title_mode(signed_in));
         let mut titles = current.to_owned();
@@ -208,10 +187,12 @@ mod tests {
 
     #[test]
     fn accepting_a_cached_question_edits_the_composer_without_triggering_send() {
+        let Some(home) = crate::common::isolated(|_| {}) else { return };
+        util::write_json(&home.join("config.json"), &json!({"next_question":true})).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let save = |path: &str, data| util::write_json(&dir.join(path), &data).unwrap();
-        save("config.json", json!({"next_question":true, "auth":"none", "api_base":"http://127.0.0.1:1"}));
+        save("config.json", json!({"auth":"none", "api_base":"http://127.0.0.1:1"}));
         save(".state/workbench.json", json!({"turn_id":"test", "outcome":"replied"}));
         let words = "Continue with 你好";
         save(".state/suggestion.json", json!({"turn":"test","status":"ready","text":words}));
