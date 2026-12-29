@@ -809,8 +809,12 @@
         }
         // The destination is named before it is confirmed, and the server pushes only there.
         const plan = await request("git-push-plan", { upstream }, sid);
-        const to = plan.to + (plan.repo ? ` (${plan.repo})` : "");
-        if (await danger("Push", `Push ${data.branch} to ${to}? ${about}`, "Push")) {
+        if (plan.branch !== data.branch) {              // switched in a terminal since this panel was drawn
+          toast(`The branch is ${plan.branch} now. Nothing was pushed.`);
+          await refresh();
+          return;
+        }
+        if (await danger("Push", `Push ${plan.branch} to ${plan.to} (${plan.repo})? ${about}`, "Push")) {
           await op("push", { confirm: true, upstream, expect: plan.id });
         }
       };

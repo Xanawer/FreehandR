@@ -2027,6 +2027,7 @@ fn a_pull_request_names_the_repository_its_commits_are_in() {
                 log.display()
             ),
         ),
+        ("ssh", "[ \"$1 $3\" = \"-G work\" ] && echo hostname ssh.github.com".to_string()),
     ] {
         let path = bin.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -2081,16 +2082,33 @@ fn a_pull_request_names_the_repository_its_commits_are_in() {
     // A commit since makes it a push, which was not confirmed.
     commit();
     refused("create-pr", &opened["pr_id"], "", "not what you confirmed");
-    // Something to push: it goes to the fork, and the request is from there.
+    // Something to push: it goes to the fork, and the request is from there. Not into another branch or repository
+    // than the ones confirmed.
+    let shown = summary();
+    git(&["update-ref", "refs/remotes/origin/stable", "refs/remotes/origin/main"]);
+    git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/stable"]);
+    refused("create-pr", &shown["pr_id"], "", "into stable at github.com/team/project");
+    git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+    git(&["remote", "set-url", "origin", "https://github.com/elsewhere/project.git"]);
+    refused("create-pr", &shown["pr_id"], "", "into main at github.com/elsewhere/project");
+    git(&["remote", "set-url", "origin", "https://github.com/team/project.git"]);
     let ran = create();
+    assert!(ran.contains("gh pr create --repo github.com/team/project --head"), "{ran}");
     assert!(ran.contains("-- fork refs/heads/topic:refs/heads/topic"), "{ran}");
     assert!(ran.contains("--head person:topic --base main"), "{ran}");
     // The address changes after the confirmation, also with a commit still to be made.
     let shown = summary();
     git(&["remote", "set-url", "fork", "git@github.com:other/project.git"]);
     std::fs::write(app.cwd.join("new"), "x").unwrap();
-    for (action, message) in [("create-pr", ""), ("create-pr", "m"), ("commit-push", "m"), ("push-auto", "")] {
-        refused(action, &shown["push_id"], message, "github.com/other/project");
+    let actions = [
+        ("create-pr", "", "pr_id"),
+        ("create-pr", "m", "pr_commit_id"),
+        ("commit-push", "m", "push_id"),
+        ("push-auto", "", "push_id"),
+    ];
+    for (action, message, id) in actions {
+        assert!(shown[id].is_string());
+        refused(action, &shown[id], message, "github.com/other/project");
         refused(action, &Value::Null, message, "not what you confirmed");
     }
     // Git would push to both of these.
@@ -2113,11 +2131,61 @@ fn a_pull_request_names_the_repository_its_commits_are_in() {
     // A branch that follows main would be pushed into it. That is no way to ask for a review.
     git(&["branch", "-q", "--set-upstream-to=origin/main"]);
     let state = summary();
-    assert_eq!((&state["quick"]["action"], &state["to_base"]), (&Value::Null, &json!(true)));
+    assert!(state["quick"]["action"].is_null() && state["to_base"].is_string());
     refused("create-pr", &state["push_id"], "", "straight into the branch");
     std::fs::write(app.cwd.join("new"), "x").unwrap();
     assert_eq!(summary()["quick"]["action"], "commit");
     refused("create-pr", &state["push_id"], "m", "straight into the branch");
+    // The same where the remote's default branch is not known: with no main here, and with one that is only a guess.
+    std::fs::remove_file(app.cwd.join("new")).unwrap();
+    git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+    git(&["update-ref", "refs/remotes/origin/develop", "refs/remotes/origin/main"]);
+    git(&["branch", "-q", "--set-upstream-to=origin/develop"]);
+    for local in ["main", "kept"] {
+        if local == "kept" {
+            git(&["branch", "-q", "-m", "main", "kept"]);
+            git(&["branch", "-q", "--set-upstream-to=origin/main"]);
+        }
+        let state = summary();
+        assert_eq!(state["default"], if local == "main" { "main" } else { "" });
+        assert!(state["quick"]["action"].is_null() && state["pr_id"].is_null(), "{state}");
+        refused("create-pr", &state["push_id"], "", "git remote set-head");
+        refused("create-pr", &state["push_id"], "m", "git remote set-head");
+    }
+    // Under its own name it can be pushed. A request still needs a branch to go into.
+    git(&["branch", "-q", "--unset-upstream"]);
+    assert_eq!(summary()["quick"]["action"], "push");
+    git(&["branch", "-q", "-m", "kept", "main"]);
+    assert_eq!(summary()["quick"]["action"], "push-pr");
+    assert!(create().contains("refs/heads/topic:refs/heads/topic"));
+    // A host that only the person's SSH configuration knows.
+    git(&["remote", "set-url", "origin", "git@work:team/project.git"]);
+    assert!(create().contains("gh pr create --repo github.com/team/project --head topic"));
+}
+
+#[test]
+fn an_error_after_the_commit_says_that_it_was_made_and_a_push_plan_names_its_branch() {
+    let app = App::start(None);
+    init_repo(&app);
+    let bare = app.home.join("bare.git");
+    project_git(&app.home, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    project_git(&app.cwd, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let hook = app.cwd.join(".git/hooks/post-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ngit remote set-url origin /elsewhere\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(app.cwd.join("new"), "x").unwrap();
+    let id = new_session(&app);
+    let plan = || app.get(&format!("/api/workbench/git-push-plan?session={id}"));
+    let first = plan();
+    assert_eq!(first["branch"], project_git(&app.cwd, &["branch", "--show-current"]).trim());
+    let push = json!({"session":id,"action":"commit-push","confirm":true,"expect":first["id"],"message":"made"});
+    let (status, err) = app.post("/api/workbench/git", push);
+    assert!(status == 409 && err["error"].as_str().unwrap().contains("The commit was made, but nothing was pushed"));
+    assert_eq!(project_git(&app.cwd, &["log", "-1", "--format=%s"]).trim(), "made");
+    assert_eq!(project_git(&bare, &["for-each-ref"]), "");
+    project_git(&app.cwd, &["switch", "-q", "-c", "second"]);
+    assert_eq!(plan()["branch"], "second");
 }
 
 #[test]
@@ -2138,6 +2206,28 @@ fn a_turn_whose_pause_could_not_be_saved_is_not_offered_for_undo() {
     drop(slow);
     assert_eq!(app.post(&format!("{path}/undo"), json!({})).0, 409);
     assert!(app.cwd.join("made").exists() && app.cwd.join("mine").exists());
+}
+
+#[test]
+fn stopping_before_the_first_command_does_not_wait_for_a_slow_snapshot() {
+    let ask = json!({"wait": true, "questions": [{"title": "Go on?"}]});
+    let fake = serve(vec![responses_ask("q", ask), responses_call("c", "echo a > made")]);
+    let app = App::start(Some(&fake));
+    let path = format!("/api/sessions/{}", new_session(&app));
+    app.ok(&format!("{path}/message"), json!({"text":"ask me"}));
+    let id = asked(&app, &path, "Go on?");
+    std::fs::write(app.cwd.join("mine"), "important").unwrap();
+    let store = std::fs::read_dir(app.home.join("snapshots")).unwrap().flatten().find(|d| d.path().is_dir()).unwrap();
+    let slow = util::FileLock::exclusive(&store.path().join("freehand.lock")).unwrap();
+    app.ok(&format!("{path}/answer"), json!({"id":id,"answers":["Yes"]}));
+    wait_for("the second request", || fake.requests.lock().unwrap().len() == 2);
+    std::thread::sleep(Duration::from_millis(300)); // now the pause is being saved
+    app.ok(&format!("{path}/interrupt"), json!({}));
+    app.wait_idle(&path); // the store is still held
+    assert!(!app.cwd.join("made").exists());
+    drop(slow);
+    app.post(&format!("{path}/undo"), json!({}));
+    assert_eq!(std::fs::read_to_string(app.cwd.join("mine")).unwrap(), "important");
 }
 
 #[test]

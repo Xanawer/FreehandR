@@ -432,7 +432,7 @@ impl Hub {
                 confirm(d, "Confirm the remote operation.")?;
                 if op == "push" {
                     let upstream = Some(s(d, "upstream")).filter(|u| !u.is_empty());
-                    flow::push(root, upstream, d["expect"].as_str())?
+                    flow::push(root, upstream, d["expect"].as_str(), false)?
                 } else if op == "pull" {
                     long(root, &["pull", "--ff-only"])?
                 } else {

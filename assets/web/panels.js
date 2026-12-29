@@ -181,7 +181,8 @@
       const how = s.gh ? tr("with the GitHub CLI (gh)", "使用 GitHub CLI（gh）")
         : tr("on the repository's web page, where you write it", "在仓库网页上，由你填写");
       // The push can go to a fork. The request is opened in the repository the branch follows.
-      const pushes = message || !s.upstream || s.ahead, into = `${s.remote}/${s.default}`;
+      const pushes = message || !s.upstream || s.ahead, into = `${s.remote}/${s.default}`
+        + (s.pr_repo ? ` (${s.pr_repo})` : "");
       if (!await sure(tr("Open a pull request?", "发起 PR？"), pushes
         ? tr(`${s.branch} is pushed to ${to} and a pull request into ${into} is opened ${how}.`,
           `${s.branch} 将推送到 ${to}，并${how}向 ${into} 发起 PR。`)
@@ -189,7 +190,7 @@
           `将${how}从 ${s.upstream} 向 ${into} 发起 PR。`),
       tr("Continue", "继续"))) return;
       result = await post("git", { action: "create-pr", message, confirm: true,
-        expect: message ? expect : s.pr_id || undefined });
+        expect: (message ? s.pr_commit_id : s.pr_id) || undefined });
       if (result.url) openUrl(result.url);
       toast(result.created ? tr("Pull request opened", "PR 已创建") : tr("Opened the pull request page",
         "已打开 PR 页面"));

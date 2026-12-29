@@ -246,12 +246,17 @@ impl Checkpoint {
 
     /// The checkpoint, unless what the person did in this turn could not be kept apart.
     fn offered(&self, agent: &mut Agent) -> Option<String> {
-        let id = self.ended(agent)?;
-        if self.pauses.lock().unwrap().failed {
-            self.forget_later(agent, id);
-            return None;
+        if !self.pauses.lock().unwrap().failed {
+            return self.ended(agent);
         }
-        Some(id)
+        // Before anything that waits for the store, also when the person stopped the turn before its first command.
+        agent.tools_gate = None;
+        agent.boundary = None;
+        let id = self.turn.progress.lock().unwrap().commit.clone().flatten();
+        if let Some(id) = id {
+            self.forget_later(agent, id);
+        }
+        None
     }
 
     /// The snapshot that was too slow can still hold the store. The turn ends without waiting for it; whoever needs the
