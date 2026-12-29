@@ -352,3 +352,28 @@ fn a_stale_window_cannot_send_again_what_another_one_went_past_even_after_an_edi
         assert_eq!((sent.matches("two").count(), sent.contains("one, edited")), (1, !damaged), "{sent}");
     }
 }
+
+#[test]
+fn a_request_with_too_many_bytes_is_not_taken_for_a_full_context() {
+    test_home!();
+    let detail = "Request Entity Too Large";
+    let fake = serve(vec![Reply::Status(413, json!({"error": {"message": detail}}).to_string())]);
+    let (_tmp, _root, mut a) = start(&fake, json!({"model": "gpt-6.1-sol"}));
+    long(&mut a);
+    let before = a.items.clone();
+    let (status, why) = a.run_turn(true).unwrap();
+    assert_eq!(status, "error");
+    assert!(why.contains("HTTP 413") && why.contains(detail) && why.contains("smaller attachments"), "{why}");
+    assert_eq!((a.items.clone(), fake.requests.lock().unwrap().len()), (before, 1), "nothing summarized or retried");
+}
+
+#[test]
+fn a_token_limit_answered_with_413_is_still_summarized() {
+    test_home!();
+    let full = Reply::Status(413, r#"{"error": {"code": "context_length_exceeded", "message": "too long"}}"#.into());
+    let fake = serve(vec![full, responses_text("checkpoint"), responses_text("went on")]);
+    let (_tmp, _root, mut a) =
+        start(&fake, json!({"model": "gpt-6.1-sol", "compaction": {"keep_recent_tokens": 1500}}));
+    long(&mut a);
+    assert_eq!(a.run_turn(true).unwrap().1, "went on");
+}

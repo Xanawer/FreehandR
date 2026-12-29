@@ -391,20 +391,20 @@ pub fn prompt(items: &[Value], provider: &str, previous: &str, split: bool) -> S
 }
 
 /// Whether a failed call says the context did not fit.
-pub fn overflow(status: u16, code: Option<&str>, body: &str) -> bool {
+/// HTTP 413 alone is a limit in bytes. Some services also use it for a limit in tokens, which their text says.
+pub fn overflow(code: Option<&str>, body: &str) -> bool {
     static RATE: OnceLock<Regex> = OnceLock::new();
     static OVER: OnceLock<Regex> = OnceLock::new();
     if RATE.get_or_init(|| Regex::new(r"(?i)rate limit|too many requests|throttl").unwrap()).is_match(body) {
         return false;
     }
-    status == 413
-        || code == Some("context_length_exceeded")
+    code == Some("context_length_exceeded")
         || OVER
             .get_or_init(|| {
                 Regex::new(concat!(
                     r"(?i)context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|",
                     r"maximum context|prompt (?:is )?too long|input token count.*exceeds|maximum prompt length|",
-                    r"exceeded model token limit|context window exceeds|reduce the length of the messages|",
+                    r"prompt token limit exceeded|exceeded model token limit|context window exceeds|reduce the length of the messages|",
                     r"exceeds the available context size|exceeded the model's context size",
                 ))
                 .unwrap()
@@ -460,9 +460,10 @@ mod tests {
 
     #[test]
     fn overflow_messages() {
-        assert!(overflow(400, None, "This model's maximum context length is 8192 tokens"));
-        assert!(overflow(413, None, ""));
-        assert!(!overflow(429, None, "rate limit: maximum context"));
+        assert!(overflow(None, "This model's maximum context length is 8192 tokens"));
+        assert!(overflow(None, "Copilot prompt token limit exceeded (205,000 > 200,000 tokens)."));
+        assert!(!overflow(None, "Payload too large (independent of context window)"));
+        assert!(!overflow(None, "rate limit: maximum context"));
     }
 
     #[test]

@@ -1660,7 +1660,7 @@ async function fileMenu(anchor, sid, path, extra = []) {
 }
 
 function fileClick(event) {
-  const target = event.target.closest("[data-file], img.md-img[data-path]");
+  const target = event.target.closest("[data-file], img.md-img[role=button]");
   if (!target) return;
   event.preventDefault();
   if (!view.session) { toast("Open a session to use this file."); return; }
@@ -1943,15 +1943,24 @@ function showPictures(pictures, at) {
 }
 
 function bindReplyImages(node) {
-  for (const img of node.querySelectorAll("img.md-img:not([src])")) {
+  for (const img of node.querySelectorAll("img.md-img")) {
     if (!view.session) { img.replaceWith(img.alt || img.dataset.path); continue; }
+    // A streamed link can finish around an already loaded picture. Only standalone pictures own a preview action.
+    if (img.closest("a, button")) {
+      for (const attr of ["title", "tabindex", "role", "aria-label"]) img.removeAttribute(attr);
+    } else if (!img.hasAttribute("role")) {
+      img.title = img.dataset.path;
+      img.tabIndex = 0;
+      img.setAttribute("role", "button");
+      img.setAttribute("aria-label", `Preview ${img.alt || baseName(img.dataset.path)}`);
+    }
+    if (img.hasAttribute("src")) continue;
     img.loading = "lazy";
-    img.title = img.dataset.path;
-    img.tabIndex = 0;
-    img.setAttribute("role", "button");
-    img.setAttribute("aria-label", `Preview ${img.alt || baseName(img.dataset.path)}`);
     img.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); img.click(); }
+      if (img.getAttribute("role") === "button" && (event.key === "Enter" || event.key === " ")) {
+        event.preventDefault();
+        img.click();
+      }
     });
     img.addEventListener("error", () => {
       const fallback = el("code", "md-img-error", img.dataset.path);
