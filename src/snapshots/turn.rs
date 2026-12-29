@@ -16,6 +16,13 @@ use std::time::{Duration, Instant};
 /// Checkpoints still being saved, by the session's index file. Several objects can open one session.
 static SAVING: LazyLock<Mutex<HashMap<PathBuf, JoinHandle<()>>>> = LazyLock::new(Default::default);
 
+/// Held to change a messages.json: a checkpoint can end while the person goes back in the conversation.
+static RECORDS: Mutex<()> = Mutex::new(());
+
+pub(crate) fn records() -> std::sync::MutexGuard<'static, ()> {
+    RECORDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Wait for the checkpoint a finished turn of this session left to its worker.
 pub(crate) fn settle(index: &Path) {
     let worker = SAVING.lock().unwrap().remove(index);
@@ -55,6 +62,7 @@ struct Turn {
 
 impl Turn {
     fn append(&self, commit: Option<&str>) -> usize {
+        let _guard = records();
         let mut records = entries(&self.messages);
         let slot = records.len();
         if !self.resuming {
@@ -68,6 +76,7 @@ impl Turn {
 
     /// Only fill in the turn's own record: the person may have gone back, or sent another message, meanwhile.
     fn fill(&self, slot: usize, commit: &str) {
+        let _guard = records();
         let mut records = entries(&self.messages);
         if !self.resuming && records.get(slot) == Some(&self.message) {
             records[slot]["commit"] = json!(commit);
@@ -147,7 +156,7 @@ impl Pauses {
         }
         // Without a checkpoint there is nothing to keep apart. A command has waited for it already.
         let Some(start) = turn.progress.lock().unwrap().commit.clone().flatten() else { return };
-        match store.boundary() {
+        match store.boundary(&start) {
             Ok(now) if step == Step::Asking => self.open = Some(Some(now)),
             Ok(now) => {
                 let before = self.open.take().flatten().unwrap_or_else(|| self.last(&start));

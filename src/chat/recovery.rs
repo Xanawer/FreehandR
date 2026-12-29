@@ -99,7 +99,7 @@ impl Chat {
     pub fn branch(&mut self, turn: usize) -> Result<PathBuf, String> {
         let _lock = self.lock_displayed()?;
         let agent = self.agent.as_ref().unwrap();
-        Timeline::read(&agent.h).branch(&agent.h, &agent.items, turn)
+        Timeline::settled(&agent.h).branch(&agent.h, &agent.items, turn)
     }
 }
 
@@ -177,7 +177,7 @@ impl RewindRequest {
         }
         let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
         let items = data.get("items").unwrap_or(&data).as_array().ok_or(CHANGED)?;
-        let t = Timeline::read(dir);
+        let t = Timeline::settled(dir);
         let user = t.shown.get(self.n).ok_or("There is no such message to go back to.")?;
         let cut = t.cut(items, self.n);
         let mut draft = Draft::plain(s(user, "text"));
@@ -235,7 +235,7 @@ impl Chat {
         let work = self.workdir().to_owned();
         let agent = self.agent.as_mut().unwrap();
         let t = &review.timeline;
-        if req.sha != agent.transcript_sha || *t != Timeline::read(&agent.h) || req.work != work {
+        if req.sha != agent.transcript_sha || *t != Timeline::settled(&agent.h) || req.work != work {
             return Err(CHANGED.into());
         }
         let talk = scope != Rewind::Files;
@@ -244,12 +244,12 @@ impl Chat {
             can_restore(&agent.h, &work, &review.folder)?;
             review.folder.apply(review.plan.take().ok_or(CHANGED)?, false).map_err(|e| e.to_string())?
         } else {
-            t.commit(req.n).and_then(|id| review.folder.changes_since(id).ok()).unwrap_or_default()
+            vec![]
         };
         self.question = None;
         let cut = review.cut.filter(|_| talk);
         crate::background::suggestion::invalidate(&agent.h, None);
-        t.rewind(agent, req.n, cut, code, &changes).map_err(|e| e.to_string())?;
+        t.rewind(agent, req.n, cut, &changes).map_err(|e| e.to_string())?;
         if talk {
             self.titling.cancel();
             self.named = None;

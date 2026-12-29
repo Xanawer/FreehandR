@@ -343,10 +343,10 @@ impl Snapshots {
         super::settle(&self.index);
         let _guard = self.lock()?;
         let list = self.entries();
-        let at = list
-            .iter()
-            .position(|v| v["commit"] == commit)
-            .ok_or_else(|| Error::Failed("Unknown checkpoint.".into()))?;
+        let at = list.iter().position(|v| v["commit"] == commit).ok_or_else(|| {
+            let gone = "That file checkpoint is no longer in this session; only the conversation can go back.";
+            Error::Failed(gone.into())
+        })?;
         let rows = &list[at..];
         if rows.iter().any(|e| e["end"].as_str().is_none()) {
             if require_end || rows.iter().any(|e| e["end"].is_null() && !e["owner"].is_null()) {
@@ -358,27 +358,37 @@ impl Snapshots {
             }
             return self.direct_plan(commit, None, list, Some(at));
         }
-        self.check_overlap(rows)?;
-        let now = self.commit("before safe restore")?;
         let mut paths = BTreeSet::new();
-        let mut ids = BTreeSet::from([now.as_str()]);
+        let mut ids = BTreeSet::new();
         let mut turns = vec![];
         for entry in rows {
             turns.extend(spans(entry)?);
         }
         for &(before, after) in &turns {
             ids.extend([before, after]);
-            paths.extend(self.pairs(before, after, &[])?.into_iter().map(|(_, p)| p));
+            if before != after {
+                paths.extend(self.pairs(before, after, &[])?.into_iter().map(|(_, p)| p));
+            }
         }
         let paths: Vec<_> = paths.into_iter().collect();
+        if paths.is_empty() {
+            // These turns changed nothing, so there is no need to look at the folder.
+            let now = id(rows.last().unwrap(), "end")?.to_string();
+            return Ok(Restore { now, index: self.index.clone(), entries: list, truncate: Some(at), steps: vec![] });
+        }
+        self.check_overlap(rows)?;
+        let (now, _) = self.commit_some("before safe restore", false, Some(&paths), self.limits.turn)?;
+        ids.insert(now.as_str());
         let trees = ids.into_iter().map(|id| Ok((id, self.tree(id, &paths)?))).collect::<Result<BTreeMap<_, _>>>()?;
         let blobs = self.load_blobs(trees.values());
-        let left_out = turns
-            .iter()
-            .map(|(before, _)| Ok((*before, self.left_out(before)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let left_out = trees.keys().map(|id| Ok((*id, self.left_out(id)?))).collect::<Result<BTreeMap<_, _>>>()?;
         let mut steps = vec![];
         for path in paths {
+            // A file that grew past the limit was not deleted, whatever its checkpoints hold.
+            let outgrown = |id: &str| !trees[id].contains_key(&path) && left_out[id].has(&path);
+            if outgrown(&now) || turns.iter().any(|(from, to)| trees[from].contains_key(&path) && outgrown(to)) {
+                continue;
+            }
             let current = self.version_with(&trees[now.as_str()], &path, &blobs)?;
             let mut result = current.clone();
             let (mut kept, mut conflict) = (false, false);
@@ -420,13 +430,14 @@ impl Snapshots {
         list: Vec<Value>,
         truncate: Option<usize>,
     ) -> Result<Restore> {
-        let now = self.commit("now")?;
-        let filter_set: Option<std::collections::HashSet<&str>> = paths.map(|f| f.iter().map(String::as_str).collect());
+        // Selected files must not depend on whether the rest of the folder fits into a snapshot.
+        let (now, _) = self.commit_some("now", false, paths, self.limits.turn)?;
+        let only: Option<std::collections::HashSet<&str>> = paths.map(|f| f.iter().map(String::as_str).collect());
         let paths = self
-            .since(commit, &now)?
+            .covered(commit, &now, paths.unwrap_or_default())?
             .into_iter()
             .map(|(_, p)| p)
-            .filter(|p| filter_set.as_ref().is_none_or(|set| set.contains(p.as_str())))
+            .filter(|p| only.as_ref().is_none_or(|set| set.contains(p.as_str())))
             .collect::<Vec<_>>();
         let before = self.tree(commit, &paths)?;
         let current = self.tree(&now, &paths)?;
@@ -439,6 +450,12 @@ impl Snapshots {
         }
         self.preflight(&steps)?;
         Ok(Restore { now, index: self.index.clone(), entries: list, truncate, steps })
+    }
+
+    /// Keep the files from before an overwrite, for as long as they can be asked for. Nothing is overwritten before
+    /// that.
+    fn keep(&self, commit: &str) -> Result<()> {
+        self.git(&["update-ref", &format!("{}{commit}", super::maintain::RECOVERY), commit]).map(|_| ())
     }
 
     pub fn preview_paths(&self, commit: &str, paths: &[String]) -> Result<Restore> {
@@ -462,6 +479,9 @@ impl Snapshots {
             }
         }
         let before = plan.now.clone();
+        if !plan.steps.is_empty() {
+            self.keep(&before)?;
+        }
         Ok((before, self.apply(plan, false)?))
     }
 
@@ -492,6 +512,9 @@ impl Snapshots {
             self.check_overlap(&plan.entries[at..])?;
         }
         self.preflight(&plan.steps)?;
+        if !conflicts.is_empty() {
+            self.keep(&plan.now)?;
+        }
         let changes = plan.changes();
         let apply = self.install(&plan.steps, false).and_then(|_| {
             if let Some(at) = plan.truncate {
@@ -501,6 +524,7 @@ impl Snapshots {
         });
         if let Err(e) = apply {
             if let Err(rollback) = self.install(&plan.steps, true) {
+                let _ = self.keep(&plan.now); // named in the message, for whoever repairs this by hand
                 return Err(Error::Failed(format!(
                     "{e}. Restore failed; recovery checkpoint {}: {rollback}",
                     plan.now

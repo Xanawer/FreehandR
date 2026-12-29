@@ -1660,7 +1660,7 @@ async function fileMenu(anchor, sid, path, extra = []) {
 }
 
 function fileClick(event) {
-  const target = event.target.closest("[data-file], img.md-img[data-path]");
+  const target = event.target.closest("[data-file], img.md-img[role=button]");
   if (!target) return;
   event.preventDefault();
   if (!view.session) { toast("Open a session to use this file."); return; }
@@ -1943,15 +1943,24 @@ function showPictures(pictures, at) {
 }
 
 function bindReplyImages(node) {
-  for (const img of node.querySelectorAll("img.md-img:not([src])")) {
+  for (const img of node.querySelectorAll("img.md-img")) {
     if (!view.session) { img.replaceWith(img.alt || img.dataset.path); continue; }
+    // A streamed link can finish around an already loaded picture. Only standalone pictures own a preview action.
+    if (img.closest("a, button")) {
+      for (const attr of ["title", "tabindex", "role", "aria-label"]) img.removeAttribute(attr);
+    } else if (!img.hasAttribute("role")) {
+      img.title = img.dataset.path;
+      img.tabIndex = 0;
+      img.setAttribute("role", "button");
+      img.setAttribute("aria-label", `Preview ${img.alt || baseName(img.dataset.path)}`);
+    }
+    if (img.hasAttribute("src")) continue;
     img.loading = "lazy";
-    img.title = img.dataset.path;
-    img.tabIndex = 0;
-    img.setAttribute("role", "button");
-    img.setAttribute("aria-label", `Preview ${img.alt || baseName(img.dataset.path)}`);
     img.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); img.click(); }
+      if (img.getAttribute("role") === "button" && (event.key === "Enter" || event.key === " ")) {
+        event.preventDefault();
+        img.click();
+      }
     });
     img.addEventListener("error", () => {
       const fallback = el("code", "md-img-error", img.dataset.path);
@@ -6939,18 +6948,17 @@ function confirmRewind(id, n) {
     const label = el("label", "rewind-option"), files = el("input");
     files.type = "checkbox";
     files.name = "revert-files";
-    files.checked = true;
-    let desiredFiles = true, loading = true, conflicts = 0;
+    let desiredFiles = false, requested = false, loading = false, conflicts = 0;
     label.append(files, el("span", "", "Revert file changes"));
     const listing = el("div", "rewind-files");
-    const status = el("p", "rewind-status", "Loading changes…");
+    const status = el("p", "rewind-status");
+    status.hidden = true;
     status.setAttribute("role", "status");
     const actions = el("div", "row"), cancel = el("button", "btn", "Cancel");
     cancel.type = "button";
     cancel.addEventListener("click", () => done(null));
     const confirm = el("button", "btn rewind-confirm", "Confirm");
     confirm.type = "submit";
-    confirm.disabled = true;
     const enter = el("kbd", "", "↵");
     enter.setAttribute("aria-hidden", "true");
     confirm.append(enter);
@@ -6979,12 +6987,15 @@ function confirmRewind(id, n) {
     files.addEventListener("change", () => {
       desiredFiles = files.checked;
       listing.classList.toggle("not-restoring", !files.checked);
+      if (desiredFiles && !requested) void load();
+      if (loading) status.hidden = !desiredFiles;
       confirm.disabled = loading && desiredFiles;
       relabel();
     });
     const load = async () => {
       status.textContent = "Loading changes…";
       status.hidden = false;
+      requested = true;
       loading = true;
       confirm.disabled = desiredFiles;
       try {
@@ -7012,7 +7023,9 @@ function confirmRewind(id, n) {
           else if (file.kept) row.append(el("span", "rewind-kept", "Keeps your changes"));
           listing.append(row);
         }
-        files.disabled = Boolean(data.off) || !data.files.length;
+        const unavailable = Boolean(data.off) || !data.files.length;
+        if (unavailable && document.activeElement === files) box.focus();
+        files.disabled = unavailable;
         files.checked = desiredFiles && !files.disabled;
         listing.classList.toggle("not-restoring", !files.checked);
         conflicts = data.files.filter((file) => file.conflict).length;
@@ -7030,6 +7043,7 @@ function confirmRewind(id, n) {
         // A missing preview is not a failed safety check and must not silently change the person's choice.
         files.disabled = false;
         files.checked = desiredFiles;
+        status.hidden = false;
         recordDiag("rewind-preview", error.message);
         status.replaceChildren(el("span", "", "File preview unavailable. Your selection has not changed."),
           el("span", "rewind-error-detail", error.message));
@@ -7047,7 +7061,6 @@ function confirmRewind(id, n) {
       loading = false;
       if (active()) confirm.disabled = false;
     };
-    void load();
   }, "rewind-dialog");
 }
 
@@ -7087,7 +7100,7 @@ const rewind = guard(async (n, text) => {
   toast(overwritten.length ? `rewound; your changes to ${plural(overwritten.length, "file")} were replaced`
     : done.conversation ? "rewound" : `${plural(done.files, "file")} restored`,
   overwritten.length ? ["Put them back", putBack(id)] : null);
-  refreshChanged();
+  if (done.files) refreshChanged();
   loadOverview().catch(() => {});
 }, true);
 

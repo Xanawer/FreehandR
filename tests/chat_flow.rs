@@ -623,7 +623,7 @@ fn a_desktop_rewind_honors_the_scope_and_rechecks_edits_and_other_windows() {
     wait(&mut chat);
     let requests = fake.requests.lock().unwrap();
     let text = requests.last().unwrap().body["input"].to_string();
-    assert!(text.contains("the user put the files back") && text.contains("the user rewound the conversation"));
+    assert!(text.contains("the user put the files back") && !text.contains("the user rewound the conversation"));
     assert!(!text.contains("Done two."));
 }
 

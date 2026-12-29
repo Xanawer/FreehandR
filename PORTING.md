@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `7c4062ad8fdabfbacd193c93e787636c29373d66` (2026-12-28, version 0.2.1) |
+| Ported from commit | `ca4b4ec92a0e5011bfe4532681f1ee9d776e0ada` (2026-12-28, version 0.2.1) |
 
 The `main` branch holds the Rust port, including the shared web assets, optional desktop shell and
 Python adapters for the Copilot SDK and Harbor. Use `Upstream` to read the original and compare changes.
@@ -20,8 +20,8 @@ the bundled page, keep these changes and run the [mobile layout checks](docs/des
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 7c4062a..Upstream -- src/freehand desktop`
-3. `git diff 7c4062a Upstream -- src/freehand/runtime`
+2. `git log --oneline ca4b4ec..Upstream -- src/freehand desktop`
+3. `git diff ca4b4ec Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -113,6 +113,17 @@ Earlier interoperability checks on 2026-12-07 confirmed that Python could list, 
 Rust-created session. Its `transcript.json`, `meta.json`, `session.json` and `config.json` survived a Python
 JSON round trip byte for byte. The transcript hash matched, and both programs rebuilt both requests.
 
+### Snapshots, rewind and web fixes after 0.2.1
+
+Upstream #1200, #1206, #1210, #1211 and #1212 were ported after the checks below. The tests cover the file, turn, disk
+and history limits, cleanup of shared stores, stores that the previous version made, rewinding during a slow
+checkpoint, and HTTP 413. The rewind dialog and the reply links were checked in headless Chromium.
+
+At this commit the debug build passed 820 tests, and the build without the native window 743. All 1,214 provider cases,
+53 service setup cases and 32 model-list cases matched Python again, as did the prompt, the `bash` tool and the default
+configuration. Session handoff passed with a release build: a debug build hashes its own executable too slowly for the
+check that switches between the two background services.
+
 ### Verification on 2026-12-29
 
 These checks used Rust 1.100.1, macOS on Apple Silicon and Python Freehand 0.2.1 at the commit above. Local test
@@ -179,7 +190,8 @@ Live account sign-in, subscription limits and billing remain untested.
 | `src/freehand/suggestions.py`, `session.auto_title` | [isolated model calls](src/background.rs), [shared per-turn cache](src/background/suggestion.rs), [browser delivery](src/web/live/suggestions.rs) and [native suggestions](src/chat/suggestion.rs) |
 | `src/freehand/session.py`, `connections.py` | [sessions and profiles](src/session.rs), [connection routes](src/web/workbench/connections.rs) |
 | `src/freehand/export.py` (timeline and HTML), `ui.py` (replay and recovery) | [timeline](src/export.rs), [HTML](src/export/html.rs), [styles](assets/export.css), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
-| `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
+| `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [bounded staging](src/snapshots/stage.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
+| `src/freehand/snapshot_gc.py` | [snapshot cleanup](src/snapshots/maintain.rs) |
 | `src/freehand/integrations/harbor.py` | [Harbor host plugin](integrations/harbor.py), [Rust trial preparation](src/cli/harbor.rs) |
 | `src/freehand/__main__.py`, `cli.py` | [entry point](src/main.rs), [commands](src/cli.rs), [maintenance](src/cli/maintenance.rs), [diagnostics](src/cli/check.rs) |
 | `src/freehand/stats.py`, `limits.py` | [local reports](src/cli/stats.rs), [plan limits](src/web/workbench/limits.rs) |
@@ -311,6 +323,13 @@ HTML and omits images reached through symbolic links or viewed outside the proje
   `.state/returns.json` until a draft with them is saved. A push or pull
   request is confirmed with its branch, destination and address, and refused if one of them changes. A branch that
   follows the base branch cannot be pushed into it for a pull request.
+- **Snapshot staging.** Both versions read each changed file once, within the same limits. Python copies the files
+  under their own names and runs `git add`. Rust hashes numbered copies and writes the index entries itself, so names
+  that differ only in case stay apart. Rust also refreshes the index first, so unchanged files are not read each turn.
+  A store can be shared by both.
+- **Snapshot cleanup.** Rust skips a store that has a link anywhere in it, or a session that is linked or cannot be
+  read. It keeps what a running turn needs for any time, and what an overwrite replaced for 30 days, under
+  `refs/freehand-recovery/`.
 
 1. Vim input covers insert and normal modes, counts, named registers, word and line operations and undo.
    Some prompt_toolkit bindings differ. Rust also reports a panic and its location after leaving the screen.

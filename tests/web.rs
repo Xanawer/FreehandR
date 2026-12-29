@@ -1930,6 +1930,11 @@ fn undo_leaves_what_the_person_did_while_a_question_waited() {
         app.wait_idle(&path);
         let history = app.get(&path)["history"].to_string();
         assert!(!history.contains("mine-1") && !history.contains("mine-2"), "case {n}: {history}");
+        // The files now also show what came after the turn's last command, as they do after any reply.
+        if commands[2].is_some() {
+            let now = app.get(&format!("{path}/changes"))["files"].to_string();
+            assert!(!now.contains("mine-1") && !now.contains("mine-2"), "case {n}: {now}");
+        }
         app.post(&format!("{path}/undo"), json!({}));
         for name in ["mine-1", "mine-2"] {
             assert_eq!(read(&app, name).as_deref(), Some("important"), "case {n}: {name}");
@@ -2330,4 +2335,53 @@ fn two_services_do_not_drop_each_others_returned_messages() {
         let left = app.get(&path)["returned"].clone();
         assert_eq!((left.as_array().unwrap().len(), &left[0]["texts"]), (1, &json!(["second"])));
     }
+}
+
+#[test]
+fn going_back_in_the_conversation_neither_waits_for_a_checkpoint_nor_tells_the_model() {
+    let fake =
+        serve(vec![responses_text("First answer"), responses_text("Second answer"), responses_text("New answer")]);
+    let app = App::start(Some(&fake));
+    let id = new_session(&app);
+    let path = format!("/api/sessions/{id}");
+    let ask = |text: &str| {
+        app.ok(&format!("{path}/message"), json!({"text":text}));
+        app.wait_idle(&path);
+    };
+    ask("First question");
+    app.get(&format!("{path}/rewind-preview?n=0")); // waits for the first checkpoint
+    let store = std::fs::read_dir(app.home.join("snapshots")).unwrap().flatten().find(|d| d.path().is_dir()).unwrap();
+    let slow = util::FileLock::exclusive(&store.path().join("freehand.lock")).unwrap();
+    ask("Withdrawn question");
+    std::fs::write(app.cwd.join("kept.txt"), "mine").unwrap();
+    let back = app.ok(&format!("{path}/rewind"), json!({"n":1,"what":"conversation"}));
+    assert_eq!((&back["text"], &back["files"]), (&json!("Withdrawn question"), &json!(0)));
+    drop(slow);
+    ask("New question");
+    let messages = || util::read_json(&app.home.join("sessions").join(&id).join("messages.json")).unwrap();
+    app.get(&format!("{path}/rewind-preview?n=1"));
+    let texts: Vec<_> = messages().as_array().unwrap().iter().map(|m| m["text"].clone()).collect();
+    assert_eq!(texts, ["First question", "New question"]);
+    assert!(messages()[0]["commit"].is_string() && messages()[1]["commit"].is_string());
+    let sent = fake.requests.lock().unwrap()[2].body["input"].to_string();
+    assert!(sent.contains("First question") && sent.contains("New question"));
+    assert!(!sent.contains("Withdrawn question") && !sent.contains("rewound the conversation"));
+    assert_eq!(std::fs::read_to_string(app.cwd.join("kept.txt")).unwrap(), "mine");
+}
+
+#[test]
+fn a_file_rewind_without_changes_keeps_the_checkpoint() {
+    let fake = serve(vec![responses_text("Nothing to do.")]);
+    let app = App::start(Some(&fake));
+    let id = new_session(&app);
+    let path = format!("/api/sessions/{id}");
+    app.ok(&format!("{path}/message"), json!({"text":"Look around"}));
+    app.wait_idle(&path);
+    std::fs::write(app.cwd.join("external.txt"), "other work").unwrap();
+    assert_eq!(app.get(&format!("{path}/rewind-preview?n=0")), json!({"files":[]}));
+    let (status, err) = app.post(&format!("{path}/rewind"), json!({"n":0,"what":"code"}));
+    assert_eq!(status, 409);
+    assert!(err["error"].as_str().unwrap().contains("have not changed"), "{err}");
+    let list = util::read_json(&app.home.join("sessions").join(&id).join("snapshots.json")).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
 }

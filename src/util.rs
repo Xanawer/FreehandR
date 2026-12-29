@@ -303,6 +303,19 @@ impl FileLock {
         file.try_lock_shared().is_err()
     }
 
+    /// The same for whoever must not guess: only a lock that does not exist is surely free without a look.
+    pub(crate) fn probe(path: &Path) -> io::Result<bool> {
+        let file = match File::open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            file => file?,
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     /// Lock an existing directory for short metadata updates. A late background result must never
     /// recreate a session that the person has moved to Trash.
     pub(crate) fn directory(path: &Path) -> io::Result<FileLock> {

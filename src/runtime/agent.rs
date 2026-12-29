@@ -451,7 +451,7 @@ impl ModelError {
     }
 
     pub fn overflow(&self) -> bool {
-        compaction::overflow(self.status, self.code.as_deref(), &self.body)
+        compaction::overflow(self.code.as_deref(), &self.body)
     }
 }
 
@@ -1867,7 +1867,10 @@ because waiting does not start a server"),
                     or check api_base.",
                 self.model()
             ),
-            413 => format!("The request is too large for {host} (HTTP 413): {detail}"),
+            413 => format!(
+                "The request is too large for {host} (HTTP 413): {detail} Earlier images count toward the size limit. \
+                 Try fewer or smaller attachments, or start a new conversation."
+            ),
             429 => format!("{host} is limiting requests from this account (HTTP 429){retried}: {detail}"),
             _ if s >= 500 => format!("{host} is failing (HTTP {s}){retried}: {detail}"),
             200 => format!("{host} sent a reply that could not be read{retried}: {detail}"),
@@ -3101,6 +3104,9 @@ because waiting does not start a server"),
                             continue;
                         }
                         return Ok(("context_full".into(), self.context_full()));
+                    }
+                    if exc.status == 413 {
+                        return Ok(("error".into(), self.failure_text(&exc)));
                     }
                     // Only a manual edit should revert immediately. A compacted tail may just need the same image,
                     // tool-pair or reasoning repair as an ordinary request, without paying for a new summary.

@@ -1,6 +1,6 @@
 //! Offline checks and retention rules for the shared Freehand home.
 use super::*;
-use crate::process;
+use crate::{process, snapshots};
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -137,6 +137,8 @@ struct Sweep {
     dry: bool,
     freed: u64,
     removed: usize,
+    /// Lines about snapshot stores, whose size is only known once Git has packed them.
+    notes: usize,
 }
 
 impl Sweep {
@@ -211,7 +213,7 @@ impl Sweep {
             };
             self.remove(&output, &format!("sessions/{}/log/outputs", name(&dir)))?;
         }
-        let has_git = !self.dry && util::which("git").is_some();
+        let has_git = util::which("git").is_some();
         for repo in entries(&home.join("snapshots"))? {
             if !directory(&repo) {
                 continue;
@@ -220,7 +222,7 @@ impl Sweep {
             if lock.is_symlink() {
                 continue;
             }
-            let _guard = if lock.exists() {
+            let guard = if lock.exists() {
                 let Some(held) = util::FileLock::try_exclusive(&lock)? else { continue };
                 Some(held)
             } else {
@@ -235,12 +237,14 @@ impl Sweep {
                     continue;
                 }
             }
+            drop(guard);
             if has_git && repo.join("HEAD").is_file() {
-                let mut cmd = Command::new("git");
-                cmd.args(["-c", "gc.autoDetach=false", "-c", "core.hooksPath=/dev/null", "--git-dir"])
-                    .arg(&repo)
-                    .args(["gc", "--auto", "--quiet"]);
-                let _ = process::capture(&mut cmd, &[], Duration::from_secs(60), 1024);
+                // After the trash: a session that has just gone no longer needs its files.
+                let dry = self.dry;
+                for line in snapshots::maintain(&repo, dry, util::now(), &mut |path, label| self.remove(path, label)) {
+                    println!("  {}", util::clean(&line));
+                    self.notes += 1;
+                }
             }
         }
         for log in entries(home)? {
@@ -253,10 +257,13 @@ impl Sweep {
 }
 
 pub(super) fn gc(days: f64, dry: bool) -> i32 {
-    let mut sweep = Sweep { dry, freed: 0, removed: 0 };
+    let mut sweep = Sweep { dry, freed: 0, removed: 0, notes: 0 };
     if let Err(e) = sweep.collect(&auth::home(), util::now() - days.max(0.) * 86400.) {
         eprintln!("Could not finish cleanup: {e}");
         return 1;
+    }
+    if sweep.removed == 0 && sweep.notes > 0 {
+        return 0;
     }
     if sweep.removed == 0 {
         println!("Nothing to clean (threshold: {days} days).");
