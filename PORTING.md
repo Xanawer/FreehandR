@@ -302,8 +302,6 @@ HTML and omits images reached through symbolic links or viewed outside the proje
 
 ## Not ported from 0.1.6 to 0.2.1
 
-- **The newer wording of `request_user_input`** (`e7ba7d2`, #1218). It changes what the model sees, so it waits for
-  the owner's answer (see [AGENTS.md](AGENTS.md)).
 - **Windows.** `osutil.py`, `winpty.py`, `safepath.py`'s junction checks, `install.ps1`, the Windows parts of the
   desktop shell and `docs/windows.md`. FreehandR builds for macOS and Linux.
 - **Automatic updates.** `managed.py`, `pip_updates.py`, `updates.py`, `tool_updates.py`, `freehand update --rollback`
