@@ -110,7 +110,9 @@ fn live(home: &Path, store: &Snapshots, now: f64) -> Result<BTreeSet<String>> {
             let entries = util::read_json(&index).map_err(|e| failed(e.to_string()))?;
             let mut entries = entries.as_array().cloned().ok_or_else(|| failed("unreadable checkpoints"))?;
             // A session in the trash can come back, and a turn can wait for its answer for any time.
-            if name == "sessions" && !FileLock::held(&dir.join(".state/session.lock")) {
+            let lock = dir.join(".state/session.lock");
+            let running = || FileLock::probe(&lock).map_err(|e| failed(format!("{}: {e}", lock.display())));
+            if name == "sessions" && !running()? {
                 entries = retained(entries, store.limits.checkpoints, now);
             }
             for entry in entries {

@@ -907,6 +907,16 @@ fn a_turn_that_still_waits_does_not_expire() {
     age(&s);
     clean(&s, false, 45.);
     assert!(exists(&s, &format!("refs/freehand/{id}")));
+    // Nor when nobody can tell whether it still runs.
+    let state = session.join(".state");
+    for (closed, mode) in [(state.join("session.lock"), 0o200), (state.clone(), 0o000)] {
+        let open = fs::metadata(&closed).unwrap().permissions();
+        fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        let report = clean(&s, false, 45.);
+        fs::set_permissions(&closed, open).unwrap();
+        assert!(skipped(&report), "{report:?}");
+        assert!(exists(&s, &format!("refs/freehand/{id}")) && exists(&s, &format!("{id}:file")));
+    }
     drop(running);
     clean(&s, false, 45.);
     assert!(!exists(&s, &format!("refs/freehand/{id}")));
