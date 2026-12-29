@@ -2008,28 +2008,29 @@ fn a_pull_request_names_the_repository_its_commits_are_in() {
     let (tmp, cwd, home, mut cmd) = sandbox();
     let bin = home.parent().unwrap().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    // Nothing is pushed anywhere, and no pull request is opened.
+    // Nothing is pushed anywhere, and no pull request is opened. `reject` fails a push; `race` runs once, right after
+    // the push address was read; `host` is what the name "work" stands for.
     let real = util::which("git").unwrap();
     let log = bin.join("log");
-    for (name, script) in [
-        (
-            "git",
-            format!(
-                "for a in \"$@\"; do [ \"$a\" = push ] && echo \"push $*\" >> {0} && exit 0; done\nexec {1} \"$@\"",
-                log.display(),
-                real.display()
-            ),
-        ),
-        (
-            "gh",
-            format!(
-                "[ \"$2\" = create ] && echo \"gh $*\" >> {}\necho https://github.com/team/project/pull/1",
-                log.display()
-            ),
-        ),
-        ("ssh", "[ \"$1 $3\" = \"-G work\" ] && echo hostname ssh.github.com".to_string()),
-    ] {
+    let git_script = r#"for a in "$@"; do
+  if [ "$a" = push ]; then
+    if [ -e BIN/reject ]; then echo "push rejected" >&2; exit 1; fi
+    echo "push $*" >> BIN/log; exit 0
+  fi
+done
+case "$*" in *"get-url --all --push"*)
+  if [ -e BIN/race ]; then mv BIN/race BIN/raced; REAL "$@"; . BIN/raced; exit 0; fi;;
+esac
+exec REAL "$@""#;
+    let gh_script = r#"[ "$2" = create ] && echo "gh $*" >> BIN/log
+[ -e BIN/gh-fails ] && [ "$2" = create ] && { echo "gh failed" >&2; exit 1; }
+echo https://github.com/team/project/pull/1"#;
+    let ssh_script =
+        r#"case "$1 $3" in "-G git@work"|"-G git@work.alias") echo "hostname $(cat BIN/host)";; *) exit 1;; esac"#;
+    std::fs::write(bin.join("host"), "ssh.github.com").unwrap();
+    for (name, script) in [("git", git_script), ("gh", gh_script), ("ssh", ssh_script)] {
         let path = bin.join(name);
+        let script = script.replace("BIN", bin.to_str().unwrap()).replace("REAL", real.to_str().unwrap());
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -2152,15 +2153,69 @@ fn a_pull_request_names_the_repository_its_commits_are_in() {
         refused("create-pr", &state["push_id"], "", "git remote set-head");
         refused("create-pr", &state["push_id"], "m", "git remote set-head");
     }
+    // Nothing to push there either, and no button for a request that would be refused.
+    git(&["branch", "-q", "-m", "kept", "main"]);
+    git(&["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+    git(&["branch", "-q", "--set-upstream-to=origin/develop"]);
+    let state = summary();
+    assert_eq!((&state["ahead"], &state["quick"]["label"]), (&json!(0), &json!("Create PR")));
+    assert!(state["quick"]["action"].is_null() && state["quick"]["hint"].as_str().unwrap().contains("set-head"));
+    git(&["branch", "-q", "-m", "main", "kept"]);
     // Under its own name it can be pushed. A request still needs a branch to go into.
     git(&["branch", "-q", "--unset-upstream"]);
     assert_eq!(summary()["quick"]["action"], "push");
     git(&["branch", "-q", "-m", "kept", "main"]);
     assert_eq!(summary()["quick"]["action"], "push-pr");
     assert!(create().contains("refs/heads/topic:refs/heads/topic"));
-    // A host that only the person's SSH configuration knows.
-    git(&["remote", "set-url", "origin", "git@work:team/project.git"]);
-    assert!(create().contains("gh pr create --repo github.com/team/project --head topic"));
+    // A name that only the person's SSH configuration knows, with a dot or without: shown and confirmed as the host.
+    for name in ["work", "work.alias"] {
+        git(&["remote", "set-url", "origin", &format!("git@{name}:team/project.git")]);
+        let shown = summary();
+        assert_eq!((&shown["pr_repo"], &shown["push_repo"]), (&json!("github.com/team/project"), &Value::Null));
+        std::fs::write(bin.join("host"), "other.example").unwrap();
+        refused("create-pr", &shown["pr_id"], "", "at other.example/team/project");
+        refused("push-auto", &shown["push_id"], "", "at other.example/team/project");
+        std::fs::write(bin.join("host"), "ssh.github.com").unwrap();
+        assert!(create().contains("gh pr create --repo github.com/team/project --head topic"));
+    }
+    // The address changes while it is being read: what is shown is still what is confirmed.
+    git(&["remote", "set-url", "origin", "https://github.com/team/project.git"]);
+    std::fs::write(app.cwd.join("new"), "x").unwrap();
+    for (id, message) in [("pr_id", ""), ("pr_commit_id", "m")] {
+        git(&["remote", "set-url", "--push", "origin", "https://github.com/first/project.git"]);
+        let change = format!("{} remote set-url --push origin https://github.com/second/project.git", real.display());
+        std::fs::write(bin.join("race"), change).unwrap();
+        let shown = summary();
+        assert_eq!(shown["push_repo"], "github.com/first/project");
+        refused("create-pr", &shown[id], message, "github.com/second/project");
+    }
+    git(&["config", "--unset", "remote.origin.pushurl"]);
+    // Whatever fails after a commit, the error says that there is one.
+    let committed = |action: &str, id: &str, said: &[&str]| {
+        std::fs::write(app.cwd.join("new"), format!("{action}{said:?}")).unwrap();
+        let (status, error, _) = post(action, &summary()[id], "made");
+        assert!(status >= 400 && said.iter().all(|text| error.contains(text)), "{action} {status} {error}");
+        assert_eq!(project_git(&app.cwd, &["log", "-1", "--format=%s"]).trim(), "made");
+        project_git(&app.cwd, &["reset", "-q", "HEAD~1"]);
+    };
+    let both = [("commit-push", "push_id"), ("create-pr", "pr_commit_id")];
+    std::fs::write(bin.join("reject"), "").unwrap();
+    for (action, id) in both {
+        committed(action, id, &["The commit was made, but the push did not finish.", "push rejected"]);
+    }
+    std::fs::remove_file(bin.join("reject")).unwrap();
+    std::fs::write(bin.join("gh-fails"), "").unwrap();
+    committed("create-pr", "pr_commit_id", &["The commit was made and pushed, but no pull request", "gh failed"]);
+    std::fs::remove_file(bin.join("gh-fails")).unwrap();
+    let hook = app.cwd.join(".git/hooks/post-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\n{0} remote remove origin; {0} remote remove fork\n", real.display()))
+        .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (action, id) in both {
+        committed(action, id, &["The commit was made, but nothing was pushed.", "Add a remote"]);
+        git(&["remote", "add", "origin", "https://github.com/team/project.git"]);
+    }
 }
 
 #[test]
