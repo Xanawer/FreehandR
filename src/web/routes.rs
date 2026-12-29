@@ -287,7 +287,7 @@ impl Hub {
                 for (id, sid) in d["returns"].as_object().into_iter().flatten() {
                     let open = sid.as_str().and_then(|sid| self.sessions.lock().unwrap().get(sid).cloned());
                     if let Some(c) = open {
-                        c.received(id, None);
+                        c.received(id, None)?;
                     }
                 }
                 Ok(saved)
@@ -399,7 +399,7 @@ impl Hub {
                     }
                     "received" => {
                         let messages = d["messages"].as_array().and_then(|a| strings(a));
-                        c.received(s(d, "id"), messages.as_deref());
+                        c.received(s(d, "id"), messages.as_deref())?;
                         Ok(json!({"ok":true}))
                     }
                     "question-draft" => {

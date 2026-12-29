@@ -81,15 +81,34 @@ fn web_url(remote: &str) -> Option<String> {
     Some(format!("https://{host}/{path}"))
 }
 
-/// The "owner/name" a remote stands for, in lower case. A push can go to another address than a fetch.
-fn repository(root: &Path, remote: &str, push: bool) -> Option<String> {
-    let mut args = vec!["remote", "get-url"];
+/// The addresses a remote is read from, or pushed to.
+fn addresses(root: &Path, remote: &str, push: bool) -> Vec<String> {
+    let mut args = vec!["remote", "get-url", "--all"];
     if push {
         args.push("--push");
     }
     args.extend(["--", remote]);
-    let url = web_url(&peek(root, &args))?;
-    Some(url.strip_prefix("https://")?.split_once('/')?.1.to_lowercase())
+    peek(root, &args).lines().map(str::to_string).collect()
+}
+
+/// An address as a person knows it: "github.com/owner/name", or a path or other address without its credentials.
+fn place(url: &str) -> String {
+    match web_url(url) {
+        Some(web) => web.trim_start_matches("https://").to_lowercase(),
+        None => match url.split_once("://") {
+            Some((scheme, rest)) => {
+                let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+                format!("{scheme}://{}/{path}", host.rsplit('@').next().unwrap_or(host))
+            }
+            None => url.to_string(),
+        },
+    }
+}
+
+/// "owner/name" of an address on the web.
+fn repository(url: &str) -> Option<String> {
+    let web = web_url(url)?;
+    Some(web.strip_prefix("https://")?.split_once('/')?.1.to_lowercase())
 }
 
 fn main_tree(root: &Path) -> Result<PathBuf> {
@@ -119,7 +138,7 @@ fn quick(state: &Value) -> Value {
         return hint("Commit", "Switch to a branch first (the repository is on a detached HEAD).");
     }
     if state["changes"] != 0 {
-        if no_remote || behind {
+        if no_remote || behind || state["to_base"] == true {
             button("Commit", "commit")
         } else if open || default {
             button("Commit & push", "commit-push")
@@ -134,6 +153,8 @@ fn quick(state: &Value) -> Value {
         button("Pull", "pull")
     } else if ahead && (default || open) {
         button("Push", "push")
+    } else if ahead && state["to_base"] == true {
+        hint("Push", TO_BASE)
     } else if ahead {
         button("Push & create PR", "push-pr")
     } else if open {
@@ -210,15 +231,19 @@ pub(in crate::web) fn summary(hub: &Hub, cwd: &Path, pr: bool) -> Result<Value> 
     let mut data = json!({"repo":true,"root":root,"branch":branch,"changes":files.len(),"upstream":upstream,
         "changed":changed,"ahead":ahead,"behind":behind,"remote":remote,"default":base,"web":web,
         "worktree":&main!=root,"main":main,"gh":gh,"branches":branches,"pr":pr});
-    let target = if upstream.is_empty() {
-        (!remote.is_empty() && !branch.is_empty()).then(|| (remote.to_string(), branch.clone()))
-    } else {
-        push_target(root, &branch)
-    };
-    data["push_to"] = json!(target.map(|(r, b)| format!("{r}/{b}")).unwrap_or_default());
-    // Named when it is not the repository that the branch's remote is read from.
-    let to = data["push_to"].as_str().and_then(|to| to.split_once('/')).and_then(|(r, _)| repository(root, r, true));
-    data["push_repo"] = json!(to.filter(|to| Some(to) != repository(root, remote, false).as_ref()));
+    if !remote.is_empty() && !branch.is_empty() {
+        // Without a plan the reason comes with the attempt.
+        if let Ok(plan) = plan(root, None) {
+            let shown = plan.shown();
+            data["push_to"] = shown["to"].clone();
+            // Named where it is not the one that the branch's remote is read from.
+            let read = addresses(root, remote, false).first().map(|url| place(url));
+            data["push_repo"] = json!((read.as_deref() != shown["repo"].as_str()).then_some(&shown["repo"]));
+            data["push_id"] = shown["id"].clone();
+            data["to_base"] = json!(plan.into == base && branch != base);
+        }
+        data["pr_id"] = json!(From::of(root, &data, false).ok().map(|from| from.id(&branch)));
+    }
     data["quick"] = quick(&data);
     Ok(data)
 }
@@ -255,9 +280,69 @@ pub(in crate::web) fn new_worktree(cwd: &Path, raw: &str, base: &str, grouped: b
     Ok((Path::new(path.as_ref()).canonicalize()?, out))
 }
 
-/// Where a push of the current branch goes: the branch, the remote, the branch there, and whether to set the
-/// upstream. From the repository's state alone, so it can be shown first and checked again right before.
-fn push_plan(root: &Path, upstream: Option<&str>) -> Result<(String, String, String, bool)> {
+/// One push: the current branch, to one branch of one repository. From the repository's state alone, so it can be shown
+/// first and checked again right before.
+pub(super) struct Plan {
+    branch: String,
+    remote: String,
+    into: String,
+    /// Set the upstream too.
+    track: bool,
+    url: String,
+}
+
+impl Plan {
+    /// What a confirmation stands for. The page sends it back: with another branch, destination or address nothing is
+    /// done and the person confirms again.
+    fn id(&self) -> String {
+        let all = json!(["push", self.branch, self.remote, self.into, self.url]);
+        util::sha_hex(crate::pyjson::dumps(&all).as_bytes())
+    }
+
+    fn check(&self, expect: Option<&str>) -> Result<()> {
+        if expect == Some(&self.id()) {
+            return Ok(());
+        }
+        Err(problem(
+            409,
+            &format!(
+                "This would push {} to {}/{} at {}, which is not what you confirmed. Nothing was committed or pushed; \
+                 check the branch and remote, then try again.",
+                self.branch,
+                self.remote,
+                self.into,
+                place(&self.url)
+            ),
+        ))
+    }
+
+    /// Its destination, for a confirmation: the branch there, and the repository.
+    fn shown(&self) -> Value {
+        json!({"to":format!("{}/{}", self.remote, self.into),"repo":place(&self.url),"id":self.id()})
+    }
+}
+
+pub(in crate::web) fn push_preview(cwd: &Path, upstream: &str) -> Result<Value> {
+    let root = &root(cwd)?;
+    Ok(plan(root, Some(upstream).filter(|name| !name.is_empty()))?.shown())
+}
+
+pub(super) fn plan(root: &Path, upstream: Option<&str>) -> Result<Plan> {
+    let (branch, remote, into, track) = target(root, upstream)?;
+    branch_name(root, &into)?;
+    // Git pushes to every address of the remote. Only one can be shown and confirmed.
+    let mut urls = addresses(root, &remote, true);
+    if urls.len() != 1 {
+        return Err(problem(
+            409,
+            &format!("{remote} pushes to {} addresses. Push from a terminal, or set one push URL.", urls.len()),
+        ));
+    }
+    Ok(Plan { branch, remote, into, track, url: urls.remove(0) })
+}
+
+/// The branch, the remote, the branch there, and whether to set the upstream.
+fn target(root: &Path, upstream: Option<&str>) -> Result<(String, String, String, bool)> {
     let branch = query(root, &["branch", "--show-current"]);
     if branch.is_empty() {
         return Err(problem(400, "Switch to a branch before pushing."));
@@ -286,30 +371,67 @@ fn push_plan(root: &Path, upstream: Option<&str>) -> Result<(String, String, Str
     Ok((branch, known(&remote)?, into, false))
 }
 
-/// Push the current branch to the one branch the plan names, as one explicit refspec: push.default or a remote's
-/// push refspecs cannot widen it. `expect` is the "remote/branch" the confirmation showed. If that changed, nothing
-/// is pushed and the person confirms again.
-pub(super) fn push(root: &Path, upstream: Option<&str>, expect: Option<&str>) -> Result<String> {
-    let (branch, remote, into, track) = push_plan(root, upstream)?;
-    if expect.is_some_and(|e| e != format!("{remote}/{into}")) {
-        return Err(problem(
-            409,
-            &format!(
-                "The push target changed to {remote}/{into} after you confirmed. Nothing was pushed; check the branch \
-                 and remote, then push again."
-            ),
-        ));
-    }
+/// Push as one explicit refspec: push.default or a remote's push refspecs cannot widen it.
+fn send(root: &Path, plan: &Plan) -> Result<String> {
+    let Plan { branch, remote, into, track, .. } = plan;
     let refspec = format!("refs/heads/{branch}:refs/heads/{into}");
-    branch_name(root, &into)?;
     // The repository's config does not choose the program run on the other side (a command-line --receive-pack wins
     // over remote.<name>.receivepack; a -c one would not), nor an ext:: transport.
     let mut args = vec!["-c", "protocol.ext.allow=never", "push", "--receive-pack=git-receive-pack"];
-    if track {
+    if *track {
         args.push("--set-upstream");
     }
-    args.extend(["--", &remote, &refspec]);
+    args.extend(["--", remote, &refspec]);
     long(root, &args)
+}
+
+pub(super) fn push(root: &Path, upstream: Option<&str>, expect: Option<&str>) -> Result<String> {
+    let plan = plan(root, upstream)?;
+    plan.check(expect)?;
+    send(root, &plan)
+}
+
+const TO_BASE: &str = "A push of this branch goes straight into the branch that pull requests are made for. Push it \
+    under its own name first, in a terminal: git push -u REMOTE BRANCH";
+
+/// Where a pull request's commits come from.
+enum From {
+    /// They are pushed first.
+    Push(Plan),
+    /// They are in the branch's upstream already: the address, and the branch there.
+    Upstream(String, String),
+}
+
+impl From {
+    /// `more`: a commit is made first, so there is something to push.
+    fn of(root: &Path, state: &Value, more: bool) -> Result<Self> {
+        let base = s(state, "default");
+        let upstream = s(state, "upstream").split_once('/').filter(|_| state["ahead"] == 0 && !more);
+        if let Some((remote, into)) = upstream {
+            if into == base {
+                return Err(problem(409, "This branch has no commits of its own to open a pull request for."));
+            }
+            return Ok(Self::Upstream(
+                addresses(root, remote, false).into_iter().next().unwrap_or_default(),
+                into.into(),
+            ));
+        }
+        let plan = plan(root, None)?;
+        if plan.into == base {
+            return Err(problem(409, TO_BASE));
+        }
+        Ok(Self::Push(plan))
+    }
+
+    /// See `Plan::id`. Opening a request without a push is another thing to confirm than one with it.
+    fn id(&self, branch: &str) -> String {
+        match self {
+            Self::Push(plan) => plan.id(),
+            Self::Upstream(url, into) => {
+                util::sha_hex(crate::pyjson::dumps(&json!(["open", branch, url, into])).as_bytes())
+            }
+        }
+    }
 }
 
 fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
@@ -324,22 +446,33 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
             ),
         ));
     }
-    // Either the push puts the commits somewhere, or they are already where the branch's upstream says.
-    let upstream = s(&state, "upstream").split_once('/');
-    let (at, head) = match upstream.filter(|_| state["ahead"] == 0) {
-        Some((_, into)) if into == base => {
-            return Err(problem(409, "This branch has no commits of its own to open a pull request for."));
+    // All of it is settled before anything is done.
+    let message = !s(d, "message").trim().is_empty();
+    let from = From::of(root, &state, message)?;
+    let expect = d["expect"].as_str();
+    match &from {
+        From::Push(plan) => plan.check(expect)?,
+        From::Upstream(..) if expect != Some(&from.id(branch)) => {
+            return Err(problem(409, "The branch changed after you confirmed. Nothing was opened; try again."));
         }
-        Some((remote, into)) => (repository(root, remote, false), into.to_string()),
-        None => {
-            let (_, remote, into, _) = push_plan(root, None)?;
-            push(root, None, d["expect"].as_str())?;
-            (repository(root, &remote, true), into)
+        From::Upstream(..) => {}
+    }
+    let mut done = String::new();
+    if message {
+        done = commit(root, d, true)?;
+    }
+    let (url, head) = match from {
+        From::Push(sent) => {
+            push(root, None, expect)?; // a commit hook can have changed the branch or the remote
+            (sent.url, sent.into)
         }
+        From::Upstream(url, into) => (url, into),
     };
     hub.pull_requests.cache.lock().unwrap().0.remove(&(root.into(), branch.into()));
     // Commits in a fork are named by its owner. The pull request itself goes to `remote`.
-    let owner = at.filter(|at| Some(at) != repository(root, s(&state, "remote"), false).as_ref());
+    let into = addresses(root, s(&state, "remote"), false);
+    let into = into.first().and_then(|url| repository(url));
+    let owner = repository(&url).filter(|from| Some(from) != into.as_ref());
     let owner = owner.as_deref().and_then(|path| path.split('/').next()).unwrap_or_default().to_string();
     if state["gh"] == true {
         let from = if owner.is_empty() { head } else { format!("{owner}:{head}") };
@@ -355,7 +488,7 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
         }
         let out = run(root, "gh", &args, 120)?;
         let url = out.split_whitespace().rev().find(|v| v.starts_with("https://")).unwrap_or_default();
-        return Ok(json!({"url":url,"output":out,"created":true}));
+        return Ok(json!({"url":url,"output":out,"created":true,"commit":done}));
     }
     let web = state["web"].as_str().ok_or_else(|| {
         problem(400, "Install the GitHub CLI (gh), or add a GitHub remote, to open a pull request from here.")
@@ -365,7 +498,7 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
         head = format!("{}:{head}", files::encoded(&owner));
     }
     let base = files::encoded(if base.is_empty() { "main" } else { base });
-    Ok(json!({"url":format!("{web}/compare/{base}...{head}?expand=1"),"created":false}))
+    Ok(json!({"url":format!("{web}/compare/{base}...{head}?expand=1"),"created":false,"commit":done}))
 }
 
 fn merge_back(hub: &Hub, root: &Path) -> Result<Value> {
@@ -429,17 +562,19 @@ impl Hub {
         if op == "merge-back" {
             return merge_back(self, root);
         }
+        if op == "create-pr" {
+            return create_pr(self, root, d);
+        }
+        let expect = d["expect"].as_str();
+        if op == "commit-push" {
+            plan(root, None)?.check(expect)?;
+        }
         let mut out = String::new();
-        if matches!(op, "commit-all" | "commit-push") || op == "create-pr" && !s(d, "message").trim().is_empty() {
+        if matches!(op, "commit-all" | "commit-push") {
             out = commit(root, d, true)?;
         }
         if matches!(op, "commit-push" | "push-auto") {
-            out += &push(root, None, d["expect"].as_str())?;
-        }
-        if op == "create-pr" {
-            let mut pr = create_pr(self, root, d)?;
-            pr["commit"] = json!(out);
-            return Ok(pr);
+            out += &push(root, None, expect)?;
         }
         Ok(json!({"output":out}))
     }

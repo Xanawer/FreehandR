@@ -189,16 +189,19 @@ impl Conversation {
                 0
             };
             let commit = t.commit(n).filter(|_| self.snaps.disabled().is_none());
-            let mut changes = commit.and_then(|id| self.snaps.changes_since(id).ok()).unwrap_or_default();
-            if code && !talk && changes.is_empty() {
-                return Err(Error::refused("The files have not changed since this message."));
-            }
-            let mut overwritten = Vec::new();
-            if let Some(id) = commit.filter(|_| code && !changes.is_empty()) {
+            let (mut changes, mut overwritten) = (vec![], vec![]);
+            if !code {
+                changes = commit.and_then(|id| self.snaps.changes_since(id).ok()).unwrap_or_default();
+            } else if let Some(id) = commit.filter(|id| self.snaps.has_checkpoint(id)) {
+                // The plan alone says what goes back, as in the preview: files can be as they were at the start and
+                // still differ from what the person made of them while a question waited.
                 changes = self.snaps.restore_to(id, true, force).map_err(restored)?;
-                if let Some((_, paths)) = self.snaps.overwritten() {
-                    overwritten = paths;
+                if !changes.is_empty() {
+                    overwritten = self.snaps.overwritten().map(|(_, paths)| paths).unwrap_or_default();
                 }
+            }
+            if !talk && changes.is_empty() {
+                return Err(Error::refused("The files have not changed since this message."));
             }
             let agent = &mut session.agent;
             t.rewind(agent, n, talk.then_some(cut), code, &changes)?;

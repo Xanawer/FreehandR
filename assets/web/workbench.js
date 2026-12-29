@@ -795,17 +795,23 @@
         } else await refresh();
       };
       const remote = async (action) => {
-        // Without an upstream the remote is asked for next.
-        const where = action === "push" && data.push_to && data.upstream ? ` Push goes to ${data.push_to}.` : "";
-        if (await danger(cap(action), "Use this branch's configured remote? Git credentials and hooks are used. "
-          + "Pull is fast-forward only; push never force-pushes." + where, cap(action))) {
-          let upstream = "";
-          if (action === "push" && !data.upstream) {
-            upstream = await askText("Set upstream", "Remote name for this branch", data.remotes[0] || "origin");
-            if (!upstream) return;
+        const about = "Git credentials and hooks are used. Pull is fast-forward only; push never force-pushes.";
+        if (action !== "push") {
+          if (await danger(cap(action), `Use this branch's configured remote? ${about}`, cap(action))) {
+            await op(action, { confirm: true });
           }
-          await op(action, { confirm: true, upstream,
-            ...(action === "push" && data.push_to && !upstream ? { expect: data.push_to } : {}) });
+          return;
+        }
+        let upstream = "";
+        if (!data.upstream) {
+          upstream = await askText("Set upstream", "Remote name for this branch", data.remotes[0] || "origin");
+          if (!upstream) return;
+        }
+        // The destination is named before it is confirmed, and the server pushes only there.
+        const plan = await request("git-push-plan", { upstream }, sid);
+        const to = plan.to + (plan.repo ? ` (${plan.repo})` : "");
+        if (await danger("Push", `Push ${data.branch} to ${to}? ${about}`, "Push")) {
+          await op("push", { confirm: true, upstream, expect: plan.id });
         }
       };
       const summary = el("span", "git-branch");

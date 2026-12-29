@@ -281,6 +281,10 @@ impl Snapshots {
     pub fn entries(&self) -> Vec<Value> {
         entries(&self.index)
     }
+    /// Whether `commit` is still one of this session's checkpoints. An undo drops it.
+    pub fn has_checkpoint(&self, commit: &str) -> bool {
+        self.entries().iter().any(|entry| entry["commit"] == commit)
+    }
     pub fn last(&self) -> Option<Value> {
         settle(&self.index);
         self.entries().pop()
@@ -569,22 +573,14 @@ impl Snapshots {
         Ok(())
     }
 
-    /// The files while a turn waits, or None once the person has stopped it. Bounded like the first command's wait.
-    fn boundary(&self, stopped: &dyn Fn() -> bool) -> Result<Option<String>> {
+    /// The files while a turn waits. Bounded like the first command's wait, so a stop never takes longer either.
+    fn boundary(&self) -> Result<String> {
         let (tx, rx) = std::sync::mpsc::channel();
         let store = self.clone();
         std::thread::Builder::new().name("freehand-snapshot-pause".into()).spawn(move || {
             let _ = tx.send(store.lock().and_then(|_lock| store.commit_listing("question", true)));
         })?;
-        let end = std::time::Instant::now() + TOOL_WAIT;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(id) => return id.map(Some),
-                Err(_) if stopped() => return Ok(None),
-                Err(_) if std::time::Instant::now() >= end => return Err(Error::Timeout),
-                Err(_) => {}
-            }
-        }
+        rx.recv_timeout(TOOL_WAIT).unwrap_or(Err(Error::Timeout))
     }
 
     fn forget(&self, commit: &str) -> Result<()> {

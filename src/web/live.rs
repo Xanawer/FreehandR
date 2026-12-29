@@ -80,7 +80,7 @@ struct Inner {
     said: String,
     said_turn: Value,
     reply_start: u64,
-    /// A tab can leave before an unsent follow-up comes back. Kept until a draft with it is saved.
+    /// Unsent messages that could not be saved to `RETURNS`, where the others are.
     returns: Obj,
     /// The open windows, each with the draft checks to send it. These are for one window only and mean nothing later,
     /// so they are not events.
@@ -88,7 +88,47 @@ struct Inner {
 }
 
 const EVENT_RING_CAP: usize = 2048;
+/// Unsent messages, each event until a draft with it is saved: a tab, or the service, can end before that. Several
+/// services can have one conversation open, so the file is what counts and none keeps a copy.
 const RETURNS: &str = ".state/returns.json";
+
+fn saved_returns(dir: &Path) -> io::Result<Obj> {
+    match util::read_json(&dir.join(RETURNS)) {
+        Ok(Value::Object(saved)) => Ok(saved),
+        Ok(_) => Err(io::Error::other("unreadable returned messages")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Obj::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Make one change to the saved ones as they are now.
+fn change_returns(dir: &Path, change: impl FnOnce(&mut Obj)) -> io::Result<()> {
+    let _lock = FileLock::exclusive(&dir.join(".state/returns.lock"))?;
+    let mut saved = saved_returns(dir)?;
+    change(&mut saved);
+    if saved.is_empty() {
+        match std::fs::remove_file(dir.join(RETURNS)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        util::write_json(&dir.join(RETURNS), &Value::Object(saved)).map(|_| ())
+    }
+}
+
+/// A draft has this returned event now: all of it, or only some of its messages, by their IDs.
+fn take_return(returns: &mut Obj, return_id: &str, messages: Option<&[String]>) {
+    let Some(back) = returns.get_mut(return_id) else { return };
+    let left = messages.is_some_and(|ids| {
+        for id in ids {
+            take_message(back, id);
+        }
+        back["texts"].as_array().is_some_and(|texts| !texts.is_empty())
+    });
+    if !left {
+        returns.shift_remove(return_id);
+    }
+}
 
 /// Take one message out of a returned event, with its text and its images.
 fn take_message(back: &mut Value, id: &str) {
@@ -184,11 +224,6 @@ impl Inner {
         match s(&e, "type") {
             "text" => self.said += s(&e, "delta"),
             "turn_end" => self.said.clear(),
-            "returned" => {
-                let id = uuid::Uuid::new_v4().simple().to_string();
-                e["return_id"] = json!(id);
-                self.returns.insert(id, e.clone());
-            }
             _ => {}
         }
         update_doing(&mut self.doing, &e);
@@ -323,10 +358,7 @@ impl Conversation {
                 said: String::new(),
                 said_turn: Value::Null,
                 reply_start: 0,
-                returns: util::read_json(&dir.join(RETURNS))
-                    .ok()
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_default(),
+                returns: Obj::new(),
                 windows: BTreeMap::new(),
             };
             Self {
@@ -494,7 +526,8 @@ impl Conversation {
                 page["said"] = json!(v.said);
                 page["said_turn"] = v.said_turn.clone();
                 page["seq"] = json!(v.seq);
-                page["returned"] = v.returns.values().cloned().collect();
+                let saved = saved_returns(&self.dir).unwrap_or_default();
+                page["returned"] = saved.values().chain(v.returns.values()).cloned().collect();
                 (v.reply_start, StateSnap::from_inner(&v))
             };
             if page["said"] != "" && reply_written(&self.dir, start, size)? {
@@ -512,30 +545,10 @@ impl Conversation {
         Ok(self.index.lock().unwrap().page(&self.dir, Some(before), sent)?)
     }
 
-    /// A draft with this returned event was saved: all of it, or only some of its messages, by their IDs.
-    pub fn received(&self, return_id: &str, messages: Option<&[String]>) {
-        let mut v = self.inner.lock().unwrap();
-        let Some(back) = v.returns.get_mut(return_id) else { return };
-        let left = messages.is_some_and(|ids| {
-            for id in ids {
-                take_message(back, id);
-            }
-            back["texts"].as_array().is_some_and(|texts| !texts.is_empty())
-        });
-        if !left {
-            v.returns.shift_remove(return_id);
-        }
-        self.save_returns(&v);
-    }
-
-    /// The service can end, or be replaced, before a page comes back for them.
-    fn save_returns(&self, v: &Inner) {
-        let path = self.dir.join(RETURNS);
-        if v.returns.is_empty() {
-            let _ = std::fs::remove_file(path);
-        } else {
-            let _ = util::write_json(&path, &Value::Object(v.returns.clone()));
-        }
+    /// See `take_return`.
+    pub fn received(&self, return_id: &str, messages: Option<&[String]>) -> Result<()> {
+        take_return(&mut self.inner.lock().unwrap().returns, return_id, messages);
+        Ok(change_returns(&self.dir, |saved| take_return(saved, return_id, messages))?)
     }
 
     pub fn state(&self) -> Value {
@@ -546,12 +559,16 @@ impl Conversation {
         };
         self.state_from_snap(&snap)
     }
-    fn emit(&self, v: &mut Inner, event: Value) {
-        let returned = event["type"] == "returned";
-        v.remember(event);
-        if returned {
-            self.save_returns(v);
+    fn emit(&self, v: &mut Inner, mut event: Value) {
+        if event["type"] == "returned" {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            event["return_id"] = json!(id);
+            let back = event.clone();
+            if change_returns(&self.dir, |saved| drop(saved.insert(id.clone(), back))).is_err() {
+                v.returns.insert(id, event.clone());
+            }
         }
+        v.remember(event);
         self.changed.notify_all();
     }
     pub fn signal(&self, event: Value) {

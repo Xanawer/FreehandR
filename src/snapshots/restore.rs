@@ -467,13 +467,16 @@ impl Snapshots {
 
     pub fn restore_to(&self, commit: &str, require_end: bool, force: bool) -> Result<Changes> {
         let plan = self.preview_restore_to(commit, require_end)?;
+        if require_end && plan.steps.is_empty() {
+            return Ok(vec![]); // nothing went back, so the checkpoint stays
+        }
         self.apply(plan, force)
     }
 
     pub fn undo(&self, require_end: bool, force: bool) -> Result<Option<(Value, Changes)>> {
         let Some(last) = self.last() else { return Ok(None) };
-        let changes = self.restore_to(id(&last, "commit")?, require_end, force)?;
-        Ok(Some((last, changes)))
+        let plan = self.preview_restore_to(id(&last, "commit")?, require_end)?;
+        Ok(Some((last, self.apply(plan, force)?)))
     }
 
     pub fn apply(&self, plan: Restore, force: bool) -> Result<Changes> {

@@ -223,6 +223,7 @@ impl Hub {
                 let (c, cwd) = self.context(d)?;
                 match action {
                     "git" | "git-diff" | "git-commit" => git::read(&cwd, action, d),
+                    "git-push-plan" => git::flow::push_preview(&cwd, s(d, "upstream")),
                     "terminals" => Ok(self.terminals.list(s(d, "session"), d)),
                     "files" => folders::listing(if d["root"] == "session" { &c.dir } else { &cwd }, s(d, "path")),
                     "csv" => folders::csv(&cwd, s(d, "path")),

@@ -137,7 +137,7 @@ impl Pauses {
         self.closed.last().map_or(start, |(_, after)| after).to_string()
     }
 
-    fn step(&mut self, step: Step, commands: u64, store: &Snapshots, turn: &Turn, stopped: &dyn Fn() -> bool) {
+    fn step(&mut self, step: Step, commands: u64, store: &Snapshots, turn: &Turn) {
         if self.failed || self.open.is_some() == (step == Step::Asking) {
             return;
         }
@@ -147,10 +147,9 @@ impl Pauses {
         }
         // Without a checkpoint there is nothing to keep apart. A command has waited for it already.
         let Some(start) = turn.progress.lock().unwrap().commit.clone().flatten() else { return };
-        match store.boundary(stopped) {
-            Ok(None) => {} // stopped: no command follows
-            Ok(Some(now)) if step == Step::Asking => self.open = Some(Some(now)),
-            Ok(Some(now)) => {
+        match store.boundary() {
+            Ok(now) if step == Step::Asking => self.open = Some(Some(now)),
+            Ok(now) => {
                 let before = self.open.take().flatten().unwrap_or_else(|| self.last(&start));
                 self.closed.push((before, now));
                 self.commands = commands;
@@ -213,8 +212,8 @@ impl Checkpoint {
         let commands = agent.commands_started;
         let pauses = Arc::new(Mutex::new(Pauses { commands, ..Default::default() }));
         let (store, work, seen) = (snapshots.clone(), turn.clone(), pauses.clone());
-        agent.boundary = Some(Arc::new(move |step, commands, stopped| {
-            seen.lock().unwrap().step(step, commands, &store, &work, stopped);
+        agent.boundary = Some(Arc::new(move |step, commands| {
+            seen.lock().unwrap().step(step, commands, &store, &work);
         }));
         Ok(Self { snapshots, turn, commands, pauses })
     }
@@ -249,10 +248,28 @@ impl Checkpoint {
     fn offered(&self, agent: &mut Agent) -> Option<String> {
         let id = self.ended(agent)?;
         if self.pauses.lock().unwrap().failed {
-            let _ = self.snapshots.forget(&id);
+            self.forget_later(agent, id);
             return None;
         }
         Some(id)
+    }
+
+    /// The snapshot that was too slow can still hold the store. The turn ends without waiting for it; whoever needs the
+    /// checkpoints next does (see `settle`).
+    fn forget_later(&self, agent: &Agent, id: String) {
+        let (store, index) = (self.snapshots.clone(), self.snapshots.index.clone());
+        let saving = FileLock::try_shared(&agent.state_dir.join("checkpoint.lock"));
+        let before = SAVING.lock().unwrap().remove(&index);
+        let work = move || {
+            if let Some(before) = before {
+                let _ = before.join();
+            }
+            let _ = store.forget(&id);
+            drop(saving);
+        };
+        if let Ok(worker) = std::thread::Builder::new().name("freehand-snapshot-forget".into()).spawn(work) {
+            SAVING.lock().unwrap().insert(index, worker);
+        }
     }
 
     /// The turn's pauses, and its end when that is not now: nothing ran after the last question.

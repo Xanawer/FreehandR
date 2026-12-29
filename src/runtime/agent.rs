@@ -479,8 +479,8 @@ pub(crate) enum Step {
     Asking,
     Running,
 }
-/// Gets the commands started so far, and whether the person has stopped the turn.
-pub(crate) type Boundary = Arc<dyn Fn(Step, u64, &dyn Fn() -> bool) + Send + Sync>;
+/// Gets the commands started so far.
+pub(crate) type Boundary = Arc<dyn Fn(Step, u64) + Send + Sync>;
 
 /// Why a turn could not run.
 #[derive(Debug)]
@@ -3335,7 +3335,7 @@ because waiting does not start a server"),
                     _ => None,
                 };
                 if let (Some(step), Some(boundary)) = (step, self.boundary.clone()) {
-                    boundary(step, self.commands_started, &|| self.shared.is_cancelled());
+                    boundary(step, self.commands_started);
                     self.check_cancel()?;
                 }
                 self.observe_with("tool_start", || json!({"name": &name, "args": &args, "output": &output}));

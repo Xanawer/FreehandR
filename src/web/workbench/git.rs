@@ -1,6 +1,6 @@
 //! Git commands for the workbench. Input is passed as individual arguments. Paths are literal and
 //! resolved relative to the repository even when the conversation was started in a subdirectory.
-mod flow;
+pub(super) mod flow;
 use super::*;
 use crate::{mcp, process};
 pub(in crate::web) use flow::{new_worktree, summary, PullRequests};
@@ -285,9 +285,7 @@ fn status(root: &Path) -> Result<Value> {
     };
     let remotes = remotes?;
     let stashes = stashes?;
-    let push_to = if st.upstream.is_empty() { None } else { push_target(root, &st.branch) };
-    let push_to = push_to.map(|(remote, branch)| format!("{remote}/{branch}")).unwrap_or_default();
-    Ok(json!({"push_to":push_to,"root":root,"branch":st.branch,
+    Ok(json!({"root":root,"branch":st.branch,
         "branches":branches.lines().collect::<Vec<_>>(),"log":log,"files":st.files,
         "upstream":st.upstream,"ahead":st.ahead,"behind":st.behind,"worktrees":trees?,
         "remotes":remotes.lines().collect::<Vec<_>>(),"stashes":stashes.lines().collect::<Vec<_>>()}))

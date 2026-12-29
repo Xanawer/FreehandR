@@ -122,7 +122,7 @@
       push: tr(`Push ${s.ahead} commits to ${to}`, `推送 ${s.ahead} 个提交到 ${to}`),
       "push-pr": tr(`Push and open a pull request into ${s.default}`, `推送并向 ${s.default} 发起 PR`),
       pr: tr(`Open a pull request into ${s.default}`, `向 ${s.default} 发起 PR`),
-      pull: tr(`Pull ${s.behind} commits from ${to}`, `从 ${to} 拉取 ${s.behind} 个提交`),
+      pull: tr(`Pull ${s.behind} commits from ${s.upstream}`, `从 ${s.upstream} 拉取 ${s.behind} 个提交`),
       "view-pr": s.pr?.url || "",
     }[action] || "";
   }
@@ -162,7 +162,7 @@
     if (!s?.repo) return;
     const to = (s.push_to || s.upstream || `${s.remote}/${s.branch}`) + (s.push_repo ? ` (${s.push_repo})` : "");
     // The target the person confirms is sent back: the server pushes only if it is still where the branch goes.
-    const expect = s.push_to || undefined;
+    const expect = s.push_id || undefined;
     const sure = (title, detail, act) => confirmDialog(title, detail, act);
     let result = null;
     if (action === "commit") {
@@ -188,7 +188,8 @@
         : tr(`A pull request from ${s.upstream} into ${into} is opened ${how}.`,
           `将${how}从 ${s.upstream} 向 ${into} 发起 PR。`),
       tr("Continue", "继续"))) return;
-      result = await post("git", { action: "create-pr", message, confirm: true, expect });
+      result = await post("git", { action: "create-pr", message, confirm: true,
+        expect: message ? expect : s.pr_id || undefined });
       if (result.url) openUrl(result.url);
       toast(result.created ? tr("Pull request opened", "PR 已创建") : tr("Opened the pull request page",
         "已打开 PR 页面"));

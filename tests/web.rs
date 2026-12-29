@@ -1830,16 +1830,19 @@ fn reading_a_repository_runs_none_of_its_commands_and_a_push_goes_only_where_it_
     let bare = app.home.join("bare.git");
     project_git(&app.home, &["init", "-q", "--bare", bare.to_str().unwrap()]);
     project_git(&app.cwd, &["remote", "add", "origin", bare.to_str().unwrap()]);
-    let push = |expect: &str| {
+    let push = |expect: &Value| {
         let d = json!({"session":id,"action":"push","confirm":true,"expect":expect});
         app.post("/api/workbench/git", d).0
     };
+    let plan = || app.get(&format!("/api/workbench/git-push-plan?session={id}"));
     let branch = project_git(&app.cwd, &["branch", "--show-current"]).trim().to_string();
-    assert_eq!(push("origin/elsewhere"), 409);
+    for unconfirmed in [json!("elsewhere"), Value::Null] {
+        assert_eq!(push(&unconfirmed), 409);
+    }
     assert_eq!(project_git(&bare, &["for-each-ref"]), "");
-    assert_eq!(push(&format!("origin/{branch}")), 200);
+    assert_eq!(plan()["to"], format!("origin/{branch}"));
+    assert_eq!(push(&plan()["id"]), 200);
     assert!(project_git(&bare, &["for-each-ref"]).contains(&format!("refs/heads/{branch}")));
-    assert_eq!(app.get(&format!("/api/workbench/git?session={id}"))["push_to"], format!("origin/{branch}"));
     let plain = app.home.parent().unwrap().join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     app.post("/api/trust", json!({"cwd":plain,"trusted":true}));
@@ -2050,34 +2053,71 @@ fn a_pull_request_names_the_repository_its_commits_are_in() {
     git(&["config", "branch.topic.pushRemote", "fork"]);
     let session = new_session(&app);
     let summary = || app.get(&format!("/api/workbench/git-summary?session={session}"));
-    let create = |expect: &str| {
+    let post = |action: &str, expect: &Value, message: &str| {
         let _ = std::fs::remove_file(&log);
-        let open = json!({"session":session,"action":"create-pr","confirm":true,"expect":expect});
+        let open = json!({"session":session,"action":action,"confirm":true,"expect":expect,"message":message});
         let (status, made) = app.post("/api/workbench/git", open);
-        assert_eq!(status, 200, "{made}");
-        std::fs::read_to_string(&log).unwrap()
+        (status, made.to_string(), std::fs::read_to_string(&log).unwrap_or_default())
     };
+    let create = || {
+        let (status, made, ran) = post("create-pr", &summary()["pr_id"], "");
+        assert_eq!(status, 200, "{made}");
+        ran
+    };
+    let refused = |action: &str, expect: &Value, message: &str, why: &str| {
+        let head = || project_git(&app.cwd, &["rev-parse", "HEAD"]);
+        let before = head();
+        let (status, made, ran) = post(action, expect, message);
+        assert!(status == 409 && made.contains(why), "{status} {made}");
+        assert_eq!((ran, head()), (String::new(), before), "nothing committed, pushed or opened");
+    };
+    let commit = || git(&["commit", "-q", "--allow-empty", "-m", "more"]);
+    let fork = json!("github.com/person/project");
     // Nothing to push: the commits are where the upstream says, whatever a push would do.
-    let state = summary();
-    assert_eq!((&state["push_to"], &state["push_repo"]), (&json!("fork/topic"), &json!("person/project")));
-    let ran = create("fork/topic");
+    let opened = summary();
+    assert_eq!((&opened["push_to"], &opened["push_repo"]), (&json!("fork/topic"), &fork));
+    let ran = create();
     assert!(!ran.contains("push ") && ran.contains("--head topic --base main"), "{ran}");
+    // A commit since makes it a push, which was not confirmed.
+    commit();
+    refused("create-pr", &opened["pr_id"], "", "not what you confirmed");
     // Something to push: it goes to the fork, and the request is from there.
-    git(&["commit", "-q", "--allow-empty", "-m", "more"]);
-    let ran = create("fork/topic");
+    let ran = create();
     assert!(ran.contains("-- fork refs/heads/topic:refs/heads/topic"), "{ran}");
     assert!(ran.contains("--head person:topic --base main"), "{ran}");
+    // The address changes after the confirmation, also with a commit still to be made.
+    let shown = summary();
+    git(&["remote", "set-url", "fork", "git@github.com:other/project.git"]);
+    std::fs::write(app.cwd.join("new"), "x").unwrap();
+    for (action, message) in [("create-pr", ""), ("create-pr", "m"), ("commit-push", "m"), ("push-auto", "")] {
+        refused(action, &shown["push_id"], message, "github.com/other/project");
+        refused(action, &Value::Null, message, "not what you confirmed");
+    }
+    // Git would push to both of these.
+    git(&["remote", "set-url", "--add", "--push", "fork", "git@github.com:person/project.git"]);
+    git(&["remote", "set-url", "--add", "--push", "fork", "git@github.com:third/project.git"]);
+    refused("push-auto", &shown["push_id"], "", "2 addresses");
+    std::fs::remove_file(app.cwd.join("new")).unwrap();
     // A remote that pushes to another address than it reads from.
     git(&["config", "--unset", "branch.topic.pushRemote"]);
-    git(&["remote", "set-url", "--push", "origin", "https://github.com/person/project.git"]);
+    git(&["remote", "set-url", "--push", "origin", "https://user:secret@github.com/person/project.git"]);
     let state = summary();
-    assert_eq!((&state["push_to"], &state["push_repo"]), (&json!("origin/topic"), &json!("person/project")));
-    let ran = create("origin/topic");
+    assert_eq!((&state["push_to"], &state["push_repo"]), (&json!("origin/topic"), &fork));
+    assert!(!state.to_string().contains("secret"));
+    let ran = create();
     assert!(ran.contains("--head person:topic --base main"), "{ran}");
     // The usual case stays as it was.
     git(&["config", "--unset", "remote.origin.pushurl"]);
     assert_eq!(summary()["push_repo"], Value::Null);
-    assert!(create("origin/topic").contains("--head topic --base main"));
+    assert!(create().contains("--head topic --base main"));
+    // A branch that follows main would be pushed into it. That is no way to ask for a review.
+    git(&["branch", "-q", "--set-upstream-to=origin/main"]);
+    let state = summary();
+    assert_eq!((&state["quick"]["action"], &state["to_base"]), (&Value::Null, &json!(true)));
+    refused("create-pr", &state["push_id"], "", "straight into the branch");
+    std::fs::write(app.cwd.join("new"), "x").unwrap();
+    assert_eq!(summary()["quick"]["action"], "commit");
+    refused("create-pr", &state["push_id"], "m", "straight into the branch");
 }
 
 #[test]
@@ -2094,8 +2134,55 @@ fn a_turn_whose_pause_could_not_be_saved_is_not_offered_for_undo() {
     let slow = util::FileLock::exclusive(&store.path().join("freehand.lock")).unwrap();
     app.ok(&format!("{path}/answer"), json!({"id":id,"answers":["Yes"]}));
     wait_for("the command, which does not wait for long", || app.cwd.join("made").exists());
+    app.wait_idle(&path); // the store is still held
     drop(slow);
-    app.wait_idle(&path);
     assert_eq!(app.post(&format!("{path}/undo"), json!({})).0, 409);
     assert!(app.cwd.join("made").exists() && app.cwd.join("mine").exists());
+}
+
+#[test]
+fn a_rewind_restores_what_its_preview_shows() {
+    let ask = json!({"wait": true, "questions": [{"title": "Go on?"}]});
+    for what in ["both", "code"] {
+        let ask = responses_ask("q", ask.clone());
+        let fake = serve(vec![ask, responses_call("c", "rm mine"), responses_text("Done.")]);
+        let app = App::start(Some(&fake));
+        let path = format!("/api/sessions/{}", new_session(&app));
+        app.ok(&format!("{path}/message"), json!({"text":"ask me"}));
+        let id = asked(&app, &path, "Go on?");
+        std::fs::write(app.cwd.join("mine"), "important").unwrap();
+        app.ok(&format!("{path}/answer"), json!({"id":id,"answers":["Yes"]}));
+        app.wait_idle(&path);
+        assert!(!app.cwd.join("mine").exists());
+        assert_eq!(app.get(&format!("{path}/rewind-preview?n=0"))["files"][0]["path"], "mine");
+        assert_eq!(app.ok(&format!("{path}/rewind"), json!({"n":0,"what":what}))["files"], 1);
+        assert_eq!(std::fs::read_to_string(app.cwd.join("mine")).unwrap(), "important");
+    }
+}
+
+#[test]
+fn two_services_do_not_drop_each_others_returned_messages() {
+    let ask = || responses_ask("q", json!({"wait": true, "questions": [{"title": "Go on?"}]}));
+    let fake = serve(vec![ask(), ask()]);
+    let a = App::start(Some(&fake));
+    let path = format!("/api/sessions/{}", new_session(&a));
+    let stop = |queued: &str| {
+        a.ok(&format!("{path}/message"), json!({"text":"ask me"}));
+        asked(&a, &path, "Go on?");
+        a.ok(&format!("{path}/message"), json!({"text":queued,"mode":"queue"}));
+        a.ok(&format!("{path}/interrupt"), json!({}));
+        a.wait_idle(&path);
+    };
+    stop("first");
+    let (tmp, _, _, mut cmd) = sandbox();
+    cmd.current_dir(&a.cwd).env("HOME", a.home.parent().unwrap()).env("FREEHAND_HOME", &a.home);
+    let b = App::launch(tmp, a.cwd.clone(), a.home.clone(), cmd);
+    let first = b.get(&path)["returned"][0].clone();
+    assert_eq!(first["texts"], json!(["first"]));
+    stop("second");
+    b.ok(&format!("{path}/received"), json!({"id":first["return_id"]}));
+    for app in [&a, &b] {
+        let left = app.get(&path)["returned"].clone();
+        assert_eq!((left.as_array().unwrap().len(), &left[0]["texts"]), (1, &json!(["second"])));
+    }
 }
