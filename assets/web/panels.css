@@ -286,3 +286,4 @@ dialog.stacked { z-index: 2; }
   flex: none; }
 .preview-problem:empty { display: none; }
 .preview-stage:has(> .panel-empty) + .preview-problem:not(:empty) { color: var(--red); }
+.workspace-overview .git-reason .menu-label { color: var(--muted); }

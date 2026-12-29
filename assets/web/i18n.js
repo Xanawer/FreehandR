@@ -1733,6 +1733,13 @@
   ]);
   // What only FreehandR says. The other languages show these in English.
   Object.assign(zh, {
+    "Up to date": "已是最新",
+    "This folder is not a Git repository.": "此文件夹不是 Git 仓库。",
+    "Switch to a branch first (the repository is on a detached HEAD).": "请先切换到一个分支（仓库处于游离 HEAD 状态）。",
+    "Nothing to commit, and no remote to push to.": "没有可提交的内容，也没有可推送的远程仓库。",
+    "The branch and its upstream have diverged: pull or rebase in the terminal.":
+      "分支与其上游已分叉：请在终端中拉取或变基。",
+    "Nothing to commit or push.": "没有需要提交或推送的内容。",
     "Welcome to FreehandR": "欢迎使用 FreehandR",
     "A message sent now steers the model as it works": "现在发送的消息会在模型工作时引导它",
     "A message sent now waits for the model's next step": "现在发送的消息会等待模型的下一步",

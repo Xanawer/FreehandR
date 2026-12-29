@@ -2,10 +2,10 @@
 use super::*;
 use crate::web::files;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
     sync::{Condvar, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type PrKey = (PathBuf, String);
@@ -112,13 +112,31 @@ fn ssh_login(url: &str) -> Option<&str> {
     (!login.is_empty() && !login.starts_with('-') && login.chars().all(plain)).then_some(login)
 }
 
+/// The host behind each SSH login, and when it was asked for. A person's SSH configuration can run a command for it,
+/// and the page asks for the state of Git again and again.
+static HOSTS: Mutex<BTreeMap<String, (Instant, Option<String>)>> = Mutex::new(BTreeMap::new());
+const HOST_AGE: Duration = Duration::from_secs(60);
+
+/// Before anything is confirmed or done: the hosts are asked for again.
+fn forget_hosts() {
+    HOSTS.lock().unwrap().clear();
+}
+
+fn ssh_host(root: &Path, login: &str) -> Option<String> {
+    if let Some((_, host)) = HOSTS.lock().unwrap().get(login).filter(|(at, _)| at.elapsed() < HOST_AGE) {
+        return host.clone();
+    }
+    let host = run(root, "ssh", &["-G", "--", login], 5).ok().and_then(|text| {
+        let host = text.lines().find_map(|line| line.strip_prefix("hostname "))?.trim().to_lowercase();
+        Some(if host == "ssh.github.com" { "github.com".into() } else { host })
+    });
+    HOSTS.lock().unwrap().insert(login.into(), (Instant::now(), host.clone()));
+    host
+}
+
 impl Address {
     fn of(root: &Path, url: String) -> Self {
-        let known = ssh_login(&url).and_then(|login| run(root, "ssh", &["-G", "--", login], 5).ok());
-        let host = known.and_then(|text| {
-            let host = text.lines().find_map(|line| line.strip_prefix("hostname "))?.trim().to_lowercase();
-            Some(if host == "ssh.github.com" { "github.com".into() } else { host })
-        });
+        let host = ssh_login(&url).and_then(|login| ssh_host(root, login));
         Self { url, host }
     }
 
@@ -421,6 +439,7 @@ impl Plan {
 }
 
 pub(in crate::web) fn push_preview(cwd: &Path, upstream: &str) -> Result<Value> {
+    forget_hosts();
     let root = &root(cwd)?;
     Ok(plan(root, Some(upstream).filter(|name| !name.is_empty()))?.shown())
 }
@@ -484,6 +503,7 @@ fn send(root: &Path, plan: &Plan) -> Result<String> {
 }
 
 pub(super) fn push(root: &Path, upstream: Option<&str>, expect: Option<&str>) -> Result<String> {
+    forget_hosts();
     let plan = plan(root, upstream)?;
     plan.check(expect)?;
     send(root, &plan)
@@ -589,6 +609,7 @@ impl PullRequest {
 }
 
 fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
+    forget_hosts();
     let state = summary(hub, root, false)?;
     let (branch, base) = (s(&state, "branch"), s(&state, "default"));
     if branch.is_empty() || base == branch {
@@ -613,6 +634,7 @@ fn create_pr(hub: &Hub, root: &Path, d: &Value) -> Result<Value> {
     if message {
         done = commit(root, d, true)?;
         // A commit hook can have changed the branch or the remotes.
+        forget_hosts();
         request = after(COMMITTED, summary(hub, root, false).and_then(|state| settle(&state)))?;
     }
     let PullRequest { branch, from, at: into, base } = request;
@@ -725,12 +747,14 @@ impl Hub {
             return create_pr(self, root, d);
         }
         let expect = d["expect"].as_str();
+        forget_hosts();
         if op == "commit-push" {
             after("Nothing was committed or pushed.", plan(root, None).and_then(|plan| plan.check(expect)))?;
         }
         let mut out = String::new();
         if matches!(op, "commit-all" | "commit-push") {
             out = commit(root, d, true)?;
+            forget_hosts(); // its hooks can have changed them
         }
         if matches!(op, "commit-push" | "push-auto") {
             let committed = op == "commit-push";

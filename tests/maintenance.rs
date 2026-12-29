@@ -66,6 +66,9 @@ fn gc_distinguishes_retained_sessions_from_orphans_and_only_collects_expired_out
     let gone = h.write("snapshots/old/workdir", h.root.join("missing").to_str().unwrap());
     age(gone.parent().unwrap());
     let usb = h.write("snapshots/unmounted/workdir", h.root.join("missing").to_str().unwrap());
+    // A disk that is not plugged in now.
+    let disk = h.write("snapshots/disk/workdir", "/Volumes/freehand-test-not-plugged-in/project");
+    age(disk.parent().unwrap());
     let rotated = h.write("web.log.1", "old file");
     let current = h.write("web.log", "open");
     let dry = h.run(&["gc", "--dry-run"]);
@@ -78,7 +81,7 @@ fn gc_distinguishes_retained_sessions_from_orphans_and_only_collects_expired_out
     for p in [&trash, &orphan, &output, &gone, &rotated] {
         assert!(!p.exists());
     }
-    for p in [&retained, &meta, &trace, &usb, &current] {
+    for p in [&retained, &meta, &trace, &usb, &disk, &current] {
         assert!(p.exists());
     }
     assert!(h.run(&["gc"]).contains("Nothing to clean"));
