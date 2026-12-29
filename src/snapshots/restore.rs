@@ -430,13 +430,14 @@ impl Snapshots {
         list: Vec<Value>,
         truncate: Option<usize>,
     ) -> Result<Restore> {
-        let now = self.commit("now")?;
-        let filter_set: Option<std::collections::HashSet<&str>> = paths.map(|f| f.iter().map(String::as_str).collect());
+        // Selected files must not depend on whether the rest of the folder fits into a snapshot.
+        let (now, _) = self.commit_some("now", false, paths, self.limits.turn)?;
+        let only: Option<std::collections::HashSet<&str>> = paths.map(|f| f.iter().map(String::as_str).collect());
         let paths = self
-            .since(commit, &now)?
+            .covered(commit, &now, paths.unwrap_or_default())?
             .into_iter()
             .map(|(_, p)| p)
-            .filter(|p| filter_set.as_ref().is_none_or(|set| set.contains(p.as_str())))
+            .filter(|p| only.as_ref().is_none_or(|set| set.contains(p.as_str())))
             .collect::<Vec<_>>();
         let before = self.tree(commit, &paths)?;
         let current = self.tree(&now, &paths)?;
@@ -449,6 +450,11 @@ impl Snapshots {
         }
         self.preflight(&steps)?;
         Ok(Restore { now, index: self.index.clone(), entries: list, truncate, steps })
+    }
+
+    /// Keep the files from before an overwrite, for as long as they can be asked for. Nothing is overwritten without it.
+    fn keep(&self, commit: &str) -> Result<()> {
+        self.git(&["update-ref", &format!("{}{commit}", super::maintain::RECOVERY), commit]).map(|_| ())
     }
 
     pub fn preview_paths(&self, commit: &str, paths: &[String]) -> Result<Restore> {
@@ -472,6 +478,9 @@ impl Snapshots {
             }
         }
         let before = plan.now.clone();
+        if !plan.steps.is_empty() {
+            self.keep(&before)?;
+        }
         Ok((before, self.apply(plan, false)?))
     }
 
@@ -502,6 +511,9 @@ impl Snapshots {
             self.check_overlap(&plan.entries[at..])?;
         }
         self.preflight(&plan.steps)?;
+        if !conflicts.is_empty() {
+            self.keep(&plan.now)?;
+        }
         let changes = plan.changes();
         let apply = self.install(&plan.steps, false).and_then(|_| {
             if let Some(at) = plan.truncate {
@@ -511,6 +523,7 @@ impl Snapshots {
         });
         if let Err(e) = apply {
             if let Err(rollback) = self.install(&plan.steps, true) {
+                let _ = self.keep(&plan.now); // named in the message, for whoever repairs this by hand
                 return Err(Error::Failed(format!(
                     "{e}. Restore failed; recovery checkpoint {}: {rollback}",
                     plan.now

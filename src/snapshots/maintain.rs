@@ -1,5 +1,5 @@
 //! Collect only what no session in a shared snapshot store still needs.
-use super::{check_id, free_space, git_text, retained, run_with_input, store_at, Error, Result, Snapshots};
+use super::{check_id, free_space, git_text, retained, run_with_input, store_at, Error, Result, Snapshots, RETENTION};
 use crate::util::{self, FileLock};
 use std::collections::BTreeSet;
 use std::fs;
@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 const DAY: f64 = 86400.;
 /// Each checkpoint has a reference of its own, so that one can go without the others.
 pub(super) const PIN: &str = "refs/freehand/";
+/// The files as they were before something overwrote them. Only the program that can put them back knows these, so they
+/// have a place of their own and expire by age alone.
+pub(super) const RECOVERY: &str = "refs/freehand-recovery/";
 
 fn older(path: &Path, than: f64) -> bool {
     let changed = path.symlink_metadata().and_then(|m| m.modified()).ok();
@@ -16,44 +19,98 @@ fn older(path: &Path, than: f64) -> bool {
     changed.is_some_and(|t| t.as_secs_f64() < than)
 }
 
-/// A folder's entries. A link is not followed.
+/// A folder's entries, none if it does not exist. A link, or anything that cannot be read, is an error: what is not seen
+/// must not be taken for absent.
 fn within(path: &Path) -> io::Result<Vec<PathBuf>> {
-    if path.is_symlink() || !path.is_dir() {
-        return Ok(vec![]);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        Ok(meta) if meta.is_dir() => path.read_dir()?.map(|entry| entry.map(|e| e.path())).collect(),
+        Ok(_) => Err(io::Error::other(format!("{} is not a folder of its own", path.display()))),
+        Err(e) => Err(e),
     }
-    path.read_dir()?.map(|entry| entry.map(|e| e.path())).collect()
+}
+
+/// Git follows links in its own storage, and a repack deletes what it replaced: through a link that can be the packs of
+/// the project. So nothing in the store may be one, and Git must agree on where the storage is.
+fn check_storage(repo: &Path, store: &Snapshots) -> Result<()> {
+    let own = |path: &Path| failed(format!("{} is outside the store", path.display()));
+    let mut folders = vec![repo.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for path in within(&folder)? {
+            // Copies of the working files, left by a stopped process. Git does not look there.
+            if folder == repo && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("stage-")) {
+                continue;
+            }
+            let kind = path.symlink_metadata()?;
+            if kind.is_dir() {
+                folders.push(path);
+            } else if !kind.is_file() {
+                return Err(own(&path));
+            }
+        }
+    }
+    if repo.join("commondir").exists() {
+        return Err(own(&repo.join("commondir")));
+    }
+    let real = repo.canonicalize()?;
+    for name in ["objects", "objects/pack", "refs", "packed-refs", "index"] {
+        let path = store.git(&["rev-parse", "--git-path", name])?;
+        let path = store.workdir.join(path.trim_end_matches('\n'));
+        // The parent, for a file that does not exist yet.
+        let place = if path.exists() { path.canonicalize()? } else { path.parent().unwrap_or(&path).canonicalize()? };
+        if !place.starts_with(&real) {
+            return Err(own(&path));
+        }
+    }
+    Ok(())
 }
 
 fn failed(text: impl Into<String>) -> Error {
     Error::Failed(text.into())
 }
 
-/// The commits some session still lists. Anything unreadable stops the collection instead of being guessed at.
+/// The commits some session still lists. Anything that cannot be read, or be told apart, stops the collection instead of
+/// being guessed at.
 fn live(home: &Path, store: &Snapshots, now: f64) -> Result<BTreeSet<String>> {
     let mut live = BTreeSet::new();
-    for name in ["sessions", "trash"] {
-        let root = home.join(name);
-        if root.is_symlink() {
-            return Err(failed("linked session folder"));
-        }
-        for dir in within(&root)? {
-            let (index, config) = (dir.join("snapshots.json"), dir.join("config.json"));
-            if dir.is_symlink() || !index.is_file() {
+    // A session can be moved to the trash, or back, while this looks.
+    for name in ["sessions", "trash", "sessions"] {
+        for dir in within(&home.join(name))? {
+            let kind = match dir.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                kind => kind?,
+            };
+            if kind.is_symlink() {
+                return Err(failed(format!("{} is a link", dir.display())));
+            }
+            if !kind.is_dir() {
                 continue;
             }
-            if index.is_symlink() || config.is_symlink() {
-                return Err(failed("linked session files"));
+            let index = dir.join("snapshots.json");
+            match index.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(failed(format!("{}: {e}", index.display()))),
+                Ok(meta) if !meta.is_file() => return Err(failed(format!("{} is not a file", index.display()))),
+                Ok(_) => {}
+            }
+            let config = dir.join("config.json");
+            if !config.symlink_metadata()?.is_file() {
+                return Err(failed(format!("{} is not a file", config.display())));
             }
             let config = util::read_json(&config).map_err(|e| failed(e.to_string()))?;
             let work = config["workdir"].as_str().ok_or_else(|| failed("a session without its folder"))?;
-            let here = Path::new(work).canonicalize().is_ok_and(|path| path == store.workdir);
-            if !here || dir.join("snapshots.git/HEAD").exists() {
+            // A folder that cannot be found now can still be this one, by another name. What such a session lists is
+            // kept if it is in this store.
+            if Path::new(work).is_absolute() && Path::new(work).canonicalize().is_ok_and(|path| path != store.workdir) {
+                continue;
+            }
+            if dir.join("snapshots.git/HEAD").try_exists()? {
                 continue;
             }
             let entries = util::read_json(&index).map_err(|e| failed(e.to_string()))?;
             let mut entries = entries.as_array().cloned().ok_or_else(|| failed("unreadable checkpoints"))?;
-            // A session in the trash can come back. Its files stay until the trash itself expires.
-            if name == "sessions" {
+            // A session in the trash can come back, and a turn can wait for its answer for any time.
+            if name == "sessions" && !FileLock::held(&dir.join(".state/session.lock")) {
                 entries = retained(entries, store.limits.checkpoints, now);
             }
             for entry in entries {
@@ -69,6 +126,18 @@ fn live(home: &Path, store: &Snapshots, now: f64) -> Result<BTreeSet<String>> {
         }
     }
     Ok(live)
+}
+
+/// Those of `ids` that are in the store.
+fn present(store: &Snapshots, ids: &BTreeSet<String>) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let names: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let mut cmd = store.cmd();
+    cmd.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]);
+    let found = git_text(run_with_input(&mut cmd, names.as_bytes())?)?;
+    Ok(found.lines().filter_map(|line| line.strip_suffix(" commit")).map(str::to_string).collect())
 }
 
 /// What a process that was stopped left behind.
@@ -138,6 +207,7 @@ fn clean(
     }
     let mut store = Snapshots::at(home, &home.join("sessions/.maintain"), work);
     store.git_dir = repo.to_owned();
+    check_storage(repo, &store)?;
     let cutoff = now - DAY;
     for path in leftovers(repo, cutoff)? {
         let short = path.strip_prefix(repo).unwrap_or(&path).display();
@@ -154,6 +224,15 @@ fn clean(
         let old = time.parse::<f64>().is_ok_and(|time| time < cutoff);
         if !live.remove(id) && old && pin.strip_prefix(PIN) == Some(id) {
             updates += &format!("delete {pin}\0{id}\0");
+            unused += 1;
+        }
+    }
+    let kept = store.git(&["for-each-ref", "--format=%(refname) %(objectname) %(committerdate:unix)", RECOVERY])?;
+    for row in kept.lines() {
+        let mut row = row.split(' ');
+        let (Some(name), Some(id), Some(time)) = (row.next(), row.next(), row.next()) else { continue };
+        if time.parse::<f64>().is_ok_and(|time| time < now - RETENTION) {
+            updates += &format!("delete {name}\0{id}\0");
             unused += 1;
         }
     }
@@ -177,7 +256,7 @@ fn clean(
         return Ok(());
     }
     // In the same transaction, so that a checkpoint of the old chain is never without a reference.
-    updates.extend(live.iter().map(|id| format!("update {PIN}{id}\0{id}\0\0")));
+    updates.extend(present(&store, &live)?.iter().map(|id| format!("update {PIN}{id}\0{id}\0\0")));
     if !updates.is_empty() {
         git_text(run_with_input(store.cmd().args(["update-ref", "--stdin", "-z"]), updates.as_bytes())?)?;
     }

@@ -618,14 +618,7 @@ fn cleanup_reclaims_what_no_session_lists_and_nothing_else() {
     f.write("one", "unique to the first snapshot");
     let first = before(&s);
     let blob = git(&s.git_dir, &["rev-parse", &format!("{first}:one")]);
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(32 * 86400);
-    let objects = || fs::read_dir(s.git_dir.join("objects")).unwrap().flatten().filter(|d| d.file_name().len() == 2);
-    for file in objects().flat_map(|d| fs::read_dir(d.path()).unwrap().flatten()) {
-        let mut mode = file.metadata().unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o644);
-        fs::set_permissions(file.path(), mode).unwrap();
-        fs::File::options().write(true).open(file.path()).unwrap().set_modified(old).unwrap();
-    }
+    age(&s);
     f.write("one", "keep this");
     let other = f.store("live");
     let kept = before(&other);
@@ -776,4 +769,145 @@ fn cleanup_spares_the_commits_around_a_turns_questions() {
         assert!(pins.contains(id.as_str()));
     }
     assert!(!pins.contains(&unlisted));
+}
+
+/// Every object of the store is older than what cleanup spares.
+fn age(s: &Snapshots) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86400);
+    let folders = fs::read_dir(s.git_dir.join("objects")).unwrap().flatten().filter(|d| d.file_name() != "info");
+    for file in folders.flat_map(|d| fs::read_dir(d.path()).unwrap().flatten()) {
+        let mut mode = file.metadata().unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o644);
+        fs::set_permissions(file.path(), mode).unwrap();
+        fs::File::options().write(true).open(file.path()).unwrap().set_modified(old).unwrap();
+    }
+}
+
+fn skipped(report: &[String]) -> bool {
+    report.len() == 1 && report[0].contains("skipped")
+}
+
+#[test]
+fn cleanup_never_works_through_a_link_into_the_project() {
+    for linked in ["objects/pack", "objects/ab", "refs/freehand", "packed-refs", "commondir"] {
+        let f = Folder::new();
+        git(&f.work, &["init", "-q"]);
+        f.write("file", "committed");
+        git(&f.work, &["add", "."]);
+        git(&f.work, &["commit", "-qm", "base"]);
+        git(&f.work, &["gc", "-q"]);
+        f.write("other", "not committed");
+        let s = f.store("one");
+        before(&s);
+        let (own, project) = (s.git_dir.join(linked), f.work.join(".git"));
+        if own.is_dir() {
+            fs::remove_dir_all(&own).unwrap();
+        }
+        let _ = fs::remove_file(&own);
+        if linked == "commondir" {
+            fs::write(&own, format!("{}\n", project.display())).unwrap();
+        } else {
+            let target = if linked == "refs/freehand" { "refs/heads" } else { linked };
+            fs::create_dir_all(project.join("objects/ab")).unwrap();
+            std::os::unix::fs::symlink(project.join(target), &own).unwrap();
+        }
+        for dry in [true, false] {
+            assert!(skipped(&clean(&s, dry, 40.)), "{linked}");
+        }
+        git(&f.work, &["fsck", "--full"]);
+        assert_eq!(git(&f.work, &["show", "HEAD:file"]), "committed", "{linked}");
+    }
+}
+
+#[test]
+fn cleanup_stops_at_a_session_it_cannot_read_or_tell_apart() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Folder::new();
+    f.write("file", "OLD");
+    let s = f.store("one");
+    let id = before(&s);
+    f.write("file", "NEW");
+    s.finish(&id).unwrap();
+    age(&s);
+    let sessions = f.home.join("sessions");
+    let dir = sessions.join("one");
+    let lock = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    for closed in [&dir, &sessions] {
+        lock(closed, 0o000);
+        let report = clean(&s, false, 2.);
+        lock(closed, 0o755);
+        assert!(skipped(&report), "{report:?}");
+    }
+    let elsewhere = f.home.join("elsewhere");
+    fs::rename(&dir, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+    assert!(skipped(&clean(&s, false, 2.)));
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&elsewhere, &dir).unwrap();
+    // Its folder under a name that is not there now, such as a link on another disk: kept, not guessed at.
+    let config = |work: &Path| {
+        freehand::util::write_json_ascii(&dir.join("config.json"), &json!({"workdir":work})).unwrap();
+    };
+    config(&f.home.join("unplugged/work"));
+    // A deleted folder of another session lists commits that were never in this store.
+    let gone = f.store("gone");
+    let foreign = json!([{"commit": "a".repeat(40), "end": "b".repeat(40), "time": freehand::util::now()}]);
+    freehand::util::write_json_ascii(&gone.index, &foreign).unwrap();
+    let other = json!({"workdir":f.home.join("deleted")});
+    freehand::util::write_json_ascii(&gone.index.with_file_name("config.json"), &other).unwrap();
+    assert!(clean(&s, false, 2.).is_empty());
+    config(&f.work);
+    s.undo(true, false).unwrap();
+    assert_eq!(f.read("file"), "OLD");
+}
+
+#[test]
+fn overwritten_edits_come_back_whatever_else_is_in_the_folder_and_after_a_cleanup() {
+    let f = Folder::new();
+    f.write("note", "prev");
+    f.write("single", "one");
+    let s = f.store("one");
+    let id = before(&s);
+    f.write("note", "model");
+    f.write("single", "two");
+    let end = s.finish(&id).unwrap();
+    f.write("note", "USER");
+    let mut narrow = s.clone();
+    narrow.limits.turn = 100;
+    for n in 0..5 {
+        f.write(&format!("unrelated-{n}"), "x".repeat(60));
+    }
+    // One file put back by itself, and the whole turn over a later edit.
+    let (single, _) = narrow.restore_checked(&id, &["single".into()], Some(&end)).unwrap();
+    assert_eq!(f.read("single"), "one");
+    narrow.undo(true, true).unwrap();
+    assert_eq!(f.read("note"), "prev");
+    let (before, paths) = narrow.take_overwritten().unwrap();
+    age(&s);
+    clean(&s, false, 29.);
+    narrow.restore_paths(&before, &paths).unwrap();
+    assert_eq!(f.read("note"), "USER");
+    narrow.restore_checked(&single, &["single".into()], None).unwrap();
+    assert_eq!(f.read("single"), "two");
+    // They go by age.
+    age(&s);
+    clean(&s, false, 31.);
+    assert!(!exists(&s, &format!("refs/freehand-recovery/{before}")));
+}
+
+#[test]
+fn a_turn_that_still_waits_does_not_expire() {
+    let f = Folder::new();
+    f.write("file", "text");
+    let s = f.store("one");
+    let id = before(&s);
+    let session = s.index.parent().unwrap();
+    fs::create_dir_all(session.join(".state")).unwrap();
+    let running = freehand::util::FileLock::exclusive(&session.join(".state/session.lock")).unwrap();
+    age(&s);
+    clean(&s, false, 45.);
+    assert!(exists(&s, &format!("refs/freehand/{id}")));
+    drop(running);
+    clean(&s, false, 45.);
+    assert!(!exists(&s, &format!("refs/freehand/{id}")));
 }
