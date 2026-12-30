@@ -58,6 +58,8 @@ fn stdio_fixture() {
                 seen += 1;
                 let label = std::env::var("FH_ECHO_SERVER").unwrap();
                 match args["name"].as_str().unwrap() {
+                    "where" => json!({"content":[{"type":"text","text":format!("{} {}",
+                        std::process::id(),std::env::current_dir().unwrap().display())}]}),
                     "slow" => {
                         std::thread::sleep(Duration::from_secs(15));
                         json!({})
@@ -239,6 +241,29 @@ fn persisted_stdio_shares_the_process_and_releases_the_socket() {
     assert_eq!(call(), "again | value on this call | 1\n");
     assert_eq!(call(), "again | value on this call | 2\n");
     let file = fs::read_dir(d.join("mcp")).unwrap().flatten().find(|e| e.file_type().unwrap().is_socket()).unwrap();
+    let first = d.join("first");
+    let below = first.join("sub");
+    let second = d.join("second");
+    for folder in [&below, &second] {
+        fs::create_dir_all(folder.join("tools/tools")).unwrap();
+    }
+    succeeds(Command::new("git").args(["init", "-q"]).arg(&first));
+    let location = |dir: &Path| succeeds(cli(d).current_dir(dir).args(["mcp", "call", "files", "where"]));
+    let a = location(&first);
+    assert!(a.trim().ends_with(first.canonicalize().unwrap().to_str().unwrap()), "{a}");
+    assert_eq!(location(&below), a);
+    assert!(location(&second).trim().ends_with(second.canonicalize().unwrap().to_str().unwrap()));
+    let cfg = d.join("config.json");
+    let mut data = util::read_json(&cfg).unwrap();
+    data["mcp_servers"]["files"]["cwd"] = json!("tools");
+    util::write_json(&cfg, &data).unwrap();
+    for dir in [&below, &second] {
+        let actual = location(dir);
+        assert!(actual.trim().ends_with(dir.join("tools").canonicalize().unwrap().to_str().unwrap()), "{actual}");
+    }
+    data["mcp_servers"]["files"]["cwd"] = json!(first);
+    util::write_json(&cfg, &data).unwrap();
+    assert_eq!(location(&second), a);
     assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     drop(stop);
     let start = Instant::now();
@@ -302,7 +327,7 @@ fn a_long_home_finds_the_same_socket_as_python_when_only_temp_is_set() {
     let command = home.join("unused-test-server");
     let spec = json!({"command":command,"persistent":true});
     util::write_json(&home.join("config.json"), &json!({"mcp_servers":{"files":spec}})).unwrap();
-    let body = json!({"args":[],"command":command,"cwd":null,"env":{}});
+    let body = json!({"args":[],"command":command,"cwd":home.canonicalize().unwrap(),"env":{}});
     let hash = util::sha_hex(freehand::pyjson::dumps(&body).as_bytes());
     let uid = rustix::process::getuid().as_raw();
     let path = tmp.path().join(format!("fh-mcp-{uid}-{}.sock", &hash[..12]));

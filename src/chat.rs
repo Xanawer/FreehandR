@@ -249,8 +249,8 @@ impl Chat {
         agent.log_to_stderr = false;
         agent.steerable = true;
         agent.login_hint = "Settings › Sign in".into();
+        agent.start()?;
         let working = util::FileLock::held(&dir.join(".state/session.lock"));
-        agent.start_with_repair(!working)?;
         session::apply_conversation_settings(&mut agent);
         let info = session::info(dir);
         let cwd = info.as_ref().and_then(|i| i.cwd()).map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());

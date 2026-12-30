@@ -15,9 +15,17 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-fn socket_path(name: &str, spec: &Value) -> Result<PathBuf> {
+fn server_folder(spec: &Value) -> Result<PathBuf> {
+    let here = std::env::current_dir().map_err(io)?;
+    if let Some(cwd) = spec["cwd"].as_str().filter(|s| !s.is_empty()) {
+        return here.join(cwd).canonicalize().map_err(io);
+    }
+    Ok(crate::session::git_root(&here).unwrap_or(here))
+}
+
+fn socket_path(name: &str, spec: &Value, folder: &Path) -> Result<PathBuf> {
     let args = spec.get("args").filter(|a| truthy(Some(a))).cloned().unwrap_or(json!([]));
-    let body = json!({"args":args,"command":spec["command"],"cwd":spec["cwd"],"env":fields(spec,"env")});
+    let body = json!({"args":args,"command":spec["command"],"cwd":folder,"env":fields(spec,"env")});
     let signature = &util::sha_hex(pyjson::dumps(&body).as_bytes())[..12];
     let root = auth::home().join("mcp");
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).map_err(io)?;
@@ -110,7 +118,7 @@ impl Proxy {
             }
             return Ok(Self { path: path.into(), session: Some(name.into()) });
         }
-        let path = socket_path(name, spec)?;
+        let path = socket_path(name, spec, &server_folder(spec)?)?;
         let proxy = Self { path, session: None };
         let path = &proxy.path;
         let ping = || exchange(path, &json!({"op":"ping"}), Duration::from_secs(2).min(t));
@@ -182,7 +190,11 @@ fn dispatch(client: &mut Client, request: &Value) -> Result<Value> {
 }
 
 pub(super) fn serve(name: &str, spec: &Value, idle: Duration) -> Result<()> {
-    let path = socket_path(name, spec)?;
+    let folder = server_folder(spec)?;
+    let path = socket_path(name, spec, &folder)?;
+    let mut resolved = spec.clone();
+    // Resolve a relative cwd just once, against the calling project.
+    resolved["cwd"] = json!(folder);
     // Only this dedicated, still single-threaded process changes the mask.
     let mask = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
     let result = UnixListener::bind(&path);
@@ -191,7 +203,7 @@ pub(super) fn serve(name: &str, spec: &Value, idle: Duration) -> Result<()> {
     let bound = Bound(path.clone(), ident(&path));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(io)?;
     server.set_nonblocking(true).map_err(io)?;
-    let mut client = Client::direct(name, spec, timeout(TIMEOUT)?, Cancel::default(), true)?;
+    let mut client = Client::direct(name, &resolved, timeout(TIMEOUT)?, Cancel::default(), true)?;
     let mut last = Instant::now();
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     use std::os::fd::AsFd;

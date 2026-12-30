@@ -319,10 +319,7 @@ impl Hub {
 
 pub(super) fn editor(cwd: &Path, d: &Value, edit: bool) -> Result<Value> {
     let mut cmd = if edit {
-        let editor = d["editor"].as_str().unwrap_or("code");
-        if !matches!(editor, "code" | "cursor" | "windsurf" | "zed") {
-            return Err(problem(400, "Choose a supported editor."));
-        }
+        let (editor, _) = crate::web::files::editor(d).ok_or_else(|| problem(400, "Choose a supported editor."))?;
         let target = inside(cwd, s(d, "path"))?;
         let line = d["line"].as_i64().or_else(|| s(d, "line").parse().ok()).unwrap_or(1).max(1);
         let mut cmd = Command::new(editor);

@@ -225,10 +225,17 @@ impl SignIn {
         Ok(json!({"signin":self.view()}))
     }
     fn start(&mut self, provider: Option<OAuth>) -> Result<Value> {
+        let service = provider.map_or("chatgpt", OAuth::id);
+        let current = self.view();
+        if current["service"] == service
+            && current["done"] == false
+            && current["error"].is_null()
+            && !self.cancel.load(Ordering::SeqCst)
+        {
+            return Ok(json!({"signin":current}));
+        }
         self.cancel();
-        let state = Arc::new(Mutex::new(
-            json!({"url":null,"error":null,"done":false,"code":null,"service":provider.map_or("chatgpt", OAuth::id)}),
-        ));
+        let state = Arc::new(Mutex::new(json!({"url":null,"error":null,"done":false,"code":null,"service":service})));
         self.state = state.clone();
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
@@ -417,4 +424,14 @@ impl Hub {
         }
         self.settings(d)
     }
+}
+
+#[test]
+fn returning_to_a_pending_signin_keeps_the_same_callback() {
+    let mut sign = SignIn::default();
+    *sign.state.lock().unwrap() = json!({"service":"chatgpt", "url":"http://localhost", "done":false});
+    let state = sign.state.clone();
+    let login = sign.start(None).unwrap();
+    assert!(Arc::ptr_eq(&sign.state, &state));
+    assert_eq!(login["signin"]["url"], "http://localhost");
 }

@@ -59,8 +59,13 @@ impl Input {
                     MouseEventKind::Down(MouseButton::Left) => log.press(row, col, now),
                     MouseEventKind::Drag(MouseButton::Left) => log.drag(row, col),
                     MouseEventKind::Up(MouseButton::Left) => {
+                        let target = log.clicked_link(row, col);
                         let text = log.release();
-                        if !text.is_empty() {
+                        if let Some(url) = target {
+                            if !open_web(&url) {
+                                self.flash(&url, Duration::from_secs(5), now);
+                            }
+                        } else if !text.is_empty() {
                             copy(&text);
                             self.flash("Copied", Duration::from_secs(2), now);
                         }
@@ -123,6 +128,29 @@ impl Input {
         find.found = log.search(&find.editor.text, step);
         true
     }
+}
+
+fn open_web(url: &str) -> bool {
+    let env = |name| std::env::var_os(name).is_some_and(|s| !s.is_empty());
+    if !crate::markdown::web_link(url) || env("SSH_TTY") || env("SSH_CONNECTION") {
+        return false;
+    }
+    let program = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else if env("DISPLAY") || env("WAYLAND_DISPLAY") {
+        "xdg-open"
+    } else {
+        return false;
+    };
+    let Ok(mut child) =
+        Command::new(program).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    true
 }
 
 pub fn copy(text: &str) {

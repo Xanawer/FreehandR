@@ -321,7 +321,8 @@ fn line_match(dir: &Path, needle: &str) -> Option<String> {
         let lower = line.to_lowercase();
         let index = lower[..lower.find(needle)?].chars().count();
         let mut snippet = if index > 40 { "…".to_string() } else { String::new() };
-        snippet.extend(line.chars().skip(index.saturating_sub(40)).take(80 + index.min(40)));
+        let width = 80.max(needle.chars().count() + 40);
+        snippet.extend(line.chars().skip(index.saturating_sub(40)).take(width + index.min(40)));
         Some(snippet)
     })
 }
@@ -478,6 +479,17 @@ mod tests {
         let s = Settings::from_map(data.as_object().unwrap());
         assert_eq!((s.theme.as_str(), s.thinking.as_str()), ("light", "full"));
         assert_eq!(s.projects.added, ["/a"]);
+    }
+
+    #[test]
+    fn a_search_snippet_contains_the_entire_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let needle = "語".repeat(120);
+        let text = format!("{} {needle} end", "x".repeat(60));
+        std::fs::create_dir(dir.path().join("log")).unwrap();
+        let event = serde_json::json!({"kind":"user", "text":text});
+        std::fs::write(dir.path().join("log/journal.jsonl"), event.to_string()).unwrap();
+        assert!(line_match(dir.path(), &needle).unwrap().contains(&needle));
     }
 
     #[test]

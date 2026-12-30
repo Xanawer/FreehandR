@@ -94,6 +94,7 @@ pub fn sends_reasoning(setting: &Value, host: &str, slug: &str, items: &[Value])
 
 /// Use the provider's field names without changing effort levels. `request_extra` overrides these fields.
 pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Value> {
+    let domain = |d: &str| host == d || host.strip_suffix(d).is_some_and(|prefix| prefix.ends_with('.'));
     let mut out = Map::new();
     let eff = match effort {
         Value::String(s) if !s.is_empty() => s.clone(),
@@ -113,8 +114,7 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
     } else if host.ends_with("opencode.ai") {
         // OpenCode Go exposes OpenAI-compatible effort levels for every model it routes.
         put(&mut out, "reasoning_effort", json!(if off { "none" } else { &eff }));
-    } else if host.ends_with("deepseek.com") || starts_any(slug, &["deepseek-reasoner", "deepseek-v3.2", "deepseek-v4"])
-    {
+    } else if domain("deepseek.com") || starts_any(slug, &["deepseek-reasoner", "deepseek-v3.2", "deepseek-v4"]) {
         if off {
             put(&mut out, "thinking", thinking("disabled"));
         } else {
@@ -187,7 +187,7 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
     } else if host.ends_with("abliteration.ai") || starts_any(slug, &["abliterated-model"]) {
         // Abliterated AI takes OpenAI's reasoning_effort, "none" included.
         put(&mut out, "reasoning_effort", json!(if off { "none" } else { &eff }));
-    } else if host.ends_with("groq.com") && starts_any(slug, &["gpt-oss", "qwen3"]) {
+    } else if domain("groq.com") && starts_any(slug, &["gpt-oss", "qwen3"]) {
         if off {
             if slug.starts_with("qwen3") {
                 put(&mut out, "reasoning_effort", json!("none"));
@@ -195,7 +195,7 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
         } else {
             put(&mut out, "reasoning_effort", json!(eff));
         }
-    } else if (host.contains("generativelanguage.googleapis.com")
+    } else if (domain("generativelanguage.googleapis.com")
         || starts_any(
             slug,
             &[
@@ -213,7 +213,7 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
                 "qwen4",
             ],
         ))
-        && !(off && host.contains("generativelanguage.googleapis.com"))
+        && !(off && domain("generativelanguage.googleapis.com"))
     {
         put(&mut out, "reasoning_effort", json!(eff));
     }
@@ -514,8 +514,14 @@ impl Chat {
             "output_tokens_details": {
                 "reasoning_tokens": int(u.get("completion_tokens_details").and_then(|d| d.get("reasoning_tokens")))},
         });
-        if let Some(c) = u.get("cost").filter(|c| c.is_number()) {
-            out["cost_usd"] = json!(c.as_f64().unwrap_or(0.0));
+        let fee = u.get("cost").and_then(Value::as_f64);
+        if let Some(cost) = fee {
+            out["cost_usd"] = json!(cost);
+        }
+        if u["is_byok"] == true {
+            // A router fee alone undercounts spend when the provider bills the customer directly.
+            let upstream = u["cost_details"]["upstream_inference_cost"].as_f64().filter(|v| *v >= 0.0);
+            out["byok_cost_usd"] = json!(upstream.map(|cost| fee.unwrap_or_default() + cost));
         }
         out
     }

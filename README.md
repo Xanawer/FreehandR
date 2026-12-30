@@ -32,9 +32,9 @@
 </p>
 
 FreehandR builds on the [Rust port](https://github.com/shchahrykovich/FreeHand-Rust) of
-[Microsoft FreeHand](https://github.com/microsoft/FreeHand). The model gets a short prompt, a single
-`bash` tool and the ability to edit its transcript between turns. The Rust CLI, terminal, native window and browser interface
-share sessions and settings with Python Freehand 0.1.5. [Porting notes](PORTING.md) track the exact upstream
+[Microsoft FreeHand](https://github.com/microsoft/FreeHand). The model gets a short prompt, a `bash` tool
+and the ability to edit its transcript. Interactive sessions can also ask you questions. The Rust CLI,
+terminal, native window and browser interface share sessions and settings with Python Freehand 0.2.2. [Porting notes](PORTING.md) track the exact upstream
 commit and the remaining differences. [Compare CLI benchmarks](#cli-benchmarks).
 
 > **Freehand runs shell commands with your permissions, without a sandbox or a confirmation step.**
@@ -334,7 +334,9 @@ freehand trace --verify ID                    # rebuild recorded requests locall
 
 In the terminal, `/help` lists commands. Use `/model` to choose a model, `@` to find project files and `/diff`
 to review edits. Enter queues a message during a turn. The up arrow takes it back. Esc or Ctrl-C stops a turn.
-When the model asks you something, press F2 to answer above the input. F3 skips the questions.
+Questions open above the input after you pause typing. Click a choice, press its number or choose the row
+for your own answer. Review multiple answers before sending. F2 switches between the card and your draft.
+Esc or F3 skips the open request.
 Press Esc twice at the prompt to rewind. `!command` shares shell output with the model and `!!command` keeps
 it local. Ctrl-D leaves an empty prompt.
 
@@ -361,6 +363,7 @@ These `config.json` settings are optional:
 | `"status_line": {"command": "…", "refresh_s": 30}` | shows the first line your command prints above the terminal's footer. It gets the session's facts as JSON on stdin. The model does not see it |
 | `"hooks": {"on_session_end": "…"}` | runs when the terminal leaves a session |
 | `"cache_keepalive_s": 240` | with Claude, refreshes the prompt cache while a long command runs, as long as that costs less than writing the cache again. `null` turns it off |
+| `"keys": {"answer": "f4"}` | changes the terminal question shortcut from F2. Function keys except F3 and Ctrl combinations such as `ctrl-y` are available |
 | `"model_catalog_url": null` | stops the daily background read of public model prices and limits from models.dev |
 
 `/add-dir FOLDER` makes the files of another folder available to `@` in this project, and `/remove-dir` takes it

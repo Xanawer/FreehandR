@@ -77,6 +77,7 @@ struct Hub {
     tickets: Mutex<access::Tickets>,
     previews: preview::Previews,
     sessions: Mutex<HashMap<String, Arc<live::Conversation>>>,
+    seq_floor: std::sync::atomic::AtomicU64,
     file_indexes: Mutex<HashMap<PathBuf, Arc<Mutex<crate::inputs::FileIndex>>>>,
     started: f64,
     workbench_lock: Mutex<()>,
@@ -102,6 +103,7 @@ impl Hub {
             tickets: Mutex::default(),
             previews: preview::Previews::default(),
             sessions: Mutex::default(),
+            seq_floor: 0.into(),
             file_indexes: Mutex::default(),
             started: crate::util::now(),
             workbench_lock: Mutex::default(),
@@ -203,7 +205,9 @@ impl Hub {
             let keep = !self.closing.load(Ordering::Acquire)
                 && self.connections.load(Ordering::Acquire) < 128
                 && req.keep_alive;
-            match self.dispatch(&sock, &mut reader, &req) {
+            let result = self.dispatch(&sock, &mut reader, &req);
+            self.trim_idle();
+            match result {
                 Ok(Some(reply)) => {
                     let alive = keep && reply.status < 400;
                     if reply.send_conn(&sock, alive).is_err() || !alive {

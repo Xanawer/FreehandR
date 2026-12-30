@@ -384,8 +384,9 @@ pub fn set_additional_directory(project: &Path, cwd: &Path, raw: &str, remove: b
     }
     let path = match raw.strip_prefix("~") {
         Some("") => util::home_dir(),
-        Some(rest) if rest.starts_with('/') => util::home_dir().join(&rest[1..]),
-        _ => cwd.join(raw),
+        Some(rest) if rest.starts_with('/') => util::home_dir().join(rest.trim_start_matches('/')),
+        Some(_) => return Err("Use ~ only for your own home directory, or name an explicit path.".into()),
+        None => cwd.join(raw),
     };
     let target = crate::runtime::imagefiles::resolve(&path);
     if !remove && !target.is_dir() {
@@ -1350,6 +1351,10 @@ fn info_cache() -> &'static Mutex<HashMap<PathBuf, CachedInfo>> {
 }
 
 pub fn info(d: &Path) -> Option<Info> {
+    filtered_info(d, false)
+}
+
+fn filtered_info(d: &Path, interactive_only: bool) -> Option<Info> {
     let session_path = d.join("session.json");
     let session_stamp = util::FileStamp::path(&session_path);
     let meta_stamp = util::FileStamp::path(&d.join(".state").join("meta.json"));
@@ -1363,7 +1368,7 @@ pub fn info(d: &Path) -> Option<Info> {
                         Some(t_st) => util::FileStamp::path(&d.join("transcript.json")) == t_st,
                     };
                     if transcript_ok {
-                        return Some(entry.info.clone());
+                        return (!interactive_only || entry.info.interactive()).then(|| entry.info.clone());
                     }
                 }
             }
@@ -1372,6 +1377,10 @@ pub fn info(d: &Path) -> Option<Info> {
     let Value::Object(data) = util::read_json(&session_path).ok()? else {
         return None;
     };
+    // A script may have a large untitled transcript. Skip it before extracting the title for Activity.
+    if interactive_only && data.get("interactive") == Some(&Value::Bool(false)) {
+        return None;
+    }
     let has_explicit_title = data.get("title").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
     let transcript = (!has_explicit_title).then(|| util::FileStamp::path(&d.join("transcript.json")));
     let info = info_with_data(d, data);
@@ -1572,8 +1581,15 @@ pub(crate) fn working_in(work: &Path, except: Option<&Path>) -> bool {
 
 /// Every session the person has sent a message in, or that has run a model call; the one written to last first.
 pub fn all_sessions() -> Vec<Info> {
-    let mut found: Vec<Info> =
-        session_dirs().iter().filter_map(|d| info(d)).filter(|s| s.turns != 0 || s.has_messages).collect();
+    listed_sessions(false)
+}
+
+pub(crate) fn listed_sessions(interactive_only: bool) -> Vec<Info> {
+    let mut found: Vec<Info> = session_dirs()
+        .iter()
+        .filter_map(|d| filtered_info(d, interactive_only))
+        .filter(|s| s.turns != 0 || s.has_messages)
+        .collect();
     found.sort_by(|a, b| b.asked.partial_cmp(&a.asked).unwrap_or(std::cmp::Ordering::Equal));
     found
 }

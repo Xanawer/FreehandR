@@ -600,6 +600,7 @@ impl Repl {
         let mut input = tui::Input::project(&self.cwd, HELP, image_limit(&self.agent.cfg));
         input.add_roots(session::file_search_roots(&self.cwd, self.project().as_deref()));
         let settings = session::load_settings();
+        input.configure_answer(settings.get("keys").and_then(|k| k.get("answer")));
         input.set_vim(settings.get("editor_mode").and_then(Value::as_str) == Some("vim"));
         input.bar_kind = settings
             .get("context_bar")
@@ -1373,7 +1374,7 @@ impl Live {
                 // wake for what another window does with this session
                 Some(self.input.next_wake(now).map_or(follow::FOLLOW, |w| w.min(follow::FOLLOW)))
             };
-            let Some(key) = screen.key(wait)? else { continue };
+            let Some(key) = self.input.read_key(wait)? else { continue };
             // The worker can finish between drawing the frame and receiving a key. Handle it with
             // the returned session and draft, especially for Ctrl-D, Esc, and between-turn commands.
             if !self.collect() {

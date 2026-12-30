@@ -234,12 +234,23 @@ impl Drafts {
         Ok(format!("[Image #{}] ", self.images.len()))
     }
 
-    pub fn clipboard(&mut self, limit: usize) -> Result<String, String> {
-        let data = clipboard_image(limit).ok_or("No image on the clipboard (Cmd+V pastes text)")?;
-        self.add(data, None, limit)
+    pub fn clipboard(&mut self, limit: usize, pasted: bool) -> Result<String, String> {
+        match clipboard_image(limit) {
+            Ok(Some(data)) => self.add(data, None, limit),
+            Ok(None) if pasted => Err("Nothing to paste: no text or image on the clipboard".into()),
+            Ok(None) if cfg!(target_os = "macos") => Err("No image on the clipboard (Cmd+V pastes text)".into()),
+            Ok(None) => Err("No image on the clipboard".into()),
+            Err(e) if pasted => {
+                Err(format!("Nothing to paste: no text on the clipboard, and no image could be read ({e})"))
+            }
+            Err(e) => Err(format!("Could not read the clipboard ({e})")),
+        }
     }
 
     pub fn paste(&mut self, data: &str, cwd: &Path, limit: usize) -> Result<String, String> {
+        if data.is_empty() {
+            return self.clipboard(limit, true);
+        }
         if let Some(path) = image_path(data, cwd) {
             let bytes = bounded_read(&path, limit).map_err(|e| e.to_string())?;
             return self.add(bytes, Some(path), limit);
@@ -306,8 +317,8 @@ impl Drafts {
 }
 
 #[cfg(target_os = "macos")]
-fn clipboard_image(limit: usize) -> Option<Vec<u8>> {
-    let d = tempfile::tempdir().ok()?;
+fn clipboard_image(limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let d = tempfile::tempdir()?;
     let png = d.path().join("clip.png");
     for (kind, name) in [("PNGf", "clip.png"), ("TIFF", "clip.tiff")] {
         let path = d.path().join(name);
@@ -317,36 +328,45 @@ fn clipboard_image(limit: usize) -> Option<Vec<u8>> {
             end try\nclose access f\nend run"
         );
         let cmd = &mut Command::new("osascript");
-        let _ = capture(cmd.arg("-e").arg(script).arg(&path), &[], Duration::from_secs(5), 512);
+        let read = capture(cmd.arg("-e").arg(script).arg(&path), &[], Duration::from_secs(5), 512)?;
+        if !read.status.success() {
+            return Err(io::Error::other("osascript did not answer"));
+        }
         if path.metadata().is_ok_and(|m| m.len() > 0) {
             if kind == "TIFF" {
                 let mut cmd = Command::new("sips");
                 cmd.args(["-s", "format", "png"]).arg(path).arg("--out").arg(&png);
-                if !capture(&mut cmd, &[], Duration::from_secs(10), 512).ok()?.status.success() {
-                    return None;
+                if !capture(&mut cmd, &[], Duration::from_secs(10), 512)?.status.success() {
+                    return Err(io::Error::other("sips could not convert the image"));
                 }
             }
-            return bounded_read(&png, limit).ok().filter(|d| !d.is_empty());
+            return bounded_read(&png, limit).map(Some);
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clipboard_image(limit: usize) -> Option<Vec<u8>> {
-    let get = |tool, args: &[&str], size| {
-        let result = capture(Command::new(tool).args(args), &[], Duration::from_secs(5), size).ok()?;
-        (result.status.success() && !result.stdout.is_empty()).then_some(result.stdout)
+fn clipboard_image(limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let get = |tool, args: &[&str], size| -> io::Result<Option<Vec<u8>>> {
+        let result = capture(Command::new(tool).args(args), &[], Duration::from_secs(5), size)?;
+        Ok((result.status.success() && !result.stdout.is_empty()).then_some(result.stdout))
     };
     let png = |types: Vec<u8>| String::from_utf8_lossy(&types).split_whitespace().any(|s| s == "image/png");
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() && get("wl-paste", &["--list-types"], 65536).is_some_and(png) {
-        return get("wl-paste", &["--type", "image/png"], limit.saturating_add(1));
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && crate::util::which("wl-paste").is_some() {
+        if get("wl-paste", &["--list-types"], 65536)?.is_some_and(png) {
+            return get("wl-paste", &["--type", "image/png"], limit.saturating_add(1));
+        }
+        return Ok(None);
+    }
+    if crate::util::which("xclip").is_none() {
+        return Err(io::Error::other("install wl-clipboard (Wayland) or xclip (X11)"));
     }
     let xclip = |t, size| get("xclip", &["-selection", "clipboard", "-t", t, "-o"], size);
-    if xclip("TARGETS", 65536).is_some_and(png) {
+    if xclip("TARGETS", 65536)?.is_some_and(png) {
         return xclip("image/png", limit.saturating_add(1));
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]

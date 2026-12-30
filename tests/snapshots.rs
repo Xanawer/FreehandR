@@ -921,3 +921,80 @@ fn a_turn_that_still_waits_does_not_expire() {
     clean(&s, false, 45.);
     assert!(!exists(&s, &format!("refs/freehand/{id}")));
 }
+
+fn project_to_prune() -> Folder {
+    let f = Folder::new();
+    git(&f.work, &["init", "-q"]);
+    f.write("code", "committed\n");
+    git(&f.work, &["add", "."]);
+    git(&f.work, &["commit", "-qm", "initial"]);
+    f
+}
+
+fn prune_unreachable(f: &Folder) {
+    git(&f.work, &["reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all"]);
+    git(&f.work, &["gc", "-q", "--prune=now"]);
+}
+
+#[test]
+fn undo_retains_uncommitted_data_even_after_both_git_stores_are_cleaned() {
+    for stage_first in [true, false] {
+        let f = project_to_prune();
+        let s = f.store("one");
+        f.write("notes", "local notes\n");
+        let stage = || {
+            git(&f.work, &["add", "notes"]);
+            git(&f.work, &["reset", "-q"]);
+        };
+        if stage_first {
+            stage();
+        }
+        let start = before(&s);
+        if !stage_first {
+            stage();
+        }
+        f.write("notes", "agent\n");
+        f.write("new", "added");
+        s.finish(&start).unwrap();
+        for _ in 0..2 {
+            let report = clean(&s, false, 2.);
+            assert!(!skipped(&report), "{report:?}");
+        }
+        prune_unreachable(&f);
+        s.undo(true, false).unwrap();
+        assert_eq!(f.read("notes"), "local notes\n");
+        assert!(!f.work.join("new").exists());
+        let report = clean(&s, false, 2.);
+        assert!(!skipped(&report), "{report:?}");
+        assert!(!fs::read_dir(s.git_dir.join("objects/pack"))
+            .unwrap()
+            .flatten()
+            .any(|p| p.path().extension().is_some_and(|s| s == "keep")));
+    }
+}
+
+#[test]
+fn a_pruned_commit_refuses_every_restore_before_removing_a_new_file() {
+    let f = project_to_prune();
+    let s = f.store("one");
+    f.write("mine", "private"); // The tree is local, only the committed blob can disappear.
+    let start = before(&s);
+    f.write("code", "agent\n");
+    f.write("new", "added");
+    s.finish(&start).unwrap();
+    let entries = s.entries();
+    git(&f.work, &["commit", "-qam", "changed", "--amend"]);
+    prune_unreachable(&f);
+    for check in [
+        s.undo(true, false).map(|_| ()),
+        s.undo(true, true).map(|_| ()),
+        s.restore_to(&start, true, false).map(|_| ()),
+        s.restore_paths(&start, &["code".into(), "new".into()]).map(|_| ()),
+    ] {
+        let err = check.unwrap_err().to_string();
+        assert!(err.contains("code") && err.contains("No files were changed"), "{err}");
+        assert_eq!(f.read("code"), "agent\n");
+        assert_eq!(f.read("new"), "added");
+        assert_eq!(s.entries(), entries);
+    }
+}

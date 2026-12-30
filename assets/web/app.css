@@ -209,7 +209,7 @@ input[type="checkbox"]:focus-visible { outline: 2px solid var(--muted); outline-
 .side-head:hover { color: var(--muted); }
 .side-head > .i { width: 11px; height: 11px; flex: none; transform: rotate(90deg); transition: transform .12s;
                   opacity: 0; }
-.side-head:hover > .i, .side-head:focus-visible > .i, section.folded > .side-head > .i { opacity: 1; }
+.side-head:hover > .i, .side-head:has(h2 :focus-visible) > .i, section.folded > .side-head > .i { opacity: 1; }
 section.folded > .side-head > .i { transform: none; }
 .side-head.stuck-top { box-shadow: 0 1px 0 var(--hair); border-radius: 0; }
 .side-head.stuck-bottom { box-shadow: 0 -1px 0 var(--hair); border-radius: 0; }
@@ -487,9 +487,11 @@ Q11.5 6.9 18.8 3.4 Q12.5 8.8 8.35 15.8 Q7.6 17 6.7 15.9 Z'/%3E%3C/svg%3E");
   text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--violet) 30%, transparent);
   text-underline-offset: 3px; }
 .file-open:hover { text-decoration-color: currentColor; }
-.file-more { display: inline-flex; align-items: center; justify-content: center; margin-left: 4px; padding: 0 5px;
+.file-more, .web-copy { display: inline-flex; align-items: center; justify-content: center;
+  margin-left: 4px; padding: 0 5px;
   min-width: 24px; min-height: 24px; border-radius: var(--radius-s); color: var(--muted); vertical-align: baseline; }
-.file-more:hover, .file-more:focus-visible { background: var(--hover); color: var(--ink); }
+.web-copy { min-width: 22px; min-height: 19px; padding: 0 3px; vertical-align: middle; }
+:is(.file-more, .web-copy):is(:hover, :focus-visible) { background: var(--hover); color: var(--ink); }
 .say .table { overflow-x: auto; margin: 12px 0; }
 /* A block around the native row groups lets Chromium resolve drags outside the grid by line, not table start/end. */
 .say table { display: block; border-collapse: collapse; font-size: var(--text-m); overflow-wrap: normal; }
@@ -1038,10 +1040,13 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
 .lede.warn { color: var(--amber); margin-top: 8px; }
 
 #toasts { position: fixed; inset: auto; left: var(--toast-x, 50%);
-          bottom: var(--toast-bottom, max(24px, env(safe-area-inset-bottom)));
+          --offset: var(--toast-bottom, max(24px, env(safe-area-inset-bottom)));
+          bottom: var(--offset); max-height: min(40dvh, calc(100dvh - var(--offset) - 12px));
           transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; align-items: center;
           width: max-content; max-width: min(520px, calc(100vw - 32px)); margin: 0; padding: 0; border: 0;
           background: transparent; color: var(--ink); overflow: visible; z-index: 50; pointer-events: none; }
+#toasts.scrolling { overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; scrollbar-width: thin; }
+#toasts > .toast { flex: none; }
 #toasts[popover]:not(:popover-open) { display: none; }
 #toasts::backdrop { background: transparent; pointer-events: none; }
 /* a notice at the foot: a dark, quiet capsule over either theme, the way system HUDs read */
@@ -1212,14 +1217,25 @@ a, .file-open { color: var(--link); }
 .web-icon { display: inline-block; width: 14px; height: 14px; vertical-align: -.125em; margin: 0 .25em 0 .1em;
   border-radius: 3px; }
 /* the globe and a code host's mark are drawn in the link's own colour */
-.file-link { position: relative; }
-.file-more { position: absolute; right: 0; top: 0; transform: translateY(-100%); z-index: 1;
+.file-link, .web-ref { position: relative; }
+.file-more, .web-copy { position: absolute; right: 0; top: 0; transform: translateY(-100%); z-index: 1;
   opacity: 0; pointer-events: none; transition: opacity .12s; background: var(--raised); box-shadow: var(--shadow); }
-.file-link:hover .file-more, .file-link:focus-within .file-more { opacity: 1; pointer-events: auto; }
+/* A table's scrolling viewport clips anything above its header. */
+th .web-copy { position: relative; transform: none; }
+.link-confirmation { position: absolute; right: 0; top: 0; display: inline-flex; align-items: center; gap: 3px;
+  width: max-content; min-height: 19px; padding: 0 6px; pointer-events: none; white-space: nowrap;
+  border-radius: var(--radius-s); background: var(--raised); box-shadow: var(--shadow);
+  font: 500 var(--text-s)/1.4 var(--sans);
+  animation: link-confirm .14s ease-out; }
+/* Keep the confirmation out of the reply's selectable and searchable text. */
+.link-confirmation::after { content: attr(data-label); color: var(--ink); }
+@keyframes link-confirm { from { clip-path: inset(0 0 0 calc(100% - 22px)); } to { clip-path: inset(0); } }
+.file-link:is(:hover, :focus-within) .file-more, .web-ref:is(:hover, :has(:focus-visible)) .web-copy {
+  opacity: 1; pointer-events: auto; }
 .act, .code-bar button { display: inline-flex; align-items: center; justify-content: center; min-width: 28px;
   min-height: 28px; padding: 5px; border-radius: var(--radius-s); color: var(--muted); }
 .act:hover, .code-bar button:hover { background: var(--hover); color: var(--ink); }
-.act.copied, button.copied { color: var(--ok); opacity: 1; }
+.act.copied, .web-copy.copied, button.copied { color: var(--ok); opacity: 1; }
 .btn[aria-pressed="true"], .code-bar button[aria-pressed="true"] { background: var(--press); color: var(--ink); }
 .pop :is([role="menuitem"], [role="menuitemradio"]) { min-height: 32px; }
 .you .acts, .say .foot { gap: 3px; }
@@ -1367,9 +1383,13 @@ body.resizing { cursor: col-resize; user-select: none; }
   .palette-option small { max-width: 36%; }
 }
 @media (hover: none), (pointer: coarse) {
-  .file-more, .code-bar button, .say .copy-all, .you .acts { opacity: 1; }
-  .file-more { position: static; transform: none; pointer-events: auto; background: none; box-shadow: none; }
-  .act, .code-bar button, .file-more { min-height: 32px; min-width: 32px; }
+  .file-more, .web-copy, .code-bar button, .say .copy-all, .you .acts { opacity: 1; }
+  .file-more, .web-copy { position: static; transform: none; pointer-events: auto; background: none; box-shadow: none; }
+  .web-copy.copied { position: relative; }
+  .web-copy .link-confirmation { top: auto; bottom: calc(100% - 4px); }
+  .web-copy .link-confirmation .i { display: none; }
+  th .web-copy .link-confirmation { top: 0; bottom: auto; }
+  .act, .code-bar button, .file-more, .web-copy { min-height: 32px; min-width: 32px; }
 }
 
 /* the opening animation (splash.js): the page's background, light or dark, until the logo flies to the sidebar */
@@ -1488,6 +1508,9 @@ input[type="search"]::-webkit-search-cancel-button:hover { color: var(--ink); }
 /* "New session" is where you are only while no session is open; otherwise it is one more place to go */
 .new { background: none; color: var(--soft); }
 .new[aria-current="page"] { background: var(--press); color: var(--ink); }
+/* Let the shortcut fade back with the row, not before its background clears. */
+.new kbd { transition: color var(--quick) ease-out; }
+.new:is([aria-current="page"], :hover, :active) kbd { color: var(--muted); }
 /* scrollbars in the page's greys where the system does not overlay its own */
 #log, #sessions, #drawer-body, .tabs .pane, .tabs nav, .palette-results, .pop, .menu { scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--faint) 55%, transparent) transparent; }
@@ -1686,8 +1709,10 @@ dialog.settings .keys-button.recording { box-shadow: var(--ring); background: va
 @media (prefers-reduced-motion: reduce) { dialog.settings .pane { animation: none; } }
 
 /* about: who and which */
-dialog.settings .card.config-path { flex-wrap: wrap; gap: 10px; }
-dialog.settings .card.config-path .what { flex-basis: 220px; }
+dialog.settings :is(.card.config-path, [data-section="health"] .card:has(> button)) { flex-wrap: wrap; gap: 10px; }
+dialog.settings :is(.card.config-path, [data-section="health"] .card:has(> button)) .what { flex-basis: 220px; }
+dialog.settings [data-section="health"] .card > .btn { max-width: 100%; height: auto; min-height: var(--set-h);
+  white-space: normal; overflow-wrap: anywhere; }
 .about-hero { display: flex; align-items: center; gap: 16px; padding: 4px 0 6px; }
 .about-hero img { width: 52px; height: 52px; border-radius: var(--radius-l); }
 .about-hero b { display: block; font-size: var(--text-xl); font-weight: 600; }
@@ -1942,6 +1967,7 @@ dialog.palette input.palette-search:focus { border-color: var(--muted); box-shad
    place, and adding one as a grid of services, then a short form */
 dialog.settings .models-hero { display: flex; align-items: center; gap: 16px; margin-bottom: 36px; padding: 20px 22px;
   border: 1px solid var(--set-line); border-radius: var(--radius-xl); background: var(--set-card); }
+dialog.settings .signin-notice + .models-hero { margin-top: 12px; }
 dialog.settings .models-hero > .what { flex: 1; min-width: 0; font-size: var(--text-l); color: var(--soft); }
 dialog.settings .models-hero .eyebrow { display: block; font-size: var(--text-s); color: var(--muted); }
 dialog.settings .models-hero b { display: block; margin-top: 3px; font-size: var(--text-2xl); font-weight: 600;
@@ -2097,15 +2123,15 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
 /* Pending questions sit with the outbox. The composer remains available for ordinary messages. */
 #questions { margin-bottom: 8px; max-height: 46vh; overflow-y: auto; overscroll-behavior: contain;
   container-type: inline-size; }
-.question-card { --sheet: color-mix(in srgb, var(--raised) 65%, var(--bg)); background: var(--sheet);
-  padding: 8px 12px 0; border: 1px solid var(--hair); border-radius: var(--radius-l); }
-.question-card.collapsed { padding: 0; border-color: transparent; background: none; }
-/* whose turn it is and where in the set, then the ways out of it: the question itself has the line below */
+.question-card { padding-left: 14px; border-left: 2px solid var(--hair); }
+.question-card.collapsed { padding: 0; border: 0; }
 .question-head { display: flex; align-items: center; gap: 6px; min-height: 28px; color: var(--muted);
   font-size: var(--text-s); }
 .question-kicker { flex: none; padding-left: 2px; }
-.question-pager { display: flex; flex: 1; align-items: center; gap: 2px; min-width: 0;
-  font-variant-numeric: tabular-nums; }
+/* Keep the count with the heading and the arrows with the fold button, even when the note wraps. */
+.question-pager { display: contents; font-variant-numeric: tabular-nums; }
+.question-label { margin-left: 4px; padding-left: 10px; border-left: 1px solid var(--hair); overflow-wrap: anywhere; }
+.question-pager .icon, .question-toggle { order: 1; }
 .question-pager > span { flex: none; white-space: nowrap; color: var(--faint); }
 .question-pager > span::before { content: "·"; margin-right: 6px; }
 .question-pager .icon { flex: none; width: 26px; height: 26px; }
@@ -2113,7 +2139,7 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
 .question-pager .icon:disabled { opacity: .28; }
 .question-toggle { display: flex; flex: none; align-items: center; justify-content: center; gap: 8px;
   width: 26px; height: 26px; margin-left: auto; border-radius: var(--radius-s); color: var(--muted); cursor: pointer; }
-.question-pager:not([hidden]):not(:empty) + .question-toggle { margin-left: 0; }
+.question-pager:not([hidden]) ~ .question-toggle { margin-left: 0; }
 .question-toggle:hover { background: var(--hover); color: var(--ink); }
 .question-toggle > .i { flex: none; width: 16px; height: 16px; }
 .question-toggle[aria-expanded=true] > :not(.i) { display: none; }
@@ -2128,16 +2154,14 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
 .answer-preview { flex: 0 10 auto; color: var(--soft); }
 .answer-preview::before { content: "·  "; color: var(--faint); }
 .answer-preview:empty { display: none; }
-.question-title { margin: 2px 2px 10px; color: var(--ink); font-size: var(--text-l); font-weight: 600;
+.question-title { margin: 3px 2px 10px; color: var(--ink); font-size: var(--text-xl); font-weight: 600;
   line-height: 1.45; overflow-wrap: anywhere; text-wrap: pretty; outline: none; }
-.question-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; border: 0; padding: 0; margin: 0;
-  min-width: 0; }
-/* an answer is a row to press, with an edge of its own: read as a list of choices, not as lines of text */
+.question-body { display: flex; flex-direction: column; gap: 2px; border: 0; padding: 0; margin: 0; min-width: 0; }
 .answer-choice { display: flex; align-items: flex-start; gap: 10px; min-width: 0; min-height: 36px; padding: 7px 10px;
-  border: 1px solid var(--hair); border-radius: var(--radius-m); background: var(--bg); color: var(--ink);
+  border: 1px solid transparent; border-radius: var(--radius-m); color: var(--ink);
   font-size: var(--text-m); line-height: 20px; cursor: pointer;
   transition: border-color var(--swift) ease-out, background-color var(--swift) ease-out; }
-.answer-choice:hover { border-color: var(--edge); }
+.answer-choice:hover { background: var(--hover); }
 .answer-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .answer-number { position: relative; display: grid; place-items: center; flex: none; width: 20px; height: 20px;
   border-radius: 50%; background: var(--fill-strong); color: var(--muted); font-size: var(--text-xs);
@@ -2150,35 +2174,30 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
   color: var(--bg); font-size: 0; }
 .answer-choice:has(:checked, .custom-answer:not(:placeholder-shown)) .answer-number .i { display: none; }
 .answer-choice:has(:checked, .custom-answer:not(:placeholder-shown)) .answer-number .i:last-child { display: block; }
-.answer-choice:has(:focus-visible) { outline: 2px solid var(--muted); outline-offset: 1px; }
+.answer-choice:has(:focus-visible) { outline: 2px solid var(--muted); outline-offset: -2px; }
 /* the answer in the person's own words is a field: it takes a caret, and its mark is a pen until there are words */
-.answer-choice.custom { grid-column: 1 / -1; cursor: text; }
+.answer-choice.custom { cursor: text; }
 .answer-choice.custom:has(.custom-answer:focus) { outline: none; border-color: var(--edge); }
 .answer-choice.custom .answer-number { background: none; }
 .custom-answer { flex: 1; min-width: 0; padding: 0; border: none; background: none; outline: none; color: var(--ink);
   font: inherit; line-height: 20px; }
 .custom-answer::placeholder { color: var(--faint); }
-.question-actions { display: flex; align-items: center; gap: 6px; padding: 10px 0 10px 2px;
-  position: sticky; bottom: 0; background: var(--sheet); border-radius: 0 0 var(--radius-l) var(--radius-l); }
+.question-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding: 8px 0 0;
+  position: sticky; bottom: 0; background: var(--bg); }
 .question-actions .btn { padding: 5px 12px; }
 .question-actions .btn span { display: flex; align-items: center; }
 .question-actions .btn .i { width: 14px; height: 14px; margin-left: 5px; }
 .question-actions .btn:disabled { opacity: .32; pointer-events: none; }
-.question-card .question-label { color: var(--muted); font-size: var(--text-s); margin-right: auto; }
-@container (min-width: 600px) {
-  .question-body:is(.four, .many) { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: column; }
-  .question-body.four { grid-template-rows: repeat(2, auto); }
-  .question-body.many { grid-template-rows: repeat(3, auto); }
-  .question-body:is(.four, .many) .custom { grid-row: -1; }
-}
 @container (max-width: 599px) {
+  .question-card { padding-left: 10px; }
+  .question-head { flex-wrap: wrap; row-gap: 0; }
+  .question-label { order: 2; flex-basis: 100%; margin: 0; border: 0; padding: 0 2px 4px; }
   .answer-choice { min-height: 44px; padding-block: 9px; }
   .answer-number { margin-top: 2px; }
   .question-toggle[aria-expanded=false] { min-height: 44px; }
   .question-pager .icon, .question-toggle[aria-expanded=true] { width: 34px; height: 34px; }
   .custom-answer { font-size: var(--text-xl); }
-  .question-actions { flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
-  .question-card .question-label:not(:empty) { flex-basis: 100%; }
+  .question-actions { flex-wrap: wrap; gap: 4px; }
   .question-actions .quiet, .question-actions .btn { flex: none; min-height: 36px; }
 }
 @media (prefers-reduced-motion: no-preference) {

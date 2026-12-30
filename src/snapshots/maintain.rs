@@ -218,6 +218,7 @@ fn clean(
 
     let mut live = live(home, &store, now)?;
     let active = !live.is_empty();
+    let mut needed = live.clone();
     let mut updates = String::new();
     let mut unused = 0;
     for row in store.git(&["for-each-ref", "--format=%(refname) %(objectname) %(committerdate:unix)", PIN])?.lines() {
@@ -236,6 +237,8 @@ fn clean(
         if time.parse::<f64>().is_ok_and(|time| time < now - RETENTION) {
             updates += &format!("delete {name}\0{id}\0");
             unused += 1;
+        } else {
+            needed.insert(id.to_string());
         }
     }
     if unused > 0 {
@@ -271,6 +274,7 @@ fn clean(
         }
     }
     if free_space(repo)? > store.limits.free + store.limits.turn {
+        store.keep_live(&needed)?;
         let pack = ["-c", "pack.threads=2", "-c", "pack.windowMemory=64m"];
         store.git(&[&pack[..], &["gc", "--quiet", "--prune=1.day.ago"]].concat())?;
     }

@@ -212,6 +212,7 @@ impl Snapshots {
             if ids.lines().count() != copies.len() {
                 return Err(Error::Failed("Git did not save every changed file".into()));
             }
+            self.keep_uncommitted(ids.lines())?;
             rows.extend(ids.lines().zip(&copies).map(|(id, (mode, path))| format!("{mode} {id}\t{path}\0")));
         }
         let gone = remove.iter().map(|path| format!("0 {NO_FILE}\t{path}\0"));

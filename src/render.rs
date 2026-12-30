@@ -751,6 +751,10 @@ impl Renderer {
                 out.push_str(&s.text);
                 continue;
             }
+            let link = s.style.split(' ').find_map(|name| name.strip_prefix("web="));
+            if let Some(url) = link {
+                crate::tui::ScreenLog::link_start(out, url);
+            }
             out.push_str("\x1b[");
             let mark = out.len();
             let mut first = true;
@@ -770,6 +774,9 @@ impl Renderer {
                 out.push('m');
                 out.push_str(&s.text);
                 out.push_str("\x1b[0m");
+            }
+            if link.is_some() {
+                out.push_str("\x1b]8;;\x1b\\");
             }
         }
     }

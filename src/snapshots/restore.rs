@@ -325,7 +325,10 @@ impl Snapshots {
             None => {
                 let res = run(self.cmd().args(["cat-file", "blob", oid]))?;
                 if !res.status.success() {
-                    return Err(Error::Failed(format!("Cannot read checkpoint for {path}")));
+                    return Err(Error::Failed(format!(
+                        "Cannot restore {path}: the saved content is unavailable. No files were changed. \
+                        The checkpoints were kept."
+                    )));
                 }
                 res.stdout
             }

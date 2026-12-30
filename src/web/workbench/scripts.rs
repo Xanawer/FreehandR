@@ -23,7 +23,7 @@ impl Hub {
         let fast_match = !cfg.hidden.iter().any(|h| h == dir_str.as_ref())
             && (dir == self.cwd || cfg.added.iter().any(|p| Path::new(p).canonicalize().is_ok_and(|v| v == dir)));
         if !fast_match {
-            let projects = projects::projects(&self.listed(), &cfg, Some(&self.cwd));
+            let projects = projects::projects(&self.listed(true), &cfg, Some(&self.cwd));
             if !projects
                 .iter()
                 .filter_map(|p| p.path.as_ref())

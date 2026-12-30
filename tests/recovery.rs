@@ -377,3 +377,186 @@ fn a_token_limit_answered_with_413_is_still_summarized() {
     long(&mut a);
     assert_eq!(a.run_turn(true).unwrap().1, "went on");
 }
+
+#[test]
+fn empty_credit_and_context_errors_ignore_retry_advice() {
+    test_home!();
+    let stream = Reply::Sse(sse(&[json!({"type":"response.failed","response":{"error":{
+        "code":"credit_balance_exhausted","message":"No credits remaining."}}})]));
+    let overflow = Reply::Raw(Box::new(|s| {
+        use std::io::Write;
+        let body = r#"{"error":{"message":"maximum context length exceeded"}}"#;
+        write!(s, "HTTP/1.1 500 Error\r\nRetry-After: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    }));
+    for (reply, status) in [(stream, "error"), (overflow, "context_full")] {
+        let fake = serve(vec![reply, responses_text("unexpected retry")]);
+        let (_tmp, _root, mut a) = start(&fake, json!({"model":"gpt-6.1-sol","request_max_retries":0}));
+        let (actual, message) = a.submit("hello", vec![], true).unwrap();
+        assert_eq!(fake.requests.lock().unwrap().len(), 1);
+        assert_eq!(actual, status);
+        if status == "error" {
+            assert!(message.contains("no credit or quota left"), "{message}");
+        }
+    }
+}
+
+#[test]
+fn chat_effort_requires_the_actual_provider_domain() {
+    use freehand::runtime::providers::chat::effort_fields;
+    for (domain, slug) in
+        [("deepseek.com", "custom"), ("groq.com", "gpt-oss"), ("generativelanguage.googleapis.com", "custom")]
+    {
+        for host in [domain.to_owned(), format!("api.{domain}")] {
+            assert!(!effort_fields(&json!("high"), &host, slug).is_empty(), "{host}");
+        }
+        for host in [format!("other{domain}"), format!("{domain}.example")] {
+            assert!(effort_fields(&json!("high"), &host, slug).is_empty(), "{host}");
+        }
+    }
+}
+
+#[test]
+fn openrouter_counts_both_charges_and_honors_custom_prices() {
+    test_home!();
+    use freehand::runtime::providers::chat::Chat;
+    let fake = serve(vec![]);
+    for (model, byok, upstream, fee, custom, expected) in [
+        ("anthropic/claude-sonnet-5.5", true, json!(0.00007), 0.00001, false, Some(0.00008)),
+        ("claude-sonnet-5-5", true, json!(0.00007), 0.0, false, Some(0.00007)),
+        ("claude-sonnet-5.5", true, json!(0), 0.0, false, Some(0.0)),
+        ("claude-sonnet-5.5", true, json!("unavailable"), 0.0, false, Some(0.00004)),
+        ("claude-sonnet-5.5", false, json!(0.00007), 0.00005, false, Some(0.00005)),
+        ("claude-sonnet-5.5", true, json!(0.00007), 0.0, true, Some(0.0002)),
+        ("unknown", true, Value::Null, 0.00001, false, None),
+    ] {
+        let (_tmp, _root, mut a) = start(&fake, json!({"model":model}));
+        if custom {
+            a.cfg.insert("pricing_per_token".into(), json!({"output":0.0001}));
+        }
+        let usage = Chat::usage(&json!({"prompt_tokens":10,"completion_tokens":2,"cost":fee,"is_byok":byok,
+            "cost_details":{"upstream_inference_cost":upstream}}));
+        a.account(&json!({"usage":usage}));
+        assert_eq!(a.meta["cost_known"], expected.is_some(), "{model}");
+        assert_eq!(a.meta["cost_usd"], expected.unwrap_or(0.0), "{model}");
+    }
+}
+
+fn batch(commands: &[&str], reason: Option<&str>) -> Reply {
+    let mut events: Vec<_> = commands
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            json!({"type":"response.output_item.done","output_index":i,"item":{"type":"function_call",
+            "id":format!("fc{i}"),"call_id":format!("c{i}"),"name":"bash",
+            "arguments":json!({"command":cmd,"description":"test"}).to_string()}})
+        })
+        .collect();
+    let status = if reason.is_some() { "incomplete" } else { "completed" };
+    events.push(json!({"type":format!("response.{status}"),"response":{"status":status,
+        "usage":usage(),"incomplete_details":{"reason":reason}}}));
+    Reply::Sse(sse(&events))
+}
+
+#[test]
+fn a_full_window_never_runs_or_replays_a_partial_call() {
+    test_home!();
+    for reason in ["context_window_exceeded", "model_context_window_exceeded", "context_length_exceeded"] {
+        let fake = serve(vec![batch(&["touch unwanted"], Some(reason)), responses_text("unexpected")]);
+        let (tmp, root, mut a) = start(&fake, json!({"model":"gpt-6.1-sol","context_window":200000}));
+        let (status, message) = a.submit("go", vec![], true).unwrap();
+        assert_eq!(status, "context_full");
+        assert!(message.contains("200,000"), "{message}");
+        assert!(!tmp.path().join("work/unwanted").exists());
+        assert_eq!(a.meta["model_calls"], 1);
+        assert_eq!(a.meta["output_tokens"], 50);
+        assert_eq!(a.meta["tool_calls"], 0);
+        assert_eq!(fake.requests.lock().unwrap().len(), 1);
+        assert!(!std::fs::read_to_string(root.join("transcript.json")).unwrap().contains("touch unwanted"));
+    }
+}
+
+#[test]
+fn a_command_batch_survives_a_crash_and_a_second_reader() {
+    test_home!();
+    for stop in ["tool_start", "tool_end"] {
+        let fake = serve(vec![batch(&["echo one > effect", "echo two >> effect"], None), responses_text("recovered")]);
+        let (tmp, root, mut a) = start(&fake, json!({"model":"gpt-6.1-sol"}));
+        let dir = root.clone();
+        a.observer = Some(Box::new(move |kind, _| {
+            if kind == stop {
+                let path = dir.join("transcript.json");
+                let before = std::fs::read(&path).unwrap();
+                let _reader = open(&dir);
+                assert_eq!(before, std::fs::read(path).unwrap());
+                panic!("test crash");
+            }
+        }));
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.submit("go", vec![], true)));
+        assert_eq!(crash.unwrap_err().downcast_ref::<&str>(), Some(&"test crash"));
+        drop(a);
+        let mut a = open(&root);
+        let completed = stop == "tool_end";
+        assert_eq!(tmp.path().join("work/effect").exists(), completed);
+        assert_eq!(a.submit("resume", vec![], true).unwrap().1, "recovered");
+        let reqs = fake.requests.lock().unwrap();
+        let sent = reqs[1].body["input"].as_array().unwrap();
+        let results: Vec<_> = sent.iter().filter(|i| i["type"] == "function_call_output").collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["output"].as_str().unwrap().contains("[exit 0"), completed);
+        assert_eq!(results[1]["output"], freehand::runtime::agent::NO_RESULT);
+    }
+}
+
+#[test]
+fn a_rejected_mid_batch_edit_keeps_each_executed_command_and_result_exactly_once() {
+    test_home!();
+    let edit = "python3 - <<'PY'\nimport os,json\np=os.environ['FREEHAND_SESSION'] + '/transcript.json'\n\
+        items=json.load(open(p))['items']\nitems.append({'type':'function_call_output','call_id':'orphan',\
+        'output':'bad edit'})\njson.dump({'items':items},open(p,'w'))\nPY";
+    let fake = serve(vec![batch(&[edit, "printf done >> witness"], None), rejected(), responses_text("recovered")]);
+    let (tmp, root, mut a) = start(&fake, json!({"model":"gpt-6.1-sol"}));
+    assert_eq!(a.submit("go", vec![], true).unwrap().1, "recovered");
+    let requests = fake.requests.lock().unwrap();
+    for i in [1, 2] {
+        let items = requests[i].body["input"].as_array().unwrap();
+        assert_eq!(items.iter().any(|v| v["call_id"] == "orphan"), i == 1);
+        for id in ["c0", "c1"] {
+            for kind in ["function_call", "function_call_output"] {
+                assert_eq!(items.iter().filter(|v| v["call_id"] == id && v["type"] == kind).count(), 1);
+            }
+        }
+    }
+    assert_eq!(std::fs::read_to_string(tmp.path().join("work/witness")).unwrap(), "done");
+    assert_eq!(journal(&root).iter().filter(|e| e["kind"] == "transcript_revert").count(), 1);
+}
+
+#[test]
+fn openrouter_byok_spending_stops_a_second_request_at_the_configured_limit() {
+    test_home!();
+    for stream in [true, false] {
+        let msg = json!({"role":"assistant","content":"all done"});
+        let usage = json!({"prompt_tokens":10,"completion_tokens":2,"cost":0.00001,"is_byok":true,
+            "cost_details":{"upstream_inference_cost":0.00007}});
+        let reply = if stream {
+            let row = json!({"choices":[{"index":0,"delta":msg,"finish_reason":"stop"}],"usage":usage});
+            Reply::Sse(sse(&[row]) + "data: [DONE]\n\n")
+        } else {
+            Reply::Status(
+                200,
+                json!({"choices":[{"index":0,"message":msg,"finish_reason":"stop"}],
+                "usage":usage})
+                .to_string(),
+            )
+        };
+        let fake = serve(vec![reply]);
+        let (_tmp, _root, mut a) = start(
+            &fake,
+            json!({"provider":"openai-chat","model":"anthropic/claude-sonnet-5.5",
+            "stream":stream,"max_cost_usd":0.00006}),
+        );
+        assert_eq!(a.submit("first", vec![], true).unwrap().0, "replied");
+        assert_eq!(a.submit("second", vec![], true).unwrap().0, "stopped_max_cost");
+        assert_eq!(fake.requests.lock().unwrap().len(), 1);
+        assert_eq!(a.meta["cost_usd"], 0.00008);
+    }
+}

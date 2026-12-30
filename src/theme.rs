@@ -92,7 +92,15 @@ impl SgrTable {
         let selected_detail = on(p.accent, p.band);
         Self {
             block_quote: format!("3;{dim}"),
-            link: format!("4;{accent}"),
+            link: format!(
+                "4;{}",
+                fg(match (p.accent == meter::LIGHT.accent, system == ColorSystem::TrueColor) {
+                    (true, true) => "#007387",
+                    (true, false) => "#005F87",
+                    (false, true) => "#0096AF",
+                    (false, false) => "#00AFD7",
+                })
+            ),
             shell_bold: format!("1;{shell}"),
             accent_bold: format!("1;{accent}"),
             selected: format!("1;{selected_detail}"),

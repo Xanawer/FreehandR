@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `7796539ce4517cffaf365db940dd6c464ac91e52` (2026-12-29, version 0.2.1) |
+| Ported from commit | `1554f251b20f3cadda0b4ab404f6721c0ba9d4e5` (2026-12-30, version 0.2.2) |
 
 The `main` branch holds the Rust port, including the shared web assets, optional desktop shell and
 Python adapters for the Copilot SDK and Harbor. Use `Upstream` to read the original and compare changes.
@@ -20,8 +20,8 @@ the bundled page, keep these changes and run the [mobile layout checks](docs/des
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 7796539..Upstream -- src/freehand desktop`
-3. `git diff 7796539 Upstream -- src/freehand/runtime`
+2. `git log --oneline 1554f25..Upstream -- src/freehand desktop`
+3. `git diff 1554f25 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -113,6 +113,33 @@ Earlier interoperability checks on 2026-12-07 confirmed that Python could list, 
 Rust-created session. Its `transcript.json`, `meta.json`, `session.json` and `config.json` survived a Python
 JSON round trip byte for byte. The transcript hash matched, and both programs rebuilt both requests.
 
+### Sync through 0.2.2 on 2026-12-30
+
+This update covers the 52 commits after `7796539` through `1554f25`, including the fixes after the Python
+0.2.2 release. Windows-specific changes remain outside the supported platforms.
+
+- The runtime writes tool calls before starting them and checkpoints each result. A second reader avoids repairing a
+  running turn. A full input window discards incomplete output while preserving billed usage and steering.
+  Chat Completions accounts for OpenRouter's router fee and reported upstream charge when using a provider key.
+- Persistent MCP processes share a project root or an explicit server folder. The Git panel pushes a new feature
+  branch under its own name unless configured for upstream tracking. A confirmation also covers the tracking change.
+- File restoration already reads the saved contents before modifying the working tree. The store now keeps a private
+  pack for uncommitted objects the project could prune. Maintenance protects local copies still needed by live
+  checkpoints and recovery references. A missing blob prevents restoration and leaves the checkpoint available.
+- First sends use the displayed connection. Activity excludes scripted runs, which still count towards Usage.
+  The web service keeps eight idle histories in memory, plus histories in use or holding unsaved state.
+  A request retains its conversation through an `Arc`. A new event sequence forces a fresh snapshot after eviction.
+- The terminal opens a question card after a pause, handles clicks and numbered choices, and reviews multiple
+  answers. It recognizes true color, reads an image on an empty paste and opens web links from rendered replies.
+  The browser keeps FreehandR's phone layout, incremental Markdown rendering and durable queue of returned messages.
+
+The prompt, tool declarations and default configuration matched Python, as did 1,214 provider cases, 53 setup cases
+and 32 model-list cases. Release-mode session handoff passed in both directions for Responses, Chat Completions
+and Messages. The offline MCP and draft handoffs, mobile layout, streamed replies and Electron smoke tests passed.
+The default suite passed 853 tests and the CLI-only suite passed 776. Both skipped the isolated pxpipe socket
+test. Clippy passed with warnings treated as errors in both configurations. Local browser checks covered
+Activity paging across 5,000 rows, notification controls, relative Markdown links and retry progress.
+
 ### Snapshots, rewind and web fixes after 0.2.1
 
 Upstream #1200, #1206, #1210, #1211 and #1212 were ported after the checks below. The tests cover the file, turn, disk
@@ -126,7 +153,7 @@ check that switches between the two background services.
 
 ### Verification on 2026-12-29
 
-These checks used Rust 1.100.1, macOS on Apple Silicon and Python Freehand 0.2.1 at the commit above. Local test
+These checks used Rust 1.100.1, macOS on Apple Silicon and Python Freehand 0.2.1 at `7796539`. Local test
 servers simulated the providers. No live provider, sign-in or billing was tested.
 
 - The debug build passed 794 tests, and the build without the native window 717, and Clippy reported no warnings.
@@ -190,7 +217,7 @@ Live account sign-in, subscription limits and billing remain untested.
 | `src/freehand/suggestions.py`, `session.auto_title` | [isolated model calls](src/background.rs), [shared per-turn cache](src/background/suggestion.rs), [browser delivery](src/web/live/suggestions.rs) and [native suggestions](src/chat/suggestion.rs) |
 | `src/freehand/session.py`, `connections.py` | [sessions and profiles](src/session.rs), [connection routes](src/web/workbench/connections.rs) |
 | `src/freehand/export.py` (timeline and HTML), `ui.py` (replay and recovery) | [timeline](src/export.rs), [HTML](src/export/html.rs), [styles](assets/export.css), [replay](src/render/replay.rs), [diff](src/render/diff.rs), [recovery](src/repl/recovery.rs), [copy](src/repl/clipboard.rs) |
-| `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [bounded staging](src/snapshots/stage.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
+| `src/freehand/snapshots.py` | [src/snapshots.rs](src/snapshots.rs), [bounded staging](src/snapshots/stage.rs), [borrowed objects](src/snapshots/borrowed.rs), [turn checkpoints](src/snapshots/turn.rs), [restore](src/snapshots/restore.rs) |
 | `src/freehand/snapshot_gc.py` | [snapshot cleanup](src/snapshots/maintain.rs) |
 | `src/freehand/integrations/harbor.py` | [Harbor host plugin](integrations/harbor.py), [Rust trial preparation](src/cli/harbor.rs) |
 | `src/freehand/__main__.py`, `cli.py` | [entry point](src/main.rs), [commands](src/cli.rs), [maintenance](src/cli/maintenance.rs), [diagnostics](src/cli/check.rs) |
@@ -285,7 +312,9 @@ shell command shows live output and Esc or Ctrl-C stops just that command. Prefi
 `/theme auto` queries the terminal on entry, resize and explicit refresh. Terminals supporting mode 2031 can
 also report appearance changes while a picker is open. Exit restores the original terminal mode.
 `PROMPT_TOOLKIT_COLOR_DEPTH` accepts `DEPTH_1_BIT`, `DEPTH_4_BIT`, `DEPTH_8_BIT` and `DEPTH_24_BIT`.
-A nonempty `NO_COLOR` overrides the color depth.
+A nonempty `NO_COLOR` overrides the color depth. Otherwise, without an explicit depth, `COLORTERM=truecolor` or
+`COLORTERM=24bit` selects the full palette. The answer shortcut defaults to F2 and can be set with `keys.answer`.
+An SSH session shows the web address instead of asking a browser on the remote host to open it.
 
 `/model` uses the connection’s saved list when available. Otherwise the terminal starts discovery in the
 background and shares the request with the picker. For the official ChatGPT plan, a catalog older than
@@ -300,7 +329,7 @@ messages to the draft on Stop. After a normal reply, remaining messages start th
 regular command output files so replay survives moving the original to trash. HTML export escapes literal
 HTML and omits images reached through symbolic links or viewed outside the project.
 
-## Not ported from 0.1.6 to 0.2.1
+## Not ported from 0.1.6 to 0.2.2
 
 - **Going back when the API refuses an edit made while the session was closed** (`1ebb285`, #623). FreehandR takes such
   an edit up when it opens the session, as before. Together with a rewind or a crash, a port of it could lose messages.
@@ -319,7 +348,7 @@ HTML and omits images reached through symbolic links or viewed outside the proje
 
 ## Known differences
 
-- **Fixes that Python 0.2.1 does not have.** Undo leaves what the person did to files while a question
+- **Additional protections in the Rust port.** Undo leaves what the person did to files while a question
   waited: `snapshots.json` gets a `pauses` list for such a turn, which Python ignores. A damaged transcript keeps the
   message sent after an edit. A failed request that another window went past is not sent again. Unsent messages stay in
   `.state/returns.json` until a draft with them is saved. A push or pull
@@ -345,8 +374,8 @@ HTML and omits images reached through symbolic links or viewed outside the proje
    Some prompt_toolkit bindings differ. Rust also reports a panic and its location after leaving the screen.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).
-3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.2.1-r1 (Rust)`
-   (see [AGENTS.md](AGENTS.md)). `meta.json` keeps `"version": "0.2.1"`, as in Python.
+3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.2.2-r1 (Rust)`
+   (see [AGENTS.md](AGENTS.md)). `meta.json` keeps `"version": "0.2.2"`, as in Python.
 4. The renderer removes the 8-bit terminal controls (U+0080 to U+009F) too; the Python `ui.clean` removes only the
    7-bit ones.
 5. A message stopped before the session takes it (the first of a turn, or queued ones that were to start the next
