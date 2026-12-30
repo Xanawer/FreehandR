@@ -17,6 +17,11 @@ on:
       recipient:
         description: Public age recipient for private-preview only. Never enter a private key here.
         type: string
+      macos_image:
+        description: Apple Silicon runner image for signing and notarization
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-15]
       macos:
         description: Include the signed and notarized Apple Silicon DMG (requires apple-signing secrets)
         type: boolean
@@ -102,7 +107,8 @@ jobs:
     needs: validate
     if: inputs.macos
     environment: apple-signing
-    runs-on: macos-26
+    # Dispatch inputs must never select an arbitrary runner with access to the signing environment.
+    runs-on: &apple-host ${{ inputs.macos_image == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 60
     steps:
       - *checkout
@@ -137,7 +143,7 @@ jobs:
   submit-macos:
     needs: sign-macos
     environment: apple-signing
-    runs-on: macos-26
+    runs-on: *apple-host
     timeout-minutes: 10
     outputs:
       submission: ${{ steps.submit.outputs.submission }}
@@ -165,7 +171,7 @@ jobs:
   macos:
     needs: submit-macos
     environment: apple-signing
-    runs-on: macos-26
+    runs-on: *apple-host
     timeout-minutes: 40
     env:
       SUBMISSION_ID: ${{ needs.submit-macos.outputs.submission }}

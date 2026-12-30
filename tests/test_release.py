@@ -66,6 +66,18 @@ case "$*" in
     *) exit 9 ;;
 esac''')
 
+    def test_apple_jobs_use_one_allowlisted_hosted_arm64_image(self):
+        source = Path(__file__).resolve().parents[1]
+        workflow = (source / '.github/workflows/release.yml').read_text()
+        self.assertIn("default: macos-26", workflow)
+        self.assertIn("options: [macos-26, macos-15]", workflow)
+        # API callers cannot inject a runner label into a job that receives signing credentials.
+        choice = "inputs.macos_image == 'macos-15' && 'macos-15' || 'macos-26'"
+        self.assertIn('runs-on: &apple-host ', workflow)
+        self.assertIn(choice, workflow)
+        self.assertEqual(workflow.count('runs-on: *apple-host'), 2)
+        self.assertEqual(workflow.count('environment: apple-signing'), 3)
+
     def test_private_preview_never_falls_back_to_uploading_a_plain_package(self):
         source = Path(__file__).resolve().parents[1]
         workflow = (source / '.github/workflows/release.yml').read_text()
