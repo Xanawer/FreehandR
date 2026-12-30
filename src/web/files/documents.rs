@@ -294,14 +294,7 @@ impl Hub {
             path => path?,
         };
         let info = if action == "reveal" { Value::Null } else { info(&path)? };
-        let editor = d["editor"].as_str().unwrap_or("code");
-        let app = match editor {
-            "code" => "Visual Studio Code",
-            "cursor" => "Cursor",
-            "windsurf" => "Windsurf",
-            "zed" => "Zed",
-            _ => "",
-        };
+        let (editor, app) = super::editor(d).unwrap_or_default();
         match action {
             "open" if info["can_open"] != true => {
                 return Err(Error::new(

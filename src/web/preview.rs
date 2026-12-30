@@ -137,7 +137,8 @@ fn handle(stream: TcpStream, host: &str, roots: &Grants) -> io::Result<()> {
 fn resource(raw: &str, host: &str, roots: &Grants) -> Option<(Reply, String)> {
     let raw = percent_encoding::percent_decode_str(raw).decode_utf8().ok()?;
     let (key, rel) = raw.strip_prefix('/')?.split_once('/')?;
-    let root = roots.lock().unwrap().iter().find(|(k, _)| k == key)?.1.clone();
+    // Use the server-issued name and host in the security policy.
+    let (key, root) = roots.lock().unwrap().iter().find(|(k, _)| k == key)?.clone();
     let bad = |s: &str| s.is_empty() || s.starts_with('.') || s.contains('\\') || s.chars().any(|ch| ch < ' ');
     if rel.split('/').any(bad) {
         return None;

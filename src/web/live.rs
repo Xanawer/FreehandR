@@ -76,6 +76,7 @@ struct Inner {
     events: VecDeque<Arc<String>>,
     asked: Option<usize>,
     last_follow: Instant,
+    last_used: Instant,
     /// The reply being streamed, its turn, and where the journal ended before that model call.
     said: String,
     said_turn: Value,
@@ -260,7 +261,7 @@ fn update_doing(was: &mut Value, e: &Value) {
             *was = Value::Null;
             return;
         }
-        "retry" if was.get("kind").and_then(Value::as_str) == Some("retrying") => return,
+        "retry" | "turn_resume" if was["kind"] == "retrying" => return,
         "compaction_start" if was.get("kind").and_then(Value::as_str) == Some("compacting") => return,
         t if !matches!(
             t,
@@ -271,6 +272,7 @@ fn update_doing(was: &mut Value, e: &Value) {
                 | "text"
                 | "tool_start"
                 | "retry"
+                | "turn_resume"
                 | "compaction_start"
         ) =>
         {
@@ -282,7 +284,8 @@ fn update_doing(was: &mut Value, e: &Value) {
 }
 
 pub(super) fn doing(e: &Value, was: &Value) -> Value {
-    let mut next = match s(e, "type") {
+    match s(e, "type") {
+        "model_call" if was["kind"] == "retrying" => was.clone(),
         "model_call" | "reasoning" | "tool_end" | "retry_end" => json!({"kind":"thinking"}),
         "text" => json!({"kind":"writing"}),
         "tool_start" => {
@@ -303,15 +306,11 @@ pub(super) fn doing(e: &Value, was: &Value) -> Value {
             }
             result
         }
-        "retry" => json!({"kind":"retrying"}),
+        "retry" | "turn_resume" => json!({"kind":"retrying"}),
         "compaction_start" => json!({"kind":"compacting"}),
-        "turn_end" | "idle" | "interrupt" => return Value::Null,
-        _ => return was.clone(),
-    };
-    if next["label"].is_null() && was["label"].is_string() {
-        next["label"] = was["label"].clone()
+        "turn_end" | "idle" | "interrupt" => Value::Null,
+        _ => was.clone(),
     }
-    next
 }
 
 /// The largest image a message of this session may carry.
@@ -355,6 +354,7 @@ impl Conversation {
                 events: VecDeque::new(),
                 asked: None,
                 last_follow: Instant::now() - Duration::from_secs(1),
+                last_used: Instant::now(),
                 said: String::new(),
                 said_turn: Value::Null,
                 reply_start: 0,
@@ -400,6 +400,35 @@ impl Conversation {
     pub fn busy_or_elsewhere(&self) -> bool {
         self.busy() || locked(&self.dir)
     }
+    pub(super) fn accessed(&self, floor: Option<u64>) {
+        let mut v = self.inner.lock().unwrap();
+        v.last_used = Instant::now();
+        if let Some(seq) = floor {
+            v.seq = seq;
+        }
+    }
+
+    // The hub owns the sole strong reference. Preserve everything that cannot be reconstructed from disk.
+    pub(super) fn idle_since(&self) -> Option<(Instant, u64)> {
+        let v = self.inner.try_lock().ok()?;
+        if v.session.is_none()
+            || v.shell.is_some()
+            || v.elsewhere
+            || self.watched()
+            || !v.returns.is_empty()
+            || !v.queue.is_empty()
+            || !v.pending.is_empty()
+            || v.prediction.is_some()
+            || !self.questions.snapshot().is_empty()
+            || !self.reverts.try_lock().ok()?.is_empty()
+            || self.snaps.overwritten().is_some()
+            || crate::snapshots::saving(&self.snaps.index)
+        {
+            return None;
+        }
+        Some((v.last_used, v.seq))
+    }
+
     pub fn watched(&self) -> bool {
         self.watchers.load(Ordering::Acquire) > 0
     }
@@ -449,7 +478,8 @@ impl Conversation {
         let flags = |k| info.as_ref().is_some_and(|i| sidebar::flag(i, k));
         let mut state = json!({"id":self.dir.file_name().unwrap_or_default().to_string_lossy(),"title":title,
             "cwd":self.cwd,"busy":busy,"project":info.as_ref().and_then(session::Info::project),"stopping":v.stopping,
-            "retry":v.retry,"transport_notice":v.transport,"elsewhere":elsewhere,"pinned":flags("pinned"),
+            "resuming":v.resuming,"retry":v.retry,"transport_notice":v.transport,"elsewhere":elsewhere,
+            "pinned":flags("pinned"),
             "archived":flags("archived"),"model":cfg.get("model"),"reasoning_effort":cfg.get("reasoning_effort"),
             "efforts":session::model_efforts(cfg,pending),"compaction":cfg.get("compaction"),
             "progress_updates":cfg.get("progress_updates")==Some(&Value::Bool(true)),
@@ -678,6 +708,7 @@ impl Conversation {
 
 struct StateSnap {
     busy: bool,
+    resuming: bool,
     cfg: Obj,
     meta: Obj,
     context: ContextUse,
@@ -697,6 +728,7 @@ impl StateSnap {
     fn from_inner(v: &Inner) -> Self {
         Self {
             busy: v.session.is_none(),
+            resuming: v.doing["kind"] == "retrying",
             cfg: v.cfg.clone(),
             meta: v.meta.clone(),
             context: v.context.clone(),
@@ -711,5 +743,24 @@ impl StateSnap {
             messages: v.queue.iter().map(|q| q.entry.clone()).collect(),
             queued: v.queue.iter().map(|q| q.text.clone()).collect(),
         }
+    }
+}
+
+#[test]
+fn progress_labels_expire_and_a_manual_retry_lasts_through_dispatch() {
+    let mut state = Value::Null;
+    let tool = json!({"type":"tool_start","name":"bash","args":{"description":"check the result"}});
+    update_doing(&mut state, &tool);
+    assert_eq!(state["label"], "check the result");
+    for (kind, expected) in [
+        ("tool_end", "thinking"),
+        ("turn_resume", "retrying"),
+        ("model_call", "retrying"),
+        ("retry_end", "thinking"),
+        ("text", "writing"),
+        ("reasoning", "thinking"),
+    ] {
+        update_doing(&mut state, &json!({"type":kind}));
+        assert_eq!(state, json!({"kind":expected}), "{kind}");
     }
 }

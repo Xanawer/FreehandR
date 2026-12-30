@@ -15,6 +15,9 @@ fn depth(env: impl Fn(&str) -> String) -> Depth {
         "DEPTH_4_BIT" => Some(ColorSystem::Standard),
         "DEPTH_8_BIT" => Some(ColorSystem::EightBit),
         "DEPTH_24_BIT" => Some(ColorSystem::TrueColor),
+        _ if matches!(env("COLORTERM").to_ascii_lowercase().as_str(), "truecolor" | "24bit") => {
+            Some(ColorSystem::TrueColor)
+        }
         _ => match env("TERM").to_ascii_lowercase().as_str() {
             "dumb" | "unknown" => None,
             "linux" | "eterm-color" => Some(ColorSystem::Standard),
@@ -265,6 +268,19 @@ mod tests {
         assert_eq!(adapt(close, Some(ColorSystem::Standard)), "\x1b[90;43m");
         assert_eq!(depth(|k| if k == "TERM" { "linux".into() } else { String::new() }), Some(ColorSystem::Standard));
         assert_eq!(depth(|k| if k == "TERM" { "dumb".into() } else { String::new() }), None);
+    }
+
+    #[test]
+    fn advertised_true_color_obeys_depth_overrides() {
+        for value in ["truecolor", "24BIT"] {
+            let named = |name: &str| if name == "COLORTERM" { value.to_string() } else { String::new() };
+            assert_eq!(depth(named), Some(ColorSystem::TrueColor));
+            assert_eq!(depth(|k| if k == "NO_COLOR" { "1".into() } else { named(k) }), None);
+            assert_eq!(
+                depth(|k| if k == "PROMPT_TOOLKIT_COLOR_DEPTH" { "DEPTH_8_BIT".into() } else { named(k) }),
+                Some(ColorSystem::EightBit)
+            );
+        }
     }
 
     #[test]

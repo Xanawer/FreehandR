@@ -1,5 +1,6 @@
 //! Working-directory checkpoints. Sessions in the same folder share a private Git store, never the project's
 //! index, hooks or refs. File operations and updates to the per-session index are under the same cross-process lock.
+mod borrowed;
 mod maintain;
 mod restore;
 mod stage;
@@ -9,7 +10,7 @@ use stage::free_space;
 pub use stage::Limits;
 mod turn;
 pub use turn::Checkpoint;
-pub(crate) use turn::{records, settle, settle_all};
+pub(crate) use turn::{records, saving, settle, settle_all};
 
 use crate::process::capture;
 use crate::runtime::auth;

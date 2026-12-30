@@ -129,7 +129,11 @@ pub(super) fn validate(values: &Obj) -> Result<()> {
             "request_extra" | "shell_environment_policy" => {
                 require(v.is_object(), &format!("{k} must be a JSON object."))?
             }
-            "bash_timeout_s" | "retry_budget_s" => require(
+            "retry_budget_s" => require(
+                v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.),
+                "retry_budget_s must be 0 or more seconds.",
+            )?,
+            "bash_timeout_s" => require(
                 v.as_f64().is_some_and(|n| (1.0..=86400.).contains(&n)),
                 &format!("{k} must be 1–86400 seconds."),
             )?,

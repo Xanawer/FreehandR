@@ -23,6 +23,10 @@ pub(crate) fn records() -> std::sync::MutexGuard<'static, ()> {
     RECORDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+pub(crate) fn saving(index: &Path) -> bool {
+    !SAVING.try_lock().is_ok_and(|jobs| jobs.get(index).is_none_or(JoinHandle::is_finished))
+}
+
 /// Wait for the checkpoint a finished turn of this session left to its worker.
 pub(crate) fn settle(index: &Path) {
     let worker = SAVING.lock().unwrap().remove(index);

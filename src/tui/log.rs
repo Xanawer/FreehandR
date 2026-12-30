@@ -125,6 +125,10 @@ impl Log {
 
 pub struct ScreenLog(Mutex<Log>);
 
+// Distinguish links made by our Markdown renderer from terminal escapes in a command's output.
+static LINK: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("\x1b]8;id={};", uuid::Uuid::new_v4().simple()));
+
 impl Default for ScreenLog {
     fn default() -> Self {
         Self(Mutex::new(Log { lines: vec![String::new()], width: 80, ..Log::default() }))
@@ -625,6 +629,35 @@ impl ScreenLog {
         }
     }
 
+    pub(crate) fn link_start(out: &mut String, url: &str) {
+        out.push_str(&LINK);
+        out.push_str(url);
+        out.push_str("\x1b\\");
+    }
+
+    pub(super) fn clicked_link(&self, row: usize, col: usize) -> Option<String> {
+        let log = self.lock();
+        let n = log.top + row;
+        let selection = log.selection.as_ref()?;
+        if row >= log.height || selection.word || selection.from != (n, col) || selection.to != (n, col) {
+            return None;
+        }
+        let mut line = log.lines.get(n)?.rsplit('\r').next()?;
+        let mut start = 0;
+        while let Some((prefix, rest)) = line.split_once(LINK.as_str()) {
+            start += cell_len(&super::strip_marks(&clean(prefix)));
+            let (url, body) = rest.split_once("\x1b\\")?;
+            let (text, rest) = body.split_once("\x1b]8;;\x1b\\")?;
+            let end = start + cell_len(&clean(text));
+            if (start..end).contains(&col) && crate::markdown::web_link(url) {
+                return Some(url.to_owned());
+            }
+            start = end;
+            line = rest;
+        }
+        None
+    }
+
     pub fn release(&self) -> String {
         let mut log = self.lock();
         let text = log.selected();
@@ -752,6 +785,34 @@ mod navigation {
         assert!(log.view(20)[0].contains("\x1b[7m"));
         log.reflow(22);
         assert!(log.release().is_empty());
+    }
+
+    #[test]
+    fn clicking_a_wrapped_web_link_uses_cells_and_ignores_escapes_from_commands() {
+        let log = ScreenLog::default();
+        let now = Instant::now();
+        let lines = crate::markdown::render("語 [two words](https://x.dev/a)", 12);
+        log.write(&crate::render::Renderer::draw_lines(&lines, Some(crate::rich::ColorSystem::TrueColor)));
+        log.write("\x1b]8;;https://other.example\x1b\\text\x1b]8;;\x1b\\\n");
+        let rows = log.view(10);
+        for (row, text) in rows.iter().enumerate() {
+            let text = clean(text);
+            assert!(!text.contains("id="));
+            for word in ["two", "words", "x.dev", "text", "語"] {
+                if let Some(i) = text.find(word) {
+                    let col = cell_len(&text[..i]);
+                    log.press(row, col, now);
+                    let link = log.clicked_link(row, col);
+                    assert_eq!(link.as_deref(), (!matches!(word, "text" | "語")).then_some("https://x.dev/a"));
+                    log.drag(row, col + 1);
+                    assert!(log.clicked_link(row, col + 1).is_none());
+                    log.release();
+                }
+            }
+        }
+        for url in ["file:///tmp/f", "mailto:a@b", "-a Calculator", "https://x.dev/a b", "https://x.dev/\x1b"] {
+            assert!(!crate::markdown::web_link(url));
+        }
     }
 
     #[test]

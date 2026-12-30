@@ -177,12 +177,7 @@
   white-space: nowrap; }
 .act-now { font-size: var(--text-s); color: var(--soft); min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; margin-top: 3px; }
-/* what it runs, as words in the line, not a box */
-.act-now.cmd { display: flex; align-items: center; gap: 6px; color: var(--muted); }
 .act-now .shimmer { color: var(--soft); }
-.act-now.cmd .i { width: 13px; height: 13px; flex: none; color: var(--faint); }
-.act-now.cmd code { font-size: var(--text-s); background: none; padding: 0; color: var(--soft); overflow: hidden;
-  text-overflow: ellipsis; white-space: nowrap; }
 .act-now.bad { color: var(--red); white-space: normal; display: -webkit-box; -webkit-line-clamp: 2;
   -webkit-box-orient: vertical; }
 .act-side { grid-area: side; display: flex; align-items: center; font-size: var(--text-s); color: var(--muted);

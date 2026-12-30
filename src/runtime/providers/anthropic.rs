@@ -651,7 +651,10 @@ impl Provider for Anthropic {
             .filter(|b| ty(b) == "text")
             .map(|b| b.get("text").and_then(Value::as_str).unwrap_or(""))
             .collect();
-        let cut = matches!(resp.get("stop_reason").and_then(Value::as_str), Some("max_tokens" | "refusal"));
+        let cut = matches!(
+            resp.get("stop_reason").and_then(Value::as_str),
+            Some("max_tokens" | "refusal" | "model_context_window_exceeded")
+        );
         let calls = blocks
             .iter()
             .filter(|b| ty(b) == "tool_use")

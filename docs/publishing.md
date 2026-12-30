@@ -6,7 +6,8 @@ There is no release on push. The workflow must first be merged to the default br
 | Destination | Where people download it | Requirements |
 | --- | --- | --- |
 | `preview` (default) | The run's **preview** artifact for seven days | Repository access; no release or tag |
-| `public-preview` | Private **preview** artifact with public update links | `FH_DOWNLOADS_REPO`; no release or tag |
+| `public-preview` | Ordinary **preview** artifact with public update links | `FH_DOWNLOADS_REPO`; no release or tag |
+| `private-preview` | Encrypted packages for three days | Public age recipient and, for Mac, a separate notary transfer key |
 | `repository` | [Releases](https://github.com/Xanawer/FreehandR/releases) | Built-in token; repository access |
 | `public-downloads` | Releases in a **separate** public repository | One-time setup below; no source sync |
 
@@ -14,6 +15,49 @@ The archive is a Linux x86-64 CLI (Ubuntu 22.04 / glibc 2.35 or newer) with term
 interfaces. **Include the signed and notarized Apple Silicon DMG** adds the native macOS 13+ app and its
 CLI. The optional Electron workbench is not shipped. Never publish the local ad-hoc DMG or host the agent's
 loopback web service on a public server.
+
+## Encrypted preview
+
+Ordinary workflow artifacts are visible to signed-in readers of a public repository. Use `private-preview`
+when only the recipient should be able to open the packages. It uses the configured downloads host for
+updates, or the source repository if unset. It creates no release, draft, tag or Homebrew update.
+
+Install [age](https://github.com/FiloSottile/age) 1.4 or newer on the machine receiving the files. Keep both
+identities outside your checkout. Use a separate temporary identity for the intermediate signed DMG so that
+the signing and notarization jobs can stay on different runners. Only the public recipient goes into the form.
+For example, with a fresh notary identity and no existing `FH_PREVIEW_NOTARY_IDENTITY` in `apple-signing`, run the following commands.
+
+```sh
+umask 077
+mkdir -p "$HOME/.config/freehandr-preview"
+keys="$HOME/.config/freehandr-preview"
+age-keygen -o "$keys/recipient"
+age-keygen -o "$keys/notary"
+gh secret set FH_PREVIEW_NOTARY_IDENTITY --env apple-signing < "$keys/notary"
+gh workflow run release.yml --ref main -f version=0.2.2 -f destination=private-preview -f macos=true \
+  -f recipient="$(age-keygen -y "$keys/recipient")"
+```
+
+For Linux only, skip the two notary commands and set `macos=false`. Wait for the run to succeed. Download
+only `package-linux` and, if selected, `package-macos`. The `signed-dmg` artifact is an intermediate without
+the stapled ticket. For both platforms, from a clean checkout of the commit built by that run:
+
+```sh
+gh run download RUN_ID -n package-linux -n package-macos -D encrypted
+mkdir dist
+for file in encrypted/package-*/*.age; do
+  name="$(basename "$file" .age)"
+  age -d -i "$keys/recipient" -o "dist/$name" "$file"
+done
+scripts/github-release.sh preview both
+(cd dist && shasum -a 256 -c SHA256SUMS)
+xcrun stapler validate dist/*.dmg
+spctl --assess --type open --context context:primary-signature -v dist/*.dmg
+```
+
+After notarization and verification, remove the temporary secret with
+`gh secret delete FH_PREVIEW_NOTARY_IDENTITY --env apple-signing` and remove its local copy. Keep the recipient
+identity until the packages have been recovered. The workflow uploads only encrypted packages in this mode.
 
 ## First release and subsequent versions
 

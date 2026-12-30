@@ -110,7 +110,11 @@ pub(super) fn close() {
 }
 
 pub fn key(wait: Option<Duration>) -> io::Result<Option<Key>> {
-    INPUT.with_borrow_mut(|reader| reader.key(wait))
+    input_key(wait, None)
+}
+
+pub(super) fn input_key(wait: Option<Duration>, shortcut: Option<super::ask::Shortcut>) -> io::Result<Option<Key>> {
+    INPUT.with_borrow_mut(|reader| reader.key(wait, shortcut))
 }
 
 #[cfg(test)]

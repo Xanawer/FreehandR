@@ -123,6 +123,7 @@ function checkStreaming() {
   const code = "```python\ndef rows(text):\n    return text.splitlines()\n```\n\n";
   const intro = "The parser drops the last row when a file has no trailing newline, so the final record is lost.\n\n";
   const replies = {
+    "a link before a table": "[Guide](https://example.org)\n\n| A | B |\n--- | ---\na | b\n\n" + intro,
     "code then list": intro + code
       + "1. Use `splitlines()`.\n2. Add a regression test.\n\n> Other files are unchanged.\n",
     "two code blocks": intro + code + "Then run it:\n\n" + code.replace("python", "sh") + "Both pass.\n",
@@ -142,6 +143,10 @@ function checkStreaming() {
         failures.push(`streamed reply differs from a fresh render (${name}, ${end} of ${reply.length} characters)`);
         break;
       }
+    }
+    if (name === "a link before a table") {
+      if (live.querySelectorAll(".web-ref .web-copy").length !== 1) failures.push("missing or duplicate link copy");
+      if (live.querySelectorAll("table tbody td").length !== 2) failures.push("table lost its unframed row");
     }
     live.remove();
   }

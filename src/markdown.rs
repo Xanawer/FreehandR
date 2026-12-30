@@ -47,6 +47,13 @@ struct Cell {
     align: Alignment,
 }
 
+pub(crate) fn web_link(s: &str) -> bool {
+    s.len() <= 2000
+        && (s.starts_with("https://") || s.starts_with("http://"))
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url::Url::parse(s).is_ok_and(|u| u.host().is_some())
+}
+
 fn is_inline(ev: &Event) -> bool {
     match ev {
         Event::Text(_)
@@ -244,10 +251,16 @@ impl Reader<'_> {
                 Event::Start(Tag::Link { dest_url, .. }) => links.push((String::new(), dest_url.to_string())),
                 Event::End(TagEnd::Link) => {
                     if let Some((text, url)) = links.pop() {
-                        self.with("markdown.link", |r| r.text(&mut out, &mut links, &text));
-                        self.text(&mut out, &mut links, " (");
-                        self.with("markdown.link_url", |r| r.text(&mut out, &mut links, &url));
-                        self.text(&mut out, &mut links, ")");
+                        let address = url.strip_prefix("mailto:").unwrap_or(&url);
+                        let same = percent_encoding::percent_decode_str(address).decode_utf8_lossy() == text;
+                        let target = if web_link(&url) { format!(" web={url}") } else { String::new() };
+                        let label = if target.is_empty() { "dim" } else { "markdown.link" };
+                        self.with(&format!("{label}{target}"), |r| r.text(&mut out, &mut links, &text));
+                        if !same {
+                            self.text(&mut out, &mut links, " (");
+                            self.with(&format!("markdown.link_url{target}"), |r| r.text(&mut out, &mut links, &url));
+                            self.text(&mut out, &mut links, ")");
+                        }
                     }
                 }
                 Event::Start(Tag::Image { dest_url, .. }) => {
@@ -490,6 +503,10 @@ mod tests {
     #[test]
     fn links_show_their_address() {
         assert_eq!(plain("see [the docs](https://x.dev)", 60), ["see the docs (https://x.dev)"]);
+        assert_eq!(
+            plain("[app/main.py](app/main.py) and [a b.py](a%20b.py) or <https://y.dev>", 80),
+            ["app/main.py and a b.py or https://y.dev"]
+        );
     }
 
     #[test]

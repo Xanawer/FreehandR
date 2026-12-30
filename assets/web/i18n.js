@@ -335,6 +335,8 @@
     "Copy diagnostics": "复制诊断信息",
     "Copy image": "复制图片",
     "Copy its path": "复制路径",
+    "Link copied": "链接已复制",
+    "Copy link address": "复制链接地址",
     "Copy path": "复制路径",
     "Copy reply": "复制回复",
     "Copy saved": "副本已保存",
@@ -1194,6 +1196,7 @@
     "Theme, type and spacing. The theme follows you to every window.": "主题、文字与间距。主题会同步到每个窗口。",
     "There is no session yet": "还没有会话",
     "Thinking": "思考强度",
+    "Thinking (status)": "思考中",
     "This browser cannot show notifications.": "这个浏览器无法显示通知。",
     "This connection lists no models.": "该连接没有提供模型列表。",
     "This conversation and new ones": "当前会话及新会话",
@@ -1338,6 +1341,7 @@
     "Wrap diff lines": "差异自动换行",
     "Wrap long lines": "长行换行",
     "Write a skill": "编写技能",
+    "Writing": "正在回复",
     "Writing a reply": "正在写回复",
     "Yes, I trust this folder": "是，我信任这个文件夹",
     "Yesterday": "昨天",
@@ -1907,7 +1911,9 @@
     const saved = originals.get(node);
     const previous = saved?.[key];
     const source = previous?.value === current ? previous.source : current;
-    const value = source === null ? null : translate(source);
+    // The settings label “Thinking” names an effort level; the same word in a live row names an action.
+    const value = messages && source === "Thinking" && node.parentElement?.classList.contains("shimmer")
+      ? messages["Thinking (status)"] : source === null ? null : translate(source);
     if (source !== value) {
       if (!saved) originals.set(node, {});
       originals.get(node)[key] = { source, value };
@@ -1921,7 +1927,7 @@
   const excluded = "#log .say,#log .you,#log .step:not(.asked),code,pre,.math,textarea:not(#input),"
     + ".file-name,.commit-row,.palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,"
     + "#next-question-text,.raw,.receipt .said:not(.builtin)";
-  const roots = ".code-tools,#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,"
+  const roots = ".web-ref,.code-tools,#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,"
     + "#log .welcome,#log details.work > summary,#log .turn > summary,#log .step.asked > summary,"
     + "#log .retry-status,"
     + "#log .note,#log .asked-skipped,"
@@ -1939,7 +1945,7 @@
         localize(node, "text", node.nodeValue);
       }
       for (const node of root.querySelectorAll("[placeholder],[aria-label],[title]")) {
-        if (node.closest(excluded) && !node.closest(".code-tools")) continue;
+        if (node.closest(excluded) && !node.closest(".code-tools,.web-copy")) continue;
         for (const key of ["placeholder", "aria-label", "title"]) {
           if (key === "title" && node.matches("#sessions .row, .proj-head")) continue;
           localize(node, key, node.getAttribute(key));

@@ -257,7 +257,7 @@ fn validate(v: &Value) -> Result<Obj> {
     Ok(cfg)
 }
 
-fn clean_models(v: &Value) -> Result<Vec<String>> {
+pub(in crate::web) fn clean_models(v: &Value) -> Result<Vec<String>> {
     let invalid = || problem(400, "models is a list of model IDs.");
     let mut seen = HashSet::new();
     let mut names = vec![];
@@ -292,7 +292,25 @@ fn usable(cfg: &Obj) -> Result<()> {
 
 fn save(data: &mut Obj, id: &str, d: &Value) -> Result<bool> {
     let mut cfg = validate(&d["config"])?;
-    let title = s(d, "name").trim();
+    let mut title = s(d, "name").trim();
+    if let Some(preset) = d.get("preset") {
+        let Some((current, changes)) = data["connections"].get(id).zip(preset.as_object()) else {
+            return Err(problem(400, "Choose an existing connection and a service preset."));
+        };
+        let old = current["config"].as_object().unwrap();
+        if session::identity(old) != session::identity(&cfg) {
+            return Err(problem(409, "Connection changed. Reopen Models and try again."));
+        }
+        title = s(current, "name");
+        // Only change fields left untouched since the form opened, even when sign-in took several minutes.
+        let mut merged = old.clone();
+        for (key, value) in changes {
+            if old.get(key) == cfg.get(key) {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        cfg = validate(&Value::Object(merged))?;
+    }
     require(!title.is_empty() && title.chars().count() <= 80, "Name the connection (1–80 characters).")?;
     let key = d["key"].as_str().map(str::trim);
     let remove = d["remove_key"] == true;

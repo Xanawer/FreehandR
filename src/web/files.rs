@@ -17,6 +17,16 @@ use std::path::{Path, PathBuf};
 /// For one image of a message, and for file previews.
 pub(super) const IMAGE_MAX: usize = 4_000_000;
 
+pub(super) fn editor(d: &Value) -> Option<(&'static str, &'static str)> {
+    match d["editor"].as_str().unwrap_or("code") {
+        "code" => Some(("code", "Visual Studio Code")),
+        "cursor" => Some(("cursor", "Cursor")),
+        "windsurf" => Some(("windsurf", "Windsurf")),
+        "zed" => Some(("zed", "Zed")),
+        _ => None,
+    }
+}
+
 pub(super) fn encoded(s: &str) -> String {
     let mut value = String::new();
     for b in s.bytes() {
@@ -163,7 +173,7 @@ fn identity(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((cwd.join(lines[0]).canonicalize().ok()?, cwd.join(lines[1]).canonicalize().ok()?))
 }
 
-fn related(cwd: &Path, path: &Path) -> Option<bool> {
+fn related(cwd: &Path, path: &Path) -> Option<PathBuf> {
     let listing = git(cwd, &["worktree", "list", "--porcelain", "-z"])?;
     let blocks = listing.strip_suffix("\0\0")?.split("\0\0");
     for block in blocks {
@@ -178,10 +188,25 @@ fn related(cwd: &Path, path: &Path) -> Option<bool> {
         }
         let (main, store) = identity(cwd)?;
         if main != root {
-            return Some(identity(&root)? == (root, store));
+            let (actual, common) = identity(&root)?;
+            return (actual == root && store == common).then_some(root);
         }
     }
-    Some(false)
+    None
+}
+
+// Check the canonical path again below an authorized root. A missing component or a replacement symlink
+// invalidates the path, including when the file would otherwise only be shown in the menu.
+fn checked_file(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else { return false };
+    let mut file = root.to_path_buf();
+    for part in relative.components() {
+        file.push(part);
+        if !file.symlink_metadata().is_ok_and(|m| !m.is_symlink()) {
+            return false;
+        }
+    }
+    file.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
 fn resolve(c: &Conversation, raw: &str) -> Result<PathBuf> {
@@ -189,20 +214,40 @@ fn resolve(c: &Conversation, raw: &str) -> Result<PathBuf> {
 }
 
 fn scoped(work: &Path, dir: &Path, raw: &str) -> Result<PathBuf> {
-    let work = work.canonicalize().map_err(|_| Error::missing())?;
-    let path = work.join(sidebar::expand(raw)).canonicalize().map_err(|_| Error::missing())?;
-    let allowed = [work.clone(), dir.to_owned(), std::env::temp_dir(), PathBuf::from("/tmp")]
-        .into_iter()
-        .filter_map(|p| p.canonicalize().ok())
-        .any(|p| path.starts_with(p));
-    if !path.is_file() || !allowed && !related(&work, &path).unwrap_or(false) {
-        return Err(Error::new(
-            404,
-            "This file is outside the session's working directory, its Git worktrees, \
-            and the session or temporary directories.",
-        ));
+    if raw.starts_with('~') && raw != "~" && !raw.starts_with("~/") {
+        return Err(Error::bad("That is not a local file path."));
     }
-    Ok(path)
+    let work = work.canonicalize().map_err(|_| Error::missing())?;
+    let source = sidebar::expand(raw);
+    let dir = dir.canonicalize().map_err(|_| Error::missing())?;
+    if let Ok(path) = work.join(&source).canonicalize() {
+        let roots = [work.clone(), dir.clone(), std::env::temp_dir(), PathBuf::from("/tmp")];
+        let root = roots
+            .into_iter()
+            .filter_map(|r| r.canonicalize().ok())
+            .find(|r| path.starts_with(r))
+            .or_else(|| related(&work, &path));
+        if root.is_some_and(|root| checked_file(&root, &path)) {
+            return Ok(path);
+        }
+    }
+    // "../<session id>/" in a reply names this session. It grants no access to its neighbors.
+    if source.is_relative() {
+        let prefix = Path::new("..").join(dir.file_name().ok_or_else(Error::missing)?);
+        let rel = source.strip_prefix(&prefix).unwrap_or(&source);
+        if rel.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+            if let Ok(path) = dir.join(rel).canonicalize() {
+                if checked_file(&dir, &path) {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    Err(Error::new(
+        404,
+        "This file is outside the session's working directory, its Git worktrees, \
+            and the session or temporary directories, or is no longer there.",
+    ))
 }
 
 #[cfg(feature = "gui")]

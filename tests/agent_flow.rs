@@ -1254,3 +1254,40 @@ fn scripted_turns_leave_the_history_and_file_checkpoints_a_later_session_needs()
     store.restore_to(start, true, false).unwrap();
     assert!(!work.path().join("made").exists());
 }
+
+#[test]
+fn anthropic_only_continues_an_output_limit() {
+    test_home!();
+    for reason in ["model_context_window_exceeded", "max_tokens"] {
+        let mut blocks = vec![json!({"type":"text","text":"unfinished"})];
+        if reason != "max_tokens" {
+            blocks.push(bash_use(7, "touch should-not-run"));
+        }
+        let fake = serve(vec![
+            anthropic_reply(&blocks, reason),
+            anthropic_reply(&[json!({"type":"text","text":"continued"})], "end_turn"),
+        ]);
+        let config = json!({"model":"deepseek-v4-pro","provider":"anthropic","api_base":fake.base,
+            "status_line":false, "context_window":200000});
+        let (tmp, root) = session(&fake, config, "t");
+        let mut a = agent(&root);
+        a.start().unwrap();
+        let (status, reply) = a.submit("start", vec![], true).unwrap();
+        let requests = fake.requests.lock().unwrap();
+        if reason == "max_tokens" {
+            assert_eq!(status, "replied");
+            assert_eq!(reply, "continued");
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].body["messages"].to_string().contains("unfinished"));
+        } else {
+            assert!(!tmp.path().join("work/should-not-run").exists());
+            assert_eq!(status, "context_full");
+            assert!(reply.contains("200,000"));
+            assert_eq!(requests.len(), 1);
+            assert_eq!(a.meta["model_calls"], 1);
+            assert_eq!(a.meta["output_tokens"], 5);
+            assert_eq!(a.meta["tool_calls"], 0);
+            assert_eq!(json!(transcript(&root)), requests[0].body["messages"]);
+        }
+    }
+}

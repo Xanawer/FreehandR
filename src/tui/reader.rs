@@ -147,7 +147,11 @@ impl Reader {
         event.map_or(Input::Ignore, convert)
     }
 
-    pub(super) fn key(&mut self, wait: Option<Duration>) -> io::Result<Option<Key>> {
+    pub(super) fn key(
+        &mut self,
+        wait: Option<Duration>,
+        shortcut: Option<super::ask::Shortcut>,
+    ) -> io::Result<Option<Key>> {
         let end = wait.and_then(|w| Instant::now().checked_add(w));
         loop {
             if let Some(input) = self.next() {
@@ -157,7 +161,7 @@ impl Reader {
                         false
                     }
                     Input::Key(event) => {
-                        if let Some(key) = key_of(&event) {
+                        if let Some(key) = shortcut.map_or_else(|| key_of(&event), |binding| binding.key(&event)) {
                             return Ok(Some(key));
                         }
                         false

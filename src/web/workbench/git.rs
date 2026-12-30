@@ -96,9 +96,9 @@ fn unchecked(root: &Path, names: &[String], files: &mut [Value]) -> Result<()> {
     Ok(())
 }
 
-/// Where a push of `branch` goes when it has an upstream: the remote Git pushes to, and there the branch it tracks if
-/// that is the upstream's remote, else the same name. Exactly this is pushed, so it is also what is shown before.
-fn push_target(root: &Path, branch: &str) -> Option<(String, String)> {
+/// A branch started from origin/main tracks main. Push it under its own name unless Git was explicitly
+/// configured to push to the upstream branch. Take the target and tracking decision from the same reading.
+fn push_target(root: &Path, branch: &str) -> Option<(String, String, bool)> {
     if branch.is_empty() || branch.starts_with('-') {
         return None;
     }
@@ -111,7 +111,10 @@ fn push_target(root: &Path, branch: &str) -> Option<(String, String)> {
     let remote = first.into_iter().find(|r| !r.is_empty()).unwrap_or_else(|| upstream.clone());
     let merge = config(&format!("branch.{branch}.merge"));
     let tracked = merge.strip_prefix("refs/heads/").filter(|_| remote == upstream);
-    Some((remote, tracked.unwrap_or(branch).to_string()))
+    let push_upstream = matches!(config("push.default").to_ascii_lowercase().as_str(), "upstream" | "tracking");
+    let into = tracked.filter(|_| push_upstream).unwrap_or(branch);
+    let track = remote == upstream && into == branch && tracked != Some(branch);
+    Some((remote, into.to_string(), track))
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {

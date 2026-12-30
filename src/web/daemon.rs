@@ -61,11 +61,13 @@ fn call(v: &Value, shutdown: bool) -> io::Result<Option<Value>> {
             .set("Authorization", &format!("Bearer {}", s(v, "token")))
             .set("Content-Type", "application/json");
     let mut raw = vec![];
-    let resp = match if shutdown { req.send_string("{}") } else { req.call() } {
-        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        // A service can exit while writing its shutdown reply. Check again before replacing it.
-        Err(_) => return Ok(None),
-    };
+    let resp =
+        match if shutdown { req.send_string(&crate::pyjson::dumps(&json!({"only_if_idle":true}))) } else { req.call() }
+        {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            // A service can exit while writing its shutdown reply. Check again before replacing it.
+            Err(_) => return Ok(None),
+        };
     match resp.status() {
         200..=299 => {}
         409 if shutdown => return Ok(Some(json!({"busy":true}))),

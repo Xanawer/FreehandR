@@ -489,6 +489,9 @@ fn documents_use_scoped_paths_inline_data_and_attachments_on_the_application_ori
     std::fs::write(a.cwd.join("data.csv"), "\u{feff}first,\"two, three\"\r\n\"four\nlines\",five\n").unwrap();
     let csv = a.get(&format!("{path}/file-preview?path=data.csv"));
     assert_eq!(csv["rows"], json!([["first", "two, three"], ["four\nlines", "five"]]));
+    for raw in ["~other/file", "%7Eother/file"] {
+        assert_eq!(answer(a.req(&format!("{path}/file-preview")).query("path", raw).call()).status(), 400);
+    }
     std::fs::write(a.cwd.join("line.bin"), b"a\0b").unwrap();
     assert_eq!(answer(a.req(&format!("{path}/file-preview?path=line.bin")).call()).status(), 415);
     std::os::unix::fs::symlink("/etc/hosts", a.cwd.join("outside")).unwrap();
@@ -536,7 +539,9 @@ fn html_runs_only_on_a_separate_origin_with_limited_asset_grants() {
     for route in ["link.js", "data.json", ".env.json", "other.txt", "%2e%2e/outside.js", "%2fetc/hosts"] {
         assert_eq!(answer(a.client.get(&format!("{base}/{route}")).call()).status(), 404);
     }
-    assert_eq!(answer(a.client.get(&format!("{origin}/api/state")).call()).status(), 404);
+    let unknown = answer(a.client.get(&format!("{origin}/api/state")).call());
+    assert_eq!(unknown.status(), 404);
+    assert!(unknown.header("Content-Security-Policy").unwrap().contains("connect-src 'none';"));
     assert_eq!(answer(a.req("/api/state").set("Origin", &origin).call()).status(), 403);
 }
 
@@ -1319,6 +1324,7 @@ fn a_refused_shutdown_never_starts_a_second_service() {
         let calls = old.requests.lock().unwrap();
         let routes: Vec<_> = calls.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(routes, ["/api/ping", "/api/shutdown"]);
+        assert_eq!(calls[1].body, json!({"only_if_idle":true}));
     }
 }
 
@@ -1759,12 +1765,23 @@ fn a_failed_request_is_tried_again_from_the_page_without_a_new_message() {
 
 #[test]
 fn a_file_is_put_back_only_as_shown_and_the_replaced_version_can_return() {
-    let fake = serve(vec![responses_call("c", "printf new > a.txt"), responses_text("done")]);
+    // Exercise restoring and reapplying a recorded change. A fast fake reply on a busy host can race
+    // the two-second limit for starting the first command without a checkpoint.
+    let (ready, wait) = std::sync::mpsc::channel();
+    let edit = Reply::Raw(Box::new(move |sock| {
+        wait.recv_timeout(Duration::from_secs(15)).unwrap();
+        let Reply::Sse(data) = responses_call("c", "printf new > a.txt") else { unreachable!() };
+        write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{data}").unwrap();
+    }));
+    let fake = serve(vec![edit, responses_text("done")]);
     let app = App::start(Some(&fake));
     std::fs::write(app.cwd.join("a.txt"), "old").unwrap();
     let id = new_session(&app);
     let at = |what: &str| format!("/api/sessions/{id}/{what}");
-    app.post(&at("message"), json!({"text":"edit"}));
+    app.ok(&at("message"), json!({"text":"edit"}));
+    let list = app.home.join("sessions").join(&id).join("snapshots.json");
+    wait_for("the checkpoint", || util::read_json(&list).is_ok_and(|v| v[0]["commit"].is_string()));
+    ready.send(()).unwrap();
     until(|| state(&app, &id)["busy"] == false && fake.requests.lock().unwrap().len() == 2);
     let history = app.get(&format!("/api/sessions/{id}"))["history"].clone();
     let change = history.as_array().unwrap().iter().find(|e| e["type"] == "changes").unwrap().clone();
@@ -1797,6 +1814,8 @@ fn projects_can_be_named_and_paged_and_share_extra_folders() {
     let cwd = app.cwd.display();
     let files = |q: &str| app.get(&format!("/api/files?cwd={cwd}&q={q}"))["files"].clone();
     assert_eq!(files("guide"), json!([]));
+    std::fs::create_dir_all(app.cwd.join("~other")).unwrap();
+    assert_eq!(app.post("/api/additional-directories", json!({"cwd":app.cwd,"path":"~other"})).0, 400);
     let added = app.post("/api/additional-directories", json!({"cwd":app.cwd,"path":docs})).1;
     assert_eq!(added["directories"], json!([docs]));
     assert_eq!(files("guide"), json!([docs.join("guide.md")]));
@@ -1804,6 +1823,32 @@ fn projects_can_be_named_and_paged_and_share_extra_folders() {
     assert_eq!(files("main"), json!(["main.rs"]));
     app.post("/api/additional-directories", json!({"cwd":app.cwd,"path":docs,"remove":true}));
     assert_eq!(files("guide"), json!([]));
+}
+
+#[test]
+fn pushing_a_feature_branch_started_from_main_tracks_its_own_branch_by_default() {
+    let app = App::start(None);
+    init_repo(&app);
+    let id = new_session(&app);
+    let bare = app.home.join("bare.git");
+    project_git(&app.home, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    let git = |args: &[&str]| project_git(&app.cwd, args);
+    git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&["push", "-q", "-u", "origin", "main"]);
+    git(&["switch", "-q", "-c", "feature", "--track", "origin/main"]);
+    git(&["commit", "-qm", "feature", "--allow-empty"]);
+    let plan = || app.get(&format!("/api/workbench/git-push-plan?session={id}"));
+    let shown = plan();
+    assert_eq!(shown["to"], "origin/feature");
+    git(&["config", "push.default", "tracking"]);
+    assert_eq!(plan()["to"], "origin/main");
+    let push = json!({"session":id,"action":"push","confirm":true,"expect":shown["id"]});
+    assert_eq!(app.post("/api/workbench/git", push.clone()).0, 409);
+    git(&["config", "--unset", "push.default"]);
+    app.ok("/api/workbench/git", push);
+    assert_eq!(git(&["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/feature");
+    assert_eq!(project_git(&bare, &["log", "-1", "--format=%s", "main"]), "initial");
+    assert_eq!(project_git(&bare, &["log", "-1", "--format=%s", "feature"]), "feature");
 }
 
 #[test]
@@ -2136,7 +2181,8 @@ case "$1 $3" in "-G git@work"|"-G git@work.alias") echo "hostname $host";; *) ex
     git(&["config", "--unset", "remote.origin.pushurl"]);
     assert_eq!(summary()["push_repo"], Value::Null);
     assert!(create().contains("--head topic --base main"));
-    // A branch that follows main would be pushed into it. That is no way to ask for a review.
+    // Explicit upstream mode still needs the guard against pushing directly into main.
+    git(&["config", "push.default", "upstream"]);
     git(&["branch", "-q", "--set-upstream-to=origin/main"]);
     let state = summary();
     assert!(state["quick"]["action"].is_null() && state["to_base"].is_string());
@@ -2508,4 +2554,120 @@ fn language_packs_are_served_as_scripts() {
         assert!(reply.header("content-type").unwrap().starts_with("text/javascript"));
         assert!(reply.into_string().unwrap().starts_with("export default {"));
     }
+}
+
+#[test]
+fn the_first_send_uses_the_displayed_connection_and_refuses_a_changed_address() {
+    let first = serve(vec![responses_text("yes")]);
+    let other = serve(vec![]);
+    let a = App::start(Some(&first));
+    let api = "/api/workbench/connection";
+    let config = json!({"provider":"openai-responses","model":"other","api_base":other.base,"auth":"none"});
+    let id = a.ok(api, json!({"name":"Second","config":config}))["id"].clone();
+    let before = a.get("/api/state");
+    let mut picker = json!({"connection":before["connection"],"models_scope":before["models_scope"],
+        "model":before["model"]});
+    a.ok(api, json!({"operation":"activate","id":id}));
+    a.ok("/api/trust", json!({"trusted":true}));
+    let selected = a.ok("/api/sessions", json!({"picker":picker}))["id"].as_str().unwrap().to_owned();
+    assert_eq!(state(&a, &selected)["model"], before["model"]);
+    let path = format!("/api/sessions/{selected}");
+    a.ok(&format!("{path}/message"), json!({"text":"local test"}));
+    a.wait_idle(&path);
+    assert_eq!(first.requests.lock().unwrap().len(), 1);
+    assert!(other.requests.lock().unwrap().is_empty());
+    assert_eq!(a.get("/api/state")["connection"], id);
+    picker["model"] = json!("bad\nmodel");
+    assert_eq!(a.post("/api/sessions", json!({"picker":picker})).0, 400);
+    picker["model"] = before["model"].clone();
+    a.ok(api, json!({"id":picker["connection"],"name":"Replaced","config":config}));
+    assert_eq!(a.post("/api/sessions", json!({"picker":picker})).0, 409);
+    assert_eq!(std::fs::read_dir(a.home.join("sessions")).unwrap().count(), 1);
+}
+
+#[test]
+fn finishing_a_connection_preserves_concurrent_changes_and_checks_identity() {
+    let a = App::start(None);
+    let api = "/api/workbench/connection";
+    let cfg = json!({"provider":"openai-chat","auth":"none","api_base":"http://127.0.0.1:1234/v1",
+        "api_key_env":"LOCAL_TEST_ONLY","model":"first"});
+    let id = a.ok(api, json!({"name":"Local","config":cfg}))["id"].clone();
+    let mut fresh = cfg.clone();
+    fresh["model"] = json!("mine");
+    a.ok(api, json!({"id":id,"name":"Renamed","config":fresh}));
+    let request = json!({"id":id,"name":"Local","config":cfg,"preset":{"model":"preset","reasoning_effort":"high"}});
+    a.ok(api, request.clone());
+    let current = &util::read_json(&a.home.join("config.json")).unwrap()["connections"][id.as_str().unwrap()];
+    assert_eq!(current["name"], "Renamed");
+    assert_eq!(current["config"]["model"], "mine");
+    assert_eq!(current["config"]["reasoning_effort"], "high");
+    fresh["api_base"] = json!("http://127.0.0.1:2345/v1");
+    a.ok(api, json!({"id":id,"name":"Changed","config":fresh}));
+    assert_eq!(a.post(api, request).0, 409);
+}
+
+#[test]
+fn headless_runs_count_towards_usage_but_stay_out_of_activity() {
+    let a = App::start(None);
+    for interactive in [true, false] {
+        let id = if interactive { "chat" } else { "script" };
+        let dir = a.home.join("sessions").join(id);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        util::write_json(&dir.join("session.json"), &json!({"id":id,"interactive":interactive,"cwd":a.cwd})).unwrap();
+        util::write_json(&dir.join(".state/meta.json"), &json!({"turn":1,"model_calls":1})).unwrap();
+    }
+    assert_eq!(a.get("/api/workbench/usage")["items"].as_array().unwrap().len(), 2);
+    let tasks = a.get("/api/workbench/tasks");
+    assert_eq!(tasks["items"].as_array().unwrap().len(), 1);
+    assert_eq!(tasks["items"][0]["id"], "chat");
+}
+
+#[test]
+fn file_links_fall_back_to_the_session_but_never_to_a_neighbor() {
+    let a = App::start(None);
+    let sid = a.create();
+    let dir = a.home.join("sessions").join(&sid);
+    let url = format!("/api/sessions/{sid}/file-preview");
+    let preview = |name: &str| answer(a.req(&url).query("path", name).call());
+    std::fs::write(dir.join("notes.csv"), "in,session\n").unwrap();
+    assert_eq!(
+        serde_json::from_reader::<_, Value>(preview("notes.csv").into_reader()).unwrap()["rows"][0][1],
+        "session"
+    );
+    assert_eq!(preview(&format!("../{sid}/notes.csv")).status(), 200);
+    let other = a.create();
+    std::fs::write(a.home.join("sessions").join(&other).join("notes.csv"), "someone,else\n").unwrap();
+    assert_eq!(preview(&format!("../{other}/notes.csv")).status(), 404);
+    std::os::unix::fs::symlink(dir.join("../").join(other).join("notes.csv"), dir.join("alias.csv")).unwrap();
+    assert_eq!(preview("alias.csv").status(), 404);
+    std::fs::write(a.cwd.join("notes.csv"), "in,work\n").unwrap();
+    assert_eq!(serde_json::from_reader::<_, Value>(preview("notes.csv").into_reader()).unwrap()["rows"][0][1], "work");
+}
+
+#[test]
+fn advanced_settings_accept_zero_and_fractional_wait_budgets() {
+    let app = App::start(None);
+    let route = "/api/workbench/advanced";
+    for seconds in [json!(0), json!(0.25), json!(100000)] {
+        app.ok(route, json!({"values":{"retry_budget_s":seconds}}));
+        assert_eq!(app.get(route)["values"]["retry_budget_s"], seconds);
+    }
+    for bad in [json!(-1), json!(false), json!("later")] {
+        assert_eq!(app.post(route, json!({"values":{"retry_budget_s":bad}})).0, 400);
+    }
+}
+
+#[test]
+fn old_idle_conversations_reopen_with_a_fresh_event_sequence() {
+    let a = App::start(None);
+    let first = a.create();
+    let url = format!("/api/sessions/{first}");
+    let old = a.get(&url)["seq"].as_u64().unwrap();
+    let second = a.create();
+    for _ in 0..7 {
+        a.create();
+    }
+    let recent = a.get(&format!("/api/sessions/{second}"))["seq"].as_u64().unwrap();
+    assert!(a.get(&url)["seq"].as_u64().unwrap() > old);
+    assert_eq!(a.get(&format!("/api/sessions/{second}"))["seq"], recent);
 }

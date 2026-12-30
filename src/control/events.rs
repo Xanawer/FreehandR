@@ -250,7 +250,11 @@ pub(super) fn observer(dir: PathBuf, emit: Listener) -> Observer {
                 tail.take();
                 finished(data)
             }
-            "compaction_start" | "turn_resume" => json!({"type":kind}),
+            "turn_resume" => {
+                retry = true;
+                json!({"type":kind})
+            }
+            "compaction_start" => json!({"type":kind}),
             "compaction" | "compaction_failed" => {
                 json!({"type":"compaction","note":render::compaction_note(data),
                     "tokens_after":data["estimated_tokens_after"]})

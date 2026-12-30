@@ -59,8 +59,10 @@ impl Hub {
         if !mcp::valid_name(sid) || self.closing.load(Ordering::Acquire) {
             return Err(Error::missing());
         }
-        if let Some(c) = self.sessions.lock().unwrap().get(sid) {
-            return Ok(c.clone());
+        let cached = self.sessions.lock().unwrap().get(sid).cloned();
+        if let Some(c) = cached {
+            c.accessed(None);
+            return Ok(c);
         }
         let dir = session::sessions_dir().join(sid);
         if dir.is_symlink()
@@ -74,22 +76,64 @@ impl Hub {
         let cwd = info.cwd().map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
         let opened = Conversation::open(dir, cwd)?;
         let mut sessions = self.sessions.lock().unwrap();
-        Ok(sessions.entry(sid.to_string()).or_insert(opened).clone())
+        let c = sessions.entry(sid.to_string()).or_insert_with(|| {
+            // A reconnect after eviction must see a gap, even when the old event ring ended at zero.
+            opened.accessed(Some(self.seq_floor.load(Ordering::Relaxed)));
+            opened
+        });
+        Ok(c.clone())
+    }
+
+    pub(super) fn trim_idle(&self) {
+        const LIMIT: usize = 8;
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.len() <= LIMIT {
+            return;
+        }
+        // Each outstanding request, worker and event stream holds an Arc until it is done with the history.
+        let mut idle = sessions
+            .iter()
+            .filter(|(_, c)| Arc::strong_count(c) == 1)
+            .filter_map(|(id, c)| c.idle_since().map(|(used, seq)| (used, seq, id.clone())))
+            .collect::<Vec<_>>();
+        idle.sort_unstable();
+        let count = idle.len().saturating_sub(LIMIT);
+        for (_, seq, id) in idle.into_iter().take(count) {
+            self.seq_floor.fetch_max(seq.saturating_add(1), Ordering::Relaxed);
+            sessions.remove(&id);
+        }
     }
 
     fn create(&self, d: &Value) -> Result<Value> {
-        if session::read_settings().is_err() {
-            return Err(Error::new(
-                409,
-                "Fix the invalid configuration in Service health before starting a conversation.",
-            ));
-        }
+        let mut settings = session::read_settings().map_err(|_| {
+            Error::new(409, "Fix the invalid configuration in Service health before starting a conversation.")
+        })?;
         let cwd = self.location(d)?;
         if let Some(path) = cwd.as_ref() {
             if session::trust(path).is_none() {
                 let mut e = Error::new(409, "Do you trust the files in this folder?").code("needs_trust");
                 e.data["project"] = json!(session::project_key(path));
                 return Err(e);
+            }
+        }
+        // Freeze the settings checked here, including while a worktree is created. The global default stays put.
+        if let Some(picker) = d.get("picker").filter(|p| !p.is_null()) {
+            let cid = picker["connection"].as_str().ok_or_else(|| Error::bad("Invalid connection selection."))?;
+            let active = settings.get("active_connection").and_then(Value::as_str).unwrap_or("current");
+            let changed = || Error::new(409, "The connection changed. Check the model picker and try again.");
+            if cid != active {
+                session::materialize(&mut settings).map_err(|e| Error::bad(&e))?;
+                if settings["connections"].get(cid).is_none() {
+                    return Err(changed());
+                }
+                session::activate(&mut settings, cid);
+            }
+            let names = super::workbench::connections::clean_models(&json!([picker["model"]]))?;
+            let model = names.first().ok_or_else(|| Error::bad("Choose a model."))?;
+            settings.insert("model".into(), json!(model));
+            let cfg = session::config_from_settings(cwd.as_deref().unwrap_or(&self.cwd), true, &Obj::new(), &settings);
+            if picker["models_scope"] != models::scope(&cfg) {
+                return Err(changed());
             }
         }
         let dir = if let Some(path) = cwd.as_deref().filter(|_| util::truthy(d.get("worktree"))) {
@@ -99,9 +143,17 @@ impl Hub {
             }
             let (branch, base) = (s(spec, "branch").trim(), s(spec, "base"));
             let (target, _) = super::workbench::git::new_worktree(path, branch, base, true)?;
-            session::create_for(Some(&target), true, &Obj::new(), true, true, Some((path, branch, base)))?
+            session::create_with_settings(
+                Some(&target),
+                true,
+                &Obj::new(),
+                true,
+                true,
+                Some((path, branch, base)),
+                &settings,
+            )?
         } else {
-            session::create_for(cwd.as_deref(), true, &Obj::new(), true, true, None)?
+            session::create_with_settings(cwd.as_deref(), true, &Obj::new(), true, true, None, &settings)?
         };
         if let Some(path) =
             cwd.filter(|p| projects::Settings::load().projects.hidden.contains(&p.display().to_string()))

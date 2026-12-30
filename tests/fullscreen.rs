@@ -1783,12 +1783,14 @@ fn a_question_is_answered_above_the_input_and_the_status_line_stays_with_the_per
     pty.wait_for("my status", 1);
     pty.send("choose for me\r");
     pty.wait_for("Which colour?", 1);
+    pty.wait_for("F2 returns to your message", 1);
+    pty.send("\x1bOQ");
     pty.wait_for("F2 to answer", 1);
-    pty.send("\x1bOQ"); // F2
-    pty.wait_for("esc returns to your message", 1);
-    pty.send("\x1b[B\x1b[B\r"); // the second choice, then on to the next question
+    pty.send("\x1bOQ2"); // choose the second answer by number
     pty.wait_for("What size?", 1);
     pty.send("Large\r");
+    pty.wait_for("Review your answers", 1);
+    pty.send("\r");
     pty.wait_for("Noted.", 1);
     let reqs = fake.requests.lock().unwrap();
     let sent = reqs[1].body["input"].to_string();

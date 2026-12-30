@@ -55,7 +55,7 @@ pub(super) fn expand(raw: &str) -> PathBuf {
     if raw == "~" {
         util::home_dir()
     } else if let Some(s) = raw.strip_prefix("~/") {
-        util::home_dir().join(s)
+        util::home_dir().join(s.trim_start_matches('/'))
     } else {
         raw.into()
     }
@@ -94,8 +94,8 @@ impl Hub {
         self.folder(s(d, "cwd")).map(Some)
     }
 
-    pub(super) fn listed(&self) -> Vec<Info> {
-        let mut found = session::all_sessions();
+    pub(super) fn listed(&self, interactive_only: bool) -> Vec<Info> {
+        let mut found = session::listed_sessions(interactive_only);
         let known: HashSet<_> = found.iter().map(Info::id).collect();
         let others = self
             .sessions
@@ -107,7 +107,7 @@ impl Hub {
             .collect::<Vec<_>>();
         for c in others {
             if let Some((since, first)) = c.starting() {
-                if let Some(mut info) = session::info(&c.dir) {
+                if let Some(mut info) = session::info(&c.dir).filter(|i| !interactive_only || i.interactive()) {
                     info.asked = since;
                     if info.title.is_empty() {
                         info.title = first;
@@ -158,7 +158,7 @@ impl Hub {
         let settings = session::load_settings_arc();
         let options = projects::Settings::from_map(&settings);
         session::sync_catalog_later();
-        let found = self.listed();
+        let found = self.listed(true);
         let aliases = &options.projects.names;
         let mut rows = self.rows(&found, aliases);
         let limit = s(q, "projects").parse().unwrap_or(projects::MAX_LISTED).max(1);
@@ -290,7 +290,7 @@ impl Hub {
         let needle = s(q, "q").trim().to_lowercase();
         let number = |k: &str, default: usize| s(q, k).parse().unwrap_or(default);
         let (offset, count) = (number("offset", 0), number("pages", 1).max(1).saturating_mul(projects::MAX_LISTED));
-        let found = self.listed();
+        let found = self.listed(true);
         let saved = projects::Settings::load().projects;
         let kind = s(q, "kind");
         if kind == "projects" {

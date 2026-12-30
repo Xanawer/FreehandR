@@ -423,7 +423,7 @@ impl Plan {
     /// What a confirmation stands for. The page sends it back: with another branch, destination or address nothing is
     /// done and the person confirms again.
     fn id(&self) -> String {
-        let all = json!(["push", self.branch, self.remote, self.into, self.at.id()]);
+        let all = json!(["push", self.branch, self.remote, self.into, self.track, self.at.id()]);
         util::sha_hex(crate::pyjson::dumps(&all).as_bytes())
     }
 
@@ -494,10 +494,10 @@ fn target(root: &Path, upstream: Option<&str>) -> Result<(String, String, String
     if query(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_empty() {
         return Ok((branch.clone(), known(pick_remote(&remotes))?, branch, true));
     }
-    let (remote, into) = push_target(root, &branch).ok_or_else(|| {
+    let (remote, into, track) = push_target(root, &branch).ok_or_else(|| {
         problem(409, "Git's configuration does not name one branch this push would update. Push from a terminal.")
     })?;
-    Ok((branch, known(&remote)?, into, false))
+    Ok((branch, known(&remote)?, into, track))
 }
 
 /// Push as one explicit refspec: push.default or a remote's push refspecs cannot widen it.

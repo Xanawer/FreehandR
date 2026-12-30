@@ -158,12 +158,12 @@ impl Hub {
         Ok((c, cwd))
     }
 
-    fn activity(&self) -> Result<Value> {
+    fn activity(&self, interactive_only: bool) -> Result<Value> {
         let seen = storage::read_seen()?;
         let names = projects::Settings::load().projects.names;
         let sessions = self.sessions.lock().unwrap().clone();
         let mut items = vec![];
-        for info in self.listed() {
+        for info in self.listed(interactive_only) {
             let id = info.id();
             let c = sessions.get(&id);
             let busy = c.is_some_and(|c| c.busy()) || live::locked(&info.path);
@@ -199,7 +199,7 @@ impl Hub {
             "health" => Ok(self.health()),
             "trash" => Ok(folders::trash()),
             "workspaces" => folders::workspaces(),
-            "usage" | "tasks" => self.activity(),
+            "usage" | "tasks" => self.activity(action == "tasks"),
             "tuning-stats" => {
                 let days = s(d, "days")
                     .parse()

@@ -226,6 +226,9 @@ pub struct Input {
     asks: Vec<serde_json::Value>,
     card: Option<ask::Card>,
     kept_card: Option<ask::Card>,
+    answer_shortcut: ask::Shortcut,
+    typed_at: Option<Instant>,
+    card_layout: std::cell::RefCell<ask::Layout>,
     /// What the person's status-line command printed, above the footer (set by the session).
     pub status_line: Option<String>,
 }
@@ -268,6 +271,9 @@ impl Input {
             asks: vec![],
             card: None,
             kept_card: None,
+            answer_shortcut: ask::Shortcut::Function(2),
+            typed_at: None,
+            card_layout: Default::default(),
             status_line: None,
         }
     }
@@ -658,7 +664,7 @@ impl Input {
                     self.insert(&s);
                 }
             }
-            Key::Clipboard if self.files.is_some() => match self.drafts.clipboard(self.image_limit) {
+            Key::Clipboard if self.files.is_some() => match self.drafts.clipboard(self.image_limit, false) {
                 Ok(text) => self.insert(&text),
                 Err(e) => self.flash(&e, Duration::from_secs(3), now),
             },
@@ -1084,7 +1090,7 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     } else if let Some(flash) = input.flash_text(now) {
         (vec![piece("33", flash)], true)
     } else if input.card.is_some() {
-        (vec![piece("2", "esc returns to your message")], false)
+        (vec![piece("2", format!("{} returns to your message", input.answer_shortcut.label()))], false)
     } else if input.vim.normal {
         (vec![piece("accent", "-- NORMAL --"), piece("2", " · i or a to type")], false)
     } else if shell_mode {
@@ -1107,17 +1113,22 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
         None if input.busy => busy_rows(&input.activity, &input.queued, width),
         None => vec![String::new()],
     };
-    let card = input.card_rows(width, input.height.saturating_sub(rows.len() + 5));
+    let start = rows.len();
+    let card =
+        input.card_rows(width, input.height.saturating_sub(rows.len() + if input.card.is_some() { 1 } else { 5 }));
+    if input.card.is_some() {
+        rows.extend(card);
+        rows.push(footer);
+        let cursor = input.position_card(start, rows.len());
+        return Frame { rows, cursor };
+    }
     if !card.is_empty() {
         rows.extend(card);
         rows.push(String::new());
     }
     rows.push(rule.clone());
     let top = rows.len();
-    let cursor = if let Some((line, col)) = input.answer_row(width) {
-        rows.push(line);
-        (top, col)
-    } else if let Some(find) = &input.find {
+    let cursor = if let Some(find) = &input.find {
         let (line, col) = find.row(width);
         rows.push(line);
         (top, col)
@@ -1176,6 +1187,7 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
         }
         rows.push(footer);
     }
+    input.position_card(start, rows.len());
     Frame { rows, cursor }
 }
 
