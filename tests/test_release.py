@@ -66,6 +66,60 @@ case "$*" in
     *) exit 9 ;;
 esac''')
 
+    def test_private_preview_never_falls_back_to_uploading_a_plain_package(self):
+        source = Path(__file__).resolve().parents[1]
+        workflow = (source / '.github/workflows/release.yml').read_text()
+        self.assertIn('private-preview', workflow)
+        suffix = "${{ env.PACKAGE_SUFFIX }}"
+        self.assertEqual(workflow.count("path: dist/*.dmg" + suffix), 2)
+        self.assertIn("path: dist/*.tar.gz" + suffix, workflow)
+        for phase in ('linux', 'signed', 'macos'):
+            self.assertIn(f'run: scripts/preview-age.sh {phase}', workflow)
+        self.assertIn('run: scripts/preview-age.sh open', workflow)
+        self.assertIn('if: inputs.destination == \'private-preview\'', workflow)
+        shutil.copy(source / 'scripts/preview-age.sh', self.scripts)
+        env = dict(RUNNER_TEMP=str(self.root), PREVIEW_RECIPIENT='age1local')
+        age = self.root / 'preview-age/age'
+        age.parent.mkdir()
+        age.write_text("""#!/bin/bash
+set -e
+case "$1" in
+    -r) [[ "$2" == age1local || "$2" == age1intermediate ]] || exit 1
+        if [[ $# -gt 2 ]]; then printf 'encrypted %s' "$2" > "$4"; fi ;;
+    -d) [[ "$(cat "$3")" == local ]] && printf 'image' > "$5" ;;
+    *) exit 1 ;;
+esac
+""")
+        age.chmod(0o755)
+        keygen = age.with_name('age-keygen')
+        keygen.write_text('#!/bin/bash\n[[ "$(cat)" == local ]] && echo age1intermediate\n')
+        keygen.chmod(0o755)
+
+        def run(phase, **extra):
+            return self.script('preview-age.sh', phase, **{**env, **extra})
+
+        self.assertNotEqual(run('check', PREVIEW_RECIPIENT='').returncode, 0)
+        self.assertNotEqual(run('linux', PREVIEW_RECIPIENT='age1invalid').returncode, 0)
+        self.assertTrue(self.archive.exists())
+        self.assertFalse(Path(str(self.archive) + '.age').exists())
+        self.assertEqual(run('linux').returncode, 0)
+        self.assertEqual(Path(str(self.archive) + '.age').read_text(), 'encrypted age1local')
+        self.assertFalse(self.archive.exists())
+        image = self.dist / 'freehand-rust-0.1.5-r1.dmg'
+        image.write_bytes(b'image')
+        sealed = Path(str(image) + '.age')
+        self.assertNotEqual(run('signed').returncode, 0)
+        self.assertEqual(run('signed', PREVIEW_NOTARY_IDENTITY='local').returncode, 0)
+        self.assertFalse(image.exists())
+        self.assertEqual(sealed.read_text(), 'encrypted age1intermediate')
+        self.assertNotEqual(run('open').returncode, 0)
+        self.assertEqual(run('open', PREVIEW_NOTARY_IDENTITY='local').returncode, 0)
+        self.assertEqual(image.read_bytes(), b'image')
+        self.assertFalse(sealed.exists())
+        self.assertEqual(run('macos').returncode, 0)
+        self.assertFalse(image.exists())
+        self.assertEqual(sealed.read_text(), 'encrypted age1local')
+
     def test_preview_lists_only_selected_assets_and_never_contacts_github(self):
         self.github()
         image = self.dist / 'freehand-rust-0.1.5-r1.dmg'

@@ -9,11 +9,14 @@ on:
         required: true
         type: string
       destination:
-        description: Preview privately (public-preview uses public update links), or publish to a repository
+        description: Build an artifact (private-preview encrypts it), or publish to a repository
         required: true
         type: choice
         default: preview
-        options: [preview, public-preview, repository, public-downloads]
+        options: [preview, public-preview, private-preview, repository, public-downloads]
+      recipient:
+        description: Public age recipient for private-preview only. Never enter a private key here.
+        type: string
       macos:
         description: Include the signed and notarized Apple Silicon DMG (requires apple-signing secrets)
         type: boolean
@@ -31,7 +34,11 @@ env:
   FH_DOWNLOADS_REPO: ${{ vars.FH_DOWNLOADS_REPO }}
   PLATFORMS: ${{ inputs.macos && 'both' || 'linux' }}
   # The compiled `update` command must point at the same release host as the downloaded binary.
-  FH_RELEASE_REPO: ${{ startsWith(inputs.destination, 'public-') && vars.FH_DOWNLOADS_REPO || github.repository }}
+  FH_RELEASE_REPO: >-
+    ${{ (startsWith(inputs.destination, 'public-') || inputs.destination == 'private-preview') &&
+        vars.FH_DOWNLOADS_REPO || github.repository }}
+  PACKAGE_SUFFIX: ${{ inputs.destination == 'private-preview' && '.age' || '' }}
+  PREVIEW_RECIPIENT: ${{ inputs.recipient }}
 
 jobs:
   validate:
@@ -48,11 +55,21 @@ jobs:
           DESTINATION: ${{ inputs.destination }}
         run: |
           source scripts/release-lib.sh
+          if [[ "$DESTINATION" != private-preview && -n "$PREVIEW_RECIPIENT" ]]; then
+            fh_die 'a recipient requires private-preview'
+          fi
           [[ "$GITHUB_REF" == refs/heads/main ]] || fh_die 'run Release from main'
           [[ "$VERSION" == "$(fh_version Cargo.toml)" ]] || fh_die 'version must match Cargo.toml'
           if [[ "$DESTINATION" == public-* && -z "$FH_DOWNLOADS_REPO" ]]; then
             fh_die 'configure FH_DOWNLOADS_REPO before building for public downloads'
           fi
+      - &age
+        name: Verify and install age for this job
+        if: inputs.destination == 'private-preview'
+        run: scripts/preview-age.sh install
+      - name: Check the public recipient before building
+        if: inputs.destination == 'private-preview'
+        run: scripts/preview-age.sh check
 
   linux:
     needs: validate
@@ -60,6 +77,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - *checkout
+      - *age
       - name: Test CLI and release tooling
         run: |
           python3 -m unittest discover -s tests -p 'test_release.py'
@@ -69,10 +87,13 @@ jobs:
         run: |
           tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
           "$RUNNER_TEMP"/freehandr-*-linux-x86_64/freehandr update --check | grep -F "https://github.com/$FH_RELEASE_REPO/releases/latest"
+      - name: Encrypt the Linux archive
+        if: inputs.destination == 'private-preview'
+        run: scripts/preview-age.sh linux
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-linux
-          path: dist/*.tar.gz
+          path: dist/*.tar.gz${{ env.PACKAGE_SUFFIX }}
           if-no-files-found: error
           retention-days: 3
           overwrite: true
@@ -85,6 +106,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - *checkout
+      - *age
       - name: Test and build before importing the signing identity
         run: |
           cargo test --locked
@@ -98,11 +120,16 @@ jobs:
       - name: Check packaged Mac update link without Homebrew
         run: |
           PATH=/usr/bin:/bin build/FreehandR.app/Contents/MacOS/freehand update --check | grep -F "https://github.com/$FH_RELEASE_REPO/releases/latest"
+      - name: Encrypt the handoff to the isolated notary jobs
+        if: inputs.destination == 'private-preview'
+        env: &intermediate
+          PREVIEW_NOTARY_IDENTITY: ${{ secrets.FH_PREVIEW_NOTARY_IDENTITY }}
+        run: scripts/preview-age.sh signed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # Private intermediate. Never match the package-* publication pattern.
+          # Keep the intermediate outside the package-* publication pattern.
           name: signed-dmg
-          path: dist/*.dmg
+          path: dist/*.dmg${{ env.PACKAGE_SUFFIX }}
           if-no-files-found: error
           retention-days: 3
           overwrite: true
@@ -116,11 +143,17 @@ jobs:
       submission: ${{ steps.submit.outputs.submission }}
     steps:
       - *checkout
+      - *age
       - &signed-dmg
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: signed-dmg
           path: dist
+      - &unlock
+        name: Recover the original signed DMG
+        if: inputs.destination == 'private-preview'
+        env: *intermediate
+        run: scripts/preview-age.sh open
       - id: submit
         name: Submit signed image to Apple
         env: &notary
@@ -138,14 +171,19 @@ jobs:
       SUBMISSION_ID: ${{ needs.submit-macos.outputs.submission }}
     steps:
       - *checkout
+      - *age
       - *signed-dmg
+      - *unlock
       - name: Wait for acceptance, staple the ticket and check Gatekeeper
         env: *notary
         run: scripts/ci-notary.sh wait
+      - name: Encrypt the stapled DMG
+        if: inputs.destination == 'private-preview'
+        run: scripts/preview-age.sh macos
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-macos
-          path: dist/*.dmg
+          path: dist/*.dmg${{ env.PACKAGE_SUFFIX }}
           if-no-files-found: error
           retention-days: 3
           overwrite: true
