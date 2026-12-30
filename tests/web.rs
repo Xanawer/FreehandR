@@ -2090,11 +2090,15 @@ case "$1 $3" in "-G git@work"|"-G git@work.alias") echo "hostname $host";; *) ex
     let app = App::launch(tmp, cwd, home, cmd);
     let git = |args: &[&str]| {
         let mut cmd = Command::new(&real);
-        cmd.current_dir(&app.cwd).args(["-c", "user.name=a", "-c", "user.email=a@b"]).args(args);
+        cmd.current_dir(&app.cwd).args(args);
         let out = cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
         assert!(out.status.success(), "{args:?} {}", String::from_utf8_lossy(&out.stderr));
     };
     git(&["init", "-q", "-b", "main"]);
+    // Exercise the Git panel with no identity inferred from the host, as on a fresh Linux runner.
+    git(&["config", "user.useConfigOnly", "true"]);
+    git(&["config", "user.name", "Project test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
     git(&["commit", "-q", "--allow-empty", "-m", "base"]);
     git(&["remote", "add", "origin", "https://github.com/team/project.git"]);
     git(&["remote", "add", "fork", "git@github.com:Person/project.git"]);
