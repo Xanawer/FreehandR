@@ -3,6 +3,10 @@
 Use [Actions → Release](https://github.com/Xanawer/FreehandR/actions/workflows/release.yml) on `main`.
 There is no release on push. The workflow must first be merged to the default branch.
 
+Mac jobs use the GitHub-hosted Apple Silicon `macos-26` image by default. If GitHub cannot allocate that
+image, choose `macos-15` in the form or pass `-f macos_image=macos-15` on a fresh run. The selection applies
+to signing, submission and stapling together. Both images build the same arm64 target.
+
 | Destination | Where people download it | Requirements |
 | --- | --- | --- |
 | `preview` (default) | The run's **preview** artifact for seven days | Repository access; no release or tag |

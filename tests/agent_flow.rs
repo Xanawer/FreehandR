@@ -825,13 +825,18 @@ fn stall(head: &str, beat: &str) -> (Reply, mpsc::Receiver<bool>) {
     let (tx, rx) = mpsc::channel();
     let (head, beat) = (format!("{SSE_HEAD}{head}"), beat.to_string());
     let reply = Reply::Raw(Box::new(move |s: &mut TcpStream| {
-        let end = Instant::now() + SERVER_GIVES_UP;
-        let mut hung_up = s.write_all(head.as_bytes()).is_err();
-        while !hung_up && Instant::now() < end {
-            hung_up = s.write_all(beat.as_bytes()).and_then(|()| s.flush()).is_err();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = tx.send(hung_up);
+        // Keep accepting the retry while the first connection is still learning about the hangup.
+        // Otherwise a slow close consumes the entire read timeout of the scripted second response.
+        let mut s = s.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let end = Instant::now() + SERVER_GIVES_UP;
+            let mut hung_up = s.write_all(head.as_bytes()).is_err();
+            while !hung_up && Instant::now() < end {
+                hung_up = s.write_all(beat.as_bytes()).and_then(|()| s.flush()).is_err();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = tx.send(hung_up);
+        });
     }));
     (reply, rx)
 }
