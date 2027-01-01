@@ -1685,7 +1685,11 @@ export default {
   "Not a text file": "Không phải tệp văn bản",
   "Could not read this file": "Không thể đọc tệp này",
   "This image could not be read back": "Không thể đọc lại ảnh này",
-  "take back": "thu hồi",
+  "Up next": "Tiếp theo",
+  "Show less": "Hiện ít hơn",
+  "Collapse": "Thu gọn",
+  "Take back": "Thu hồi",
+  "$1 more": "Còn $1 nữa",
   "Back to the question, before the model reads it": "Quay lại câu hỏi trước khi mô hình đọc",
   "Back into the input, before the model reads it": "Đưa lại vào ô nhập trước khi mô hình đọc",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

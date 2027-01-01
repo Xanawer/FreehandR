@@ -738,6 +738,24 @@ fn git_actions_use_literal_paths_and_guard_destructive_and_remote_operations() {
 }
 
 #[test]
+fn git_patch_headers_show_non_ascii_names_for_changes_and_commits() {
+    let a = App::start(None);
+    init_repo(&a);
+    let sid = a.create();
+    let file = "тест.txt";
+    project_git(&a.cwd, &["config", "core.quotePath", "true"]);
+    std::fs::write(a.cwd.join(file), "text\n").unwrap();
+    project_git(&a.cwd, &["add", file]);
+    let diff = a.get(&format!("/api/workbench/git-diff?session={sid}&path=%D1%82%D0%B5%D1%81%D1%82.txt&staged=1"));
+    project_git(&a.cwd, &["commit", "-qm", "add file"]);
+    let head = project_git(&a.cwd, &["rev-parse", "HEAD"]);
+    let commit = a.get(&format!("/api/workbench/git-commit?session={sid}&commit={head}"));
+    for response in [diff, commit] {
+        assert!(response["patch"].as_str().unwrap().contains("+++ b/тест.txt"));
+    }
+}
+
+#[test]
 fn scripts_are_opt_in_stored_in_user_settings_and_limited_to_sidebar_projects() {
     let a = App::start(None);
     let sid = a.create();
@@ -884,6 +902,37 @@ fn advanced_settings_validate_the_entire_change_before_writing_and_keep_sessions
     }
     let next = a.create();
     assert_eq!(a.get(&format!("/api/sessions/{next}"))["state"]["compaction"], cfg["compaction"]);
+}
+
+#[test]
+fn gateway_rules_are_validated_and_applied_on_creation_and_live_switches() {
+    let a = App::start(None);
+    let api = "/api/workbench/connection";
+    let profile = |rules: Value| {
+        json!({"name":"Gateway","default":true,"config":{"model":"custom",
+        "gateway":{"api_base":"http://localhost:11434/v1","model_providers":rules}}})
+    };
+    for invalid in [
+        json!([]),
+        json!({"":"openai-chat"}),
+        json!({"x":"copilot"}),
+        json!({"a*b":"anthropic"}),
+        json!({" a":"anthropic"}),
+        json!({"a ":"anthropic"}),
+        json!({"a**":"openai-chat"}),
+        json!({"x":{}}),
+    ] {
+        let (status, error) = a.post(api, profile(invalid));
+        assert_eq!(status, 400);
+        assert!(error["error"].as_str().unwrap().contains("model_providers"));
+    }
+    a.ok(api, profile(json!({"custom":"openai-chat","team-*":"anthropic"})));
+    let id = a.create();
+    assert_eq!(state(&a, &id)["provider"], "openai-chat");
+    let change = |model| a.ok(&format!("/api/sessions/{id}/config"), json!({"key":"model","value":model}));
+    assert_eq!(change("other")["state"]["provider"], "openai-responses");
+    assert_eq!(change("team-qwen3")["state"]["provider"], "anthropic");
+    assert_eq!(change("custom")["state"]["provider"], "openai-chat");
 }
 
 #[test]
@@ -2000,6 +2049,180 @@ fn a_stopped_command_can_still_be_undone() {
     app.wait_idle(&path);
     assert_eq!(app.ok(&format!("{path}/undo"), json!({}))["files"][0]["path"], "made.txt");
     assert!(!app.cwd.join("made.txt").exists());
+}
+
+#[test]
+fn queued_turns_keep_their_model_and_effort_without_changing_the_chat_defaults() {
+    let ask = |call: &str| responses_ask(call, json!({"wait":true,"questions":[{"title":call}]}));
+    let fake = serve(vec![
+        ask("First"),
+        responses_text("Started"),
+        ask("Queued"),
+        responses_text("First done"),
+        responses_text("Second done"),
+        responses_text("Third done"),
+        responses_text("Normal"),
+    ]);
+    let app = App::start(Some(&fake));
+    let id = new_session(&app);
+    let path = format!("/api/sessions/{id}");
+    let pick = |key: &str, value: &str| app.ok(&format!("{path}/config"), json!({"key":key,"value":value}));
+    let queue = || {
+        app.ok(&format!("{path}/message"), json!({"text":"same","mode":"queue"}));
+        state(&app, &id)["queued_messages"].as_array().unwrap().last().unwrap()["id"].clone()
+    };
+    let effort = |id: &Value, level: &str| {
+        app.post(&format!("{path}/queue-effort"), json!({"queue_id":id,"reasoning_effort":level})).0
+    };
+    let answer = |q: &str| app.ok(&format!("{path}/answer"), json!({"id":q,"answers":["yes"]}));
+    pick("model", "gpt-6.3-astra");
+    pick("reasoning_effort", "medium");
+    app.ok(&format!("{path}/message"), json!({"text":"begin"}));
+    let first = asked(&app, &path, "First");
+    let a = queue();
+    pick("model", "gpt-6-astra");
+    pick("reasoning_effort", "low");
+    let b = queue();
+    pick("model", "gpt-6.3-astra");
+    pick("reasoning_effort", "medium");
+    let before = state(&app, &id);
+    assert_eq!(before["queued_messages"][0]["model"], "gpt-6.3-astra");
+    assert_eq!(before["queued_messages"][1]["model"], "gpt-6-astra");
+    assert_eq!(before["queued_messages"][1]["reasoning_effort"], "low");
+    assert_eq!(effort(&a, "high"), 200);
+    assert_eq!(effort(&b, "unsupported"), 409);
+    assert_eq!(effort(&Value::Null, "high"), 409);
+    answer(&first);
+    let second = asked(&app, &path, "Queued");
+    let during = state(&app, &id);
+    assert_eq!(during["reasoning_effort"], "medium");
+    assert_eq!(during["turn_effort"], "high");
+    assert_eq!(effort(&a, "medium"), 409);
+    queue();
+    assert_eq!(state(&app, &id)["queued_messages"][1]["reasoning_effort"], "medium");
+    answer(&second);
+    let idle = &app.wait_idle(&path)["state"];
+    assert_eq!(idle["model"], "gpt-6.3-astra");
+    assert_eq!(idle["reasoning_effort"], "medium");
+    assert_eq!(idle["queued_messages"], json!([]));
+    assert_eq!(idle["pending"], json!({}));
+    app.ok(&format!("{path}/message"), json!({"text":"regular"}));
+    app.wait_idle(&path);
+    let requests = fake.requests.lock().unwrap();
+    let sent: Vec<_> = requests.iter().map(|r| (&r.body["model"], &r.body["reasoning"]["effort"])).collect();
+    assert_eq!(
+        json!(sent),
+        json!([
+            ["gpt-6.3-astra", "medium"],
+            ["gpt-6.3-astra", "medium"],
+            ["gpt-6.3-astra", "high"],
+            ["gpt-6.3-astra", "high"],
+            ["gpt-6-astra", "low"],
+            ["gpt-6.3-astra", "medium"],
+            ["gpt-6.3-astra", "medium"]
+        ])
+    );
+}
+
+#[test]
+fn queued_messages_stay_on_their_original_connection_until_the_switch_is_applied() {
+    let ask = responses_ask("wait", json!({"wait":true,"questions":[{"title":"Continue?"}]}));
+    let first = serve(vec![ask, responses_text("done"), responses_text("queued reply")]);
+    let second = serve(vec![responses_text("new reply")]);
+    let app = App::start(Some(&first));
+    let api = "/api/workbench/connection";
+    let config = json!({"provider":"openai-responses","model":"other","api_base":second.base,"auth":"none"});
+    let made = app.ok(api, json!({"name":"Second","config":config}));
+    let target = made["id"].as_str().unwrap();
+    app.ok(api, json!({"operation":"models","id":target,"models":["other"]}));
+    let scope = app.get(&format!("/api/models?connection={target}"))["models_scope"].clone();
+    let id = new_session(&app);
+    let path = format!("/api/sessions/{id}");
+    let message = format!("{path}/message");
+    app.ok(&message, json!({"text":"begin"}));
+    let q = asked(&app, &path, "Continue?");
+    app.ok(&message, json!({"text":"original","mode":"queue"}));
+    let pick = json!({"key":"connection_model","value":{"id":target,"model":"other","scope":scope}});
+    app.ok(&format!("{path}/config"), pick);
+    assert_eq!(app.post(&message, json!({"text":"while switching","mode":"queue"})).0, 409);
+    app.ok(&format!("{path}/answer"), json!({"id":q,"answers":["yes"]}));
+    let state = &app.wait_idle(&path)["state"];
+    assert_eq!(state["connection"], target);
+    assert_eq!(state["pending"], json!({}));
+    assert_eq!(first.requests.lock().unwrap().len(), 3);
+    assert!(second.requests.lock().unwrap().is_empty());
+    app.ok(&message, json!({"text":"after switch"}));
+    app.wait_idle(&path);
+    assert_eq!(second.requests.lock().unwrap()[0].body["model"], "other");
+}
+
+#[test]
+fn failed_queued_turn_restores_the_chat_choice_and_returns_later_messages() {
+    let ask = responses_ask("hold", json!({"wait":true,"questions":[{"title":"Ready?"}]}));
+    let refused = Reply::Status(400, r#"{"error":{"message":"invalid request"}}"#.into());
+    let server = serve(vec![ask, responses_text("done"), refused]);
+    let app = App::start(Some(&server));
+    let id = new_session(&app);
+    let path = format!("/api/sessions/{id}");
+    let pick = |key, value| app.ok(&format!("{path}/config"), json!({"key":key,"value":value}));
+    let message = format!("{path}/message");
+    pick("reasoning_effort", "medium");
+    app.ok(&message, json!({"text":"first"}));
+    let q = asked(&app, &path, "Ready?");
+    pick("model", "gpt-6-astra");
+    app.ok(&message, json!({"text":"will fail","mode":"queue"}));
+    let queue_id = &state(&app, &id)["queued_messages"][0]["id"];
+    app.ok(&format!("{path}/queue-effort"), json!({"queue_id":queue_id,"reasoning_effort":"low"}));
+    pick("model", "offline");
+    app.ok(&message, json!({"text":"keep me","mode":"queue"}));
+    // A preference made in a different chat must survive the restoration of this chat's own level.
+    let other = new_session(&app);
+    app.ok(&format!("/api/sessions/{other}/config"), json!({"key":"reasoning_effort","value":"high"}));
+    let settings = util::read_json(&app.home.join("config.json")).unwrap();
+    assert_eq!(settings["reasoning_effort"], "high");
+    app.ok(&format!("{path}/answer"), json!({"id":q,"answers":["yes"]}));
+    let done = app.wait_idle(&path);
+    assert_eq!(done["state"]["turn_effort"], "medium");
+    assert_eq!(done["state"]["model"], "offline");
+    assert_eq!(done["state"]["pending"], json!({}));
+    assert_eq!(done["returned"][0]["texts"], json!(["keep me"]));
+    assert_eq!(server.requests.lock().unwrap()[2].body["reasoning"]["effort"], "low");
+    assert_eq!(util::read_json(&app.home.join("config.json")).unwrap()["reasoning_effort"], "high");
+    assert_eq!(settings, util::read_json(&app.home.join("config.json")).unwrap());
+}
+
+#[test]
+fn queue_effort_rejects_steering_and_withdrawn_ids_and_resets_on_stop() {
+    let ask = |call: &str| responses_ask(call, json!({"wait":true,"questions":[{"title":call}]}));
+    let fake = serve(vec![ask("Start"), responses_text("done"), ask("Stop")]);
+    let app = App::start(Some(&fake));
+    let id = new_session(&app);
+    let path = format!("/api/sessions/{id}");
+    let send =
+        |mode| app.ok(&format!("{path}/message"), json!({"text":"same","mode":mode,"native":true}))["id"].clone();
+    let edit =
+        |id: &Value| app.post(&format!("{path}/queue-effort"), json!({"queue_id":id,"reasoning_effort":"low"})).0;
+    let remove = |id: &Value| app.ok(&format!("{path}/unqueue"), json!({"queue_id":id,"text":"same"}));
+    app.ok(&format!("{path}/config"), json!({"key":"reasoning_effort","value":"medium"}));
+    send("steer");
+    let q = asked(&app, &path, "Start");
+    let steer = send("steer");
+    let removed = send("queue");
+    let next = send("queue");
+    remove(&removed);
+    assert_eq!(edit(&removed), 409);
+    assert_eq!(edit(&steer), 409);
+    assert_eq!(edit(&next), 200);
+    remove(&steer);
+    app.ok(&format!("{path}/answer"), json!({"id":q,"answers":["yes"]}));
+    asked(&app, &path, "Stop");
+    assert_eq!(state(&app, &id)["turn_effort"], "low");
+    app.ok(&format!("{path}/interrupt"), json!({}));
+    let idle = &app.wait_idle(&path)["state"];
+    assert_eq!(idle["turn_effort"], "medium");
+    assert_eq!(idle["reasoning_effort"], "medium");
+    let config = util::read_json(&app.home.join("sessions").join(&id).join("config.json")).unwrap();
+    assert_eq!(config["reasoning_effort"], "medium");
 }
 
 #[test]

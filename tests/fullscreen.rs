@@ -1457,6 +1457,30 @@ fn model_picker_skips_background_discovery_for_the_connections_saved_list() {
 }
 
 #[test]
+fn model_picker_shows_synced_prices_behind_a_gateway_prefix_without_changing_the_id() {
+    let fake = serve(vec![]);
+    let model = "team-prod-new-model";
+    let options = json!({"auth":"none","model":model,"connections":{"current":{
+        "name":"saved","config":{"api_base":fake.base,"auth":"none"},"models":[model,"unknown"]}}});
+    let mut p = Pty::start_config(&fake.base, false, &[], options);
+    p.wait_for("Ask anything", 1);
+    let cache = json!({"models":{"new-model":{"pricing":{
+        "input":8e-6, "cached_input":4e-7, "cache_write":1e-5, "output":4e-5}}}});
+    freehand::util::write_json(&p.freehand_home.join("models.json"), &cache).unwrap();
+    p.send("/model\r");
+    p.wait_for("unknown", 1);
+    let screen = plain(&p.raw());
+    assert!(screen.contains("Standard USD / 1M tokens"), "{screen}");
+    assert!(screen.contains("in $8  read $0.4  write $10  out $40"), "{screen}");
+    assert!(screen.contains("team-prod-new-model · current"), "{screen}");
+    p.send("\x1b");
+    p.wait_input("unknown", "Ask anything");
+    p.send("\x04");
+    assert_eq!(p.wait_exit(), 0);
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
 fn failed_background_discovery_is_quiet_and_the_picker_can_retry() {
     let (send, recv) = mpsc::channel();
     let fake = serve(vec![

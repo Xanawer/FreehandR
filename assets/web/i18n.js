@@ -1465,7 +1465,11 @@
     "Not a text file": "不是文本文件",
     "Could not read this file": "无法读取此文件",
     "This image could not be read back": "无法重新读取此图片",
-    "take back": "撤回",
+    "Up next": "下一条",
+    "Show less": "收起",
+    "Collapse": "收起",
+    "Take back": "撤回",
+    "$1 more": "还有 $1 条",
     "Back to the question, before the model reads it": "在模型读取前返回问题",
     "Back into the input, before the model reads it": "在模型读取前撤回到输入框",
     "Write a command after ! to run it in your shell (!! keeps its output from the model).":
@@ -1933,6 +1937,7 @@
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
   const excluded = "#log .say,#log .you,#log .step:not(.asked),code,pre,.math,textarea:not(#input),"
+    + ".queue-preview,.queue-body,"
     + ".file-name,.commit-row,.palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,"
     + "#next-question-text,.raw,.receipt .said:not(.builtin)";
   const roots = ".web-ref,.code-tools,#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,"

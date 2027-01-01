@@ -283,11 +283,11 @@ impl Drafts {
         let expanded = self.expand(text);
         let (mut result, mut at) = (String::new(), 0);
         for c in TOKEN.captures_iter(&expanded) {
-            let Some(n) = index(c.get(2)) else { continue };
+            let Some(image) = index(c.get(2)).and_then(|n| self.images.get(n)) else { continue };
             let token = c.get(0).unwrap();
             result.push_str(&expanded[at..token.start()]);
             at = token.end();
-            if let Some(p) = self.images.get(n).and_then(|a| a.path.as_ref()) {
+            if let Some(p) = &image.path {
                 result.push_str(&shell_path(p));
             } else if expanded[at..].starts_with(' ') {
                 at += 1;
@@ -415,6 +415,18 @@ mod tests {
         assert_eq!(size_text(1023), "1023 bytes");
         assert_eq!(size_text(1035), "1 KB");
         assert_eq!(size_text(1048576), "1.0 MB");
+    }
+
+    #[test]
+    fn history_only_replaces_image_labels_that_refer_to_attachments() {
+        let mut drafts = Drafts::default();
+        let text = "record [Image #12] under notes";
+        assert_eq!(drafts.for_history(text), text);
+        let path = Path::new("local shot.png");
+        drafts.add(PNG.to_vec(), Some(path.into()), 99).unwrap();
+        drafts.add(PNG.to_vec(), None, 99).unwrap();
+        let mixed = "look [Image #1] [Image #2] and [Image #12] here";
+        assert_eq!(drafts.for_history(mixed), format!("look {} and [Image #12] here", shell_path(path)));
     }
 
     #[test]

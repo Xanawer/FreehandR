@@ -46,10 +46,13 @@ fn variable(name: &str) -> bool {
 fn gateway(v: &Value) -> Result<()> {
     require(
         v.as_object().is_some_and(|o| {
-            o.keys().all(|k| matches!(k.as_str(), "api_base" | "api_key_env" | "accounts" | "anthropic_api_base"))
+            o.keys().all(|k| {
+                matches!(k.as_str(), "api_base" | "api_key_env" | "accounts" | "anthropic_api_base" | "model_providers")
+            })
         }),
-        "Gateway uses api_base, api_key_env, accounts and optional anthropic_api_base.",
+        "Gateway uses api_base, api_key_env, accounts, anthropic_api_base and model_providers.",
     )?;
+    session::validate_model_providers(v).map_err(Error::bad)?;
     endpoint(s(v, "api_base"))?;
     if v.get("anthropic_api_base").is_some() {
         endpoint(s(v, "anthropic_api_base"))?;

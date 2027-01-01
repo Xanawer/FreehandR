@@ -115,6 +115,31 @@ async function checkPage(short) {
   await waitFor("#thumbs .file:nth-child(6):not(.reading)");
   check(bounds("#send").bottom <= innerHeight, "attachments pushed Send below the screen");
   for (let i = 0; i < 6; i++) find("#thumbs .file button").click();
+  setInput("");
+  grow();
+  const queued = Array.from({ length: 4 }, (_, i) => ({
+    id: "queued-" + i, mode: "queue", text: "Follow-up " + i, model: "gpt-6.1-sol",
+    efforts: ["low", "high"], reasoning_effort: "high",
+  }));
+  syncWaiting({ model: "gpt-6.1-sol", reasoning_effort: "high", queued_messages: queued });
+  find("#outbox .queue-more").click();
+  find("#outbox .queued:last-child details").open = true;
+  const effort = find("#outbox .queued:last-child .queue-effort");
+  effort.scrollIntoView({ block: "center" });
+  const rect = effort.getBoundingClientRect();
+  check(effort.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)),
+    "the queue covered a message's reasoning effort");
+  check(bounds("#send").bottom <= innerHeight, "the queue pushed Send below the screen");
+  syncWaiting(null);
+  const example = sayNode("```js\n" + "example();\n".repeat(70) + "```");
+  log.replaceChildren(example);
+  await waitFor("#log .code-bar");
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  log.scrollTop = log.scrollHeight / 2;
+  const bar = example.querySelector(".code-bar");
+  const offset = bar.getBoundingClientRect().top - log.getBoundingClientRect().top;
+  check(Math.abs(offset) < 2, "Copy bar is offset by " + offset + "px from the top of the conversation");
+  example.remove();
   return failures;
 }
 
@@ -153,21 +178,108 @@ function checkStreaming() {
   return failures;
 }
 
+// Hold the service replies while switching between two disposable chats. No command should run on the host.
+async function checkConversationSwitch(first, second) {
+  const wait = async (ready, error) => {
+    const start = performance.now();
+    while (!ready()) {
+      if (performance.now() - start > 3000) throw new Error(error);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  await wait(() => view.state?.id === first, "First chat did not open");
+  const real = api, starts = [], posts = [];
+  const scripts = ["one", "two"].map(name => ({ name, setup: true, command: "echo " + name }));
+  api = async (path, body, signal) => {
+    if (path.startsWith("/api/workbench/scripts?")) return { items: scripts };
+    if (path === "/api/workbench/terminal") {
+      starts.push(body);
+      return { id: "test" };
+    }
+    if (path.endsWith("/changes")) return { files: [{ status: "A", path: "first.txt" }], label: "first" };
+    if (path.endsWith("/undo")) { posts.push(path); return { files: [], state: view.state }; }
+    return real(path, body, signal);
+  };
+  try {
+    const pending = undo();
+    await wait(() => dialog.open && dialog.textContent.includes("first.txt"), "Missing undo preview");
+    const confirm = dialog.querySelector(".row button:last-child");
+    await openSession(second);
+    confirm.click();
+    await pending;
+    if (posts.length || view.state.id !== second) throw new Error("Undo crossed a chat switch");
+
+    await freehandPanels.refresh({ pr: false });
+    dispatchEvent(new CustomEvent("freehand-session-created", { detail: { id: first, worktree: { branch: "new" } } }));
+    await wait(() => starts.length === scripts.length, "Worktree setup was lost");
+    for (const [i, start] of starts.entries()) {
+      if (start.session !== first || start.command !== scripts[i].command) throw new Error("Setup ran in another chat");
+    }
+    if (!$("termdock").hidden) throw new Error("A background setup opened the terminal in another chat");
+  } finally { api = real; }
+}
+
+async function checkCommitDraft(reloaded) {
+  const start = performance.now();
+  while (!view.state?.id) {
+    if (performance.now() - start > 3000) throw new Error("Chat did not open for the Git panel");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  await freehandWorkbench.open("git");
+  const field = document.querySelector(".git-message input");
+  if (!field) throw new Error("No Git commit message field " + (reloaded ? "after" : "before") + " reload");
+  if (reloaded && field.value !== "Ready to commit") throw new Error("Lost the commit draft on reload");
+  field.value = reloaded ? "" : "Ready to commit";
+  field.dispatchEvent(new Event("input"));
+  if (!await freehandStorage.flush()) throw new Error("Commit message could not be saved");
+}
+
+// The event stream and the POST reply travel independently. A disconnected POST can still have been accepted.
+async function checkSendRecovery() {
+  const original = api;
+  try {
+    for (const delivered of [false, true]) {
+      let stored;
+      api = async (path, body, signal) => {
+        if (!path.endsWith("/message")) return original(path, body, signal);
+        saveDrafts();
+        stored = recall("freehand.drafts", {})[draftKey()];
+        if (delivered) showEvent({ type: "user", text: body.text, images: 0, n: 0 });
+        throw new Error("Lost the acknowledgement");
+      };
+      setInput(" /literal");
+      grow();
+      await send();
+      if (stored !== " /literal") throw new Error("Missing in-flight draft");
+      const expected = delivered ? "" : " /literal";
+      if (input.value !== expected) throw new Error("Transport failure restored the wrong draft");
+      saveDrafts();
+      if ((recall("freehand.drafts", {})[draftKey()] || "") !== expected) {
+        throw new Error("Reload would restore the wrong draft");
+      }
+    }
+  } finally { api = original; }
+}
+
 async function run() {
   const binary = process.env.FREEHAND_BIN || path.resolve(__dirname, "../../target/debug/freehand");
   const home = path.join(temp, "home"), cwd = path.join(temp, "work");
   fs.mkdirSync(home);
   const env = { PATH: process.env.PATH, HOME: temp, FREEHAND_HOME: home, SHELL: "/bin/bash" };
   execFileSync("git", ["init", "-q", "-b", "feature/mobile-navigation", cwd], { env });
+  fs.writeFileSync(path.join(cwd, "change.txt"), "A change\n");
   const id = "20261212-152000-abc123";
-  const session = path.join(home, "sessions", id);
-  fs.mkdirSync(session, { recursive: true });
+  const other = "20261212-152001-abc124";
   const config = {
     model: "gpt-6.1-sol", auth: "none", api_base: "http://127.0.0.1:1/v1", session_titles: "off",
   };
   fs.writeFileSync(path.join(home, "config.json"), JSON.stringify(config));
-  fs.writeFileSync(path.join(session, "session.json"), JSON.stringify({ id, cwd, interactive: true }));
-  fs.writeFileSync(path.join(session, "config.json"), JSON.stringify({ ...config, workdir: cwd }));
+  for (const sid of [id, other]) {
+    const session = path.join(home, "sessions", sid);
+    fs.mkdirSync(session, { recursive: true });
+    fs.writeFileSync(path.join(session, "session.json"), JSON.stringify({ id: sid, cwd, interactive: true }));
+    fs.writeFileSync(path.join(session, "config.json"), JSON.stringify({ ...config, workdir: cwd }));
+  }
   const server = spawn(binary, ["web", "--json"], { cwd, env, stdio: ["ignore", "pipe", "ignore"] });
   const stopped = once(server, "exit");
   const timeout = setTimeout(() => { console.error("Mobile test timed out"); server.kill(); app.exit(1); }, 30000);
@@ -195,8 +307,16 @@ async function run() {
       failures.push(...problems.map(problem => `${width}×${height}: ${problem}`));
     }
     failures.push(...await page.executeJavaScript(`(${checkStreaming})()`));
+    await page.debugger.sendCommand("Emulation.clearDeviceMetricsOverride");
+    await win.loadURL(url).catch(() => { throw new Error("Could not reopen Freehand"); });
+    await page.executeJavaScript(`(${checkConversationSwitch})(${JSON.stringify(id)}, ${JSON.stringify(other)})`);
+    for (const reload of [false, true]) {
+      if (reload) await win.loadURL(url).catch(() => { throw new Error("Could not reopen Freehand"); });
+      await page.executeJavaScript(`(${checkCommitDraft})(${reload})`);
+    }
+    await page.executeJavaScript(`(${checkSendRecovery})()`);
     assert(!failures.length, failures.join("\n"));
-    console.log("Mobile layout and streamed reply checks passed");
+    console.log("Mobile layout, streamed replies, chat switches and draft recovery passed");
   } finally {
     server.kill();
     await stopped;

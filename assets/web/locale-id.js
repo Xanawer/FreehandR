@@ -1701,7 +1701,11 @@ export default {
   "Not a text file": "Bukan file teks",
   "Could not read this file": "Tidak dapat membaca file ini",
   "This image could not be read back": "Gambar ini tidak dapat dibaca kembali",
-  "take back": "tarik kembali",
+  "Up next": "Berikutnya",
+  "Show less": "Tampilkan lebih sedikit",
+  "Collapse": "Ciutkan",
+  "Take back": "Tarik kembali",
+  "$1 more": "$1 lagi",
   "Back to the question, before the model reads it": "Kembali ke pertanyaan sebelum model membacanya",
   "Back into the input, before the model reads it": "Kembalikan ke kolom input sebelum model membacanya",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

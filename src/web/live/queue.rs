@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     control::{self, Images},
-    inputs,
+    inputs, modelmetadata,
     runtime::{agent::TurnError, images::image_part},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -50,6 +50,25 @@ fn returned(images: &Images) -> Vec<Value> {
 }
 
 impl Inner {
+    fn connection(&self) -> &str {
+        self.cfg.get("connection_id").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("current")
+    }
+
+    fn choice(&self, key: &str) -> &Value {
+        self.pending.get(key).or_else(|| self.cfg.get(key)).unwrap_or(&Value::Null)
+    }
+
+    fn queue_settings(&self, entry: &mut Value) {
+        let model = self.choice("model");
+        entry["model"] = model.clone();
+        entry["connection"] = json!(self.connection());
+        let offered = session::model_efforts(&self.cfg, model.as_str());
+        if !offered.is_empty() {
+            entry["efforts"] = json!(offered);
+            entry["reasoning_effort"] = modelmetadata::fit_effort(self.choice("reasoning_effort"), &offered);
+        }
+    }
+
     fn delivered(&mut self, text: &str) -> Option<FollowUp> {
         let i = self.queue.iter().position(|q| q.entry["mode"] == "steer" && q.text == text)?;
         Some(self.queue.remove(i))
@@ -135,9 +154,11 @@ impl Conversation {
                 let path = inputs::store_image(&self.dir.join(".state/queue"), raw)?;
                 stored.push(json!({"name":name,"picture":path.file_name().unwrap().to_string_lossy()}));
             }
-            let entry = json!({"id":id,"text":text,"mode":mode,"images":stored});
+            let mut entry = json!({"id":id,"text":text,"mode":mode,"images":stored});
             if mode == "steer" {
                 self.shared.queue_message(&text, parts(&images));
+            } else {
+                v.queue_settings(&mut entry);
             }
             v.queue.push(FollowUp { entry, text, images });
             let state = self.state_of(&v);
@@ -201,6 +222,23 @@ impl Conversation {
         Ok("started")
     }
 
+    pub fn set_queue_effort(&self, id: &str, effort: &str) -> Result<()> {
+        let mut v = self.inner.lock().unwrap();
+        let pos = v
+            .queue
+            .iter()
+            .position(|q| q.entry["id"] == id && q.entry["mode"] == "queue")
+            .ok_or_else(|| Error::refused("This message is no longer waiting for a separate turn."))?;
+        let model = v.queue[pos].entry["model"].as_str();
+        if !session::model_efforts(&v.cfg, model).contains(&effort) {
+            return Err(Error::refused("Choose a reasoning effort supported by this model."));
+        }
+        v.queue[pos].entry["reasoning_effort"] = json!(effort);
+        let state = self.state_of(&v);
+        self.emit(&mut v, json!({"type":"queue_changed","state":state}));
+        Ok(())
+    }
+
     pub fn unqueue(&self, text: &str, id: &str) -> Result<Value> {
         let mut v = self.inner.lock().unwrap();
         let read = || Error::refused("The model has read it already.");
@@ -229,6 +267,42 @@ impl Conversation {
         Ok(state)
     }
 
+    // The picker can change while a reply is running. Use the queued model on its original connection,
+    // leaving the chat's latest choice pending until a turn can use it or the queue drains.
+    fn prepare_next(&self, v: &mut Inner, session: &mut Session, entry: &Value) -> std::result::Result<(), String> {
+        let switching = v.pending.contains_key("connection_model");
+        let own = entry["model"].as_str();
+        if own.is_some() && entry["connection"] != v.connection() {
+            return Err("The queued message's connection has changed.".into());
+        }
+        if !switching && own.is_none_or(|model| model == v.choice("model")) {
+            if let Some(problem) = self.apply_pending(v, session) {
+                return Err(problem);
+            }
+        } else if let Some(model) = own.filter(|model| *model != session.agent.model()) {
+            if !switching {
+                v.pending.entry("model").or_insert_with(|| json!(session.agent.model()));
+                if let Some(level) =
+                    v.cfg.get("reasoning_effort").filter(|_| !v.pending.contains_key("reasoning_effort"))
+                {
+                    v.pending.insert("reasoning_effort".into(), level.clone());
+                    v.restoring_effort = true;
+                }
+            }
+            crate::chat::change_model(&mut session.agent, &self.dir, model, false)?;
+        }
+        v.refresh(session);
+        if let Some(effort) = entry.get("reasoning_effort") {
+            let offered = session::model_efforts(&v.cfg, None);
+            if !offered.is_empty() {
+                let level = modelmetadata::fit_effort(effort, &offered);
+                v.turn_effort = Some(level.clone());
+                session.agent.cfg.insert("reasoning_effort".into(), level);
+            }
+        }
+        Ok(())
+    }
+
     fn work(self: Arc<Self>, mut session: Session, mut input: Input) {
         loop {
             let streamed = Arc::downgrade(&self);
@@ -251,6 +325,14 @@ impl Conversation {
             self.questions.finish_turn(replied);
             let elapsed = util::float(util::round(begin.elapsed().as_secs_f64(), 1));
             let mut v = self.inner.lock().unwrap();
+            // A stop or failed call ends the override too. The saved session never receives this turn's level.
+            if v.turn_effort.take().is_some() {
+                if let Some(level) = v.cfg.get("reasoning_effort") {
+                    session.agent.cfg.insert("reasoning_effort".into(), level.clone());
+                } else {
+                    session.agent.cfg.remove("reasoning_effort");
+                }
+            }
             v.refresh(&session);
             if session.agent.submitted && sent.is_some() {
                 if let Some(n) = &mut v.asked {
@@ -282,16 +364,15 @@ impl Conversation {
             }
             v.suggestion = suggestion;
             let mut problem = None;
-            if replied && !v.stopping {
-                // Before taking a follow-up, so that a failed switch returns it unsent.
-                if !v.pending.is_empty() {
-                    problem = self.apply_pending(&mut v, &mut session);
-                    v.refresh(&session);
-                }
-                let next = if problem.is_none() { v.next(&self.shared) } else { None };
-                if let Some(next) = next {
+            if let Some(next) = (replied && !v.stopping).then(|| v.next(&self.shared)).flatten() {
+                if let Err(error) = self.prepare_next(&mut v, &mut session, &next.entry) {
+                    problem = Some(error);
+                    unsent.push(next.parts());
+                } else {
                     self.emit(&mut v, event);
                     self.invalidate_suggestion(&mut v, true);
+                    let state = self.state_of(&v);
+                    self.emit(&mut v, json!({"type":"queue_changed","state":state}));
                     let (text, images) = (next.text, next.images);
                     let pics = parts(&images).into_iter().map(|p| p["image_url"].clone()).collect::<Vec<_>>();
                     let n = self.asked_count(&mut v);
@@ -320,7 +401,7 @@ impl Conversation {
                 self.questions.clear();
             }
             v.stopping = false;
-            let problem = problem.or_else(|| self.apply_pending(&mut v, &mut session));
+            let problem = problem.or(self.apply_pending(&mut v, &mut session));
             v.refresh(&session);
             v.session = Some(session);
             let state = self.state_of(&v);

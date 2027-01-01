@@ -1699,7 +1699,11 @@ export default {
   "Not a text file": "Це не текстовий файл",
   "Could not read this file": "Не вдалося прочитати цей файл",
   "This image could not be read back": "Не вдалося повторно прочитати це зображення",
-  "take back": "відкликати",
+  "Up next": "Далі",
+  "Show less": "Згорнути",
+  "Collapse": "Згорнути",
+  "Take back": "Відкликати",
+  "$1 more": "Ще $1",
   "Back to the question, before the model reads it": "Повернутися до запитання, поки модель його не прочитала",
   "Back into the input, before the model reads it": "Повернути в поле введення, поки модель не прочитала",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

@@ -56,6 +56,9 @@ pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), St
 pub(crate) fn change_model(agent: &mut Agent, dir: &Path, model: &str, save_default: bool) -> Result<(), String> {
     let _lock = agent.session_lock().map_err(|e| e.to_string())?;
     agent.sync();
+    if let Some(gateway) = agent.cfg.get("gateway") {
+        session::validate_model_providers(gateway)?;
+    }
     let (provider, settings) = model_settings(agent, model);
     if provider != agent.provider.name() {
         agent.switch_api(model, &provider, settings)?;
@@ -113,12 +116,16 @@ fn validate_effort(cfg: &Map<String, Value>, level: &str) -> Result<(), String> 
 
 /// Persistent can spend much longer on a task. Opt this session in without changing the connection default.
 pub fn set_effort(agent: &mut Agent, dir: &Path, level: &str) -> Result<(), String> {
+    change_effort(agent, dir, level, true)
+}
+
+pub(crate) fn change_effort(agent: &mut Agent, dir: &Path, level: &str, save_default: bool) -> Result<(), String> {
     let _lock = agent.session_lock().map_err(|e| e.to_string())?;
     agent.sync();
     validate_effort(&agent.cfg, level)?;
     agent.cfg.insert("reasoning_effort".into(), json!(level));
     save_config(agent, dir, &["reasoning_effort"]);
-    if level == crate::modelmetadata::PERSISTENT {
+    if !save_default || level == crate::modelmetadata::PERSISTENT {
         return Ok(());
     }
     session::save_session_setting(&agent.cfg, "reasoning_effort", json!(level))
