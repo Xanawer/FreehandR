@@ -247,13 +247,10 @@ impl Anthropic {
                 Err(reason) => return unavailable(reason),
             };
             let mime = image_mime(&data);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
             let mut m = Map::new();
             m.insert("type".into(), json!("image"));
-            m.insert(
-                "source".into(),
-                json!({"type": "base64", "media_type": mime,
-                    "data": base64::engine::general_purpose::STANDARD.encode(&data)}),
-            );
+            m.insert("source".into(), json!({"type": "base64", "media_type": mime, "data": b64}));
             if let Some(c) = cache {
                 m.insert("cache_control".into(), c);
             }

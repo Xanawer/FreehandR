@@ -67,11 +67,35 @@ fn changes(snaps: &Snapshots, commit: Option<&str>, file: Option<&str>) -> Resul
     Ok(Data { entries, details: diff, patch: patch.into(), cut })
 }
 
+fn changes_for_file(
+    snaps: &Snapshots,
+    entries: Vec<Value>,
+    details: Value,
+    file: Option<&str>,
+) -> Result<Data, String> {
+    let id = s(&details, "commit").to_owned();
+    let to = details["to"].as_str().map(str::to_owned);
+    if let Some(file) = file {
+        let list = details["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if !list.iter().any(|f| f["path"] == file) {
+            return Err("This file is no longer in the diff. Choose all files to refresh.".into());
+        }
+        let one = snaps.diff(&id, to.as_deref(), 400_000, &[file.to_owned()]).map_err(|e| e.to_string())?;
+        return Ok(Data { entries, details, patch: s(&one, "patch").to_string().into(), cut: one["cut"] == true });
+    }
+    let one = snaps.diff(&id, to.as_deref(), 400_000, &[]).map_err(|e| e.to_string())?;
+    Ok(Data { entries, details, patch: s(&one, "patch").to_string().into(), cut: one["cut"] == true })
+}
+
 impl Query {
-    fn read(&self) -> Result<Data, String> {
+    fn read(&self, cached: Option<(Vec<Value>, Value)>) -> Result<Data, String> {
         match self.tab {
             Tab::Changes => {
-                changes(&Snapshots::new(&self.dir, &self.work), self.commit.as_deref(), self.file.as_deref())
+                let snaps = Snapshots::new(&self.dir, &self.work);
+                if let Some((entries, details)) = cached {
+                    return changes_for_file(&snaps, entries, details, self.file.as_deref());
+                }
+                changes(&snaps, self.commit.as_deref(), self.file.as_deref())
             }
             Tab::Context => Ok(Data { details: web::saved_context(&self.dir, self.used), ..Default::default() }),
         }
@@ -138,6 +162,17 @@ impl Drawer {
                     && q.used == used
             });
         if !unchanged {
+            // Only reuse a captured diff endpoint for immutable historical checkpoints, not live working-tree diffs.
+            let cached = (!self.reload
+                && self.tab == Tab::Changes
+                && self.commit.is_some()
+                && self.last.as_ref().is_some_and(|q| {
+                    q.dir == *dir && q.work == work && q.tab == Tab::Changes && q.commit == self.commit
+                }))
+            .then(|| self.data.as_ref().and_then(|r| r.as_ref().ok()))
+            .flatten()
+            .filter(|d| !d.details["commit"].as_str().unwrap_or("").is_empty() && d.details["to"].is_string())
+            .map(|d| (d.entries.clone(), d.details.clone()));
             let query = Query {
                 dir: dir.clone(),
                 work: work.to_owned(),
@@ -156,7 +191,7 @@ impl Drawer {
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);
             std::thread::spawn(move || {
-                if tx.send(query.read()).is_ok() {
+                if tx.send(query.read(cached)).is_ok() {
                     wake();
                 }
             });
@@ -597,9 +632,9 @@ mod tests {
         let work: PathBuf = dir.path().into();
         let q = Query { dir: work.clone(), work, tab: Tab::Context, commit: None, file: None, used: 2048 };
         save("transcript.json", items.clone());
-        let first = q.read().unwrap().details;
+        let first = q.read(None).unwrap().details;
         save("transcript.json", json!({"items":items}));
-        assert_eq!(q.read().unwrap().details, first);
+        assert_eq!(q.read(None).unwrap().details, first);
         assert_eq!(first["tokens"], 2048);
         assert_eq!(first["window"], 64000);
         assert_eq!(first["items"][0]["images"], 1);

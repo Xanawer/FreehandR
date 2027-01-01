@@ -68,7 +68,7 @@ impl Settings {
     }
 
     pub fn load() -> Settings {
-        Settings::from_map(&session::load_settings())
+        Settings::from_map(&session::load_settings_arc())
     }
 }
 
@@ -285,8 +285,16 @@ fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
+fn is_text_message_line(line: &[u8]) -> bool {
+    let has = |pat: &[u8]| line.windows(pat.len()).any(|w| w == pat);
+    has(b"\"kind\":\"user\"")
+        || has(b"\"kind\": \"user\"")
+        || has(b"\"kind\":\"assistant\"")
+        || has(b"\"kind\": \"assistant\"")
+}
+
 fn line_match(dir: &Path, needle: &str) -> Option<String> {
-    use crate::{export, util::s};
+    use crate::export;
     use std::io::{BufRead, BufReader};
     let f = std::fs::File::open(dir.join("log/journal.jsonl")).ok()?;
     let mut reader = BufReader::with_capacity(32 * 1024, f);
@@ -299,6 +307,9 @@ fn line_match(dir: &Path, needle: &str) -> Option<String> {
         match reader.read_line(&mut line_buf) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
+                if !is_text_message_line(line_buf.as_bytes()) {
+                    continue;
+                }
                 let matched = if ascii {
                     contains_ascii_icase(line_buf.as_bytes(), needle_bytes)
                 } else {
@@ -314,7 +325,7 @@ fn line_match(dir: &Path, needle: &str) -> Option<String> {
     if !any_hit {
         return None;
     }
-    export::active_messages(dir).iter().flat_map(|e| s(e, "text").lines()).map(str::trim).find_map(|line| {
+    export::active_text_messages(dir).iter().flat_map(|t| t.lines()).map(str::trim).find_map(|line| {
         if ascii && !contains_ascii_icase(line.as_bytes(), needle_bytes) {
             return None;
         }

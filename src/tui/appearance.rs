@@ -58,6 +58,9 @@ impl Monitor {
 }
 
 const BACKGROUND: &[u8] = b"\x1b]11;?\x1b\\";
+// Pair OSC 11 with a Primary Device Attributes (DA1) sentinel so terminals that ignore OSC 11 reply
+// to DA1 in ~1ms instead of stalling headless startup for the full 200ms timeout.
+const HEADLESS_BACKGROUND: &[u8] = b"\x1b]11;?\x1b\\\x1b[c";
 
 /// A non-interactive turn has no keyboard loop. Ask once before it starts, without subscribing to reports.
 pub(crate) fn headless() -> io::Result<()> {
@@ -82,7 +85,7 @@ pub(crate) fn headless() -> io::Result<()> {
     mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
     tcsetattr(io::stdin(), SetArg::TCSANOW, &mode)?;
     let mut out = io::stdout().lock();
-    out.write_all(BACKGROUND)?;
+    out.write_all(HEADLESS_BACKGROUND)?;
     out.flush()?;
     Reader::default().background(Duration::from_millis(200))
 }
@@ -115,6 +118,15 @@ pub fn key(wait: Option<Duration>) -> io::Result<Option<Key>> {
 
 pub(super) fn input_key(wait: Option<Duration>, shortcut: Option<super::ask::Shortcut>) -> io::Result<Option<Key>> {
     INPUT.with_borrow_mut(|reader| reader.key(wait, shortcut))
+}
+
+/// Drain an already-buffered key without blocking or issuing a `poll()` syscall.
+pub fn try_key() -> Option<Key> {
+    try_input_key(None)
+}
+
+pub(super) fn try_input_key(shortcut: Option<super::ask::Shortcut>) -> Option<Key> {
+    INPUT.with_borrow_mut(|reader| reader.try_key(shortcut))
 }
 
 #[cfg(test)]

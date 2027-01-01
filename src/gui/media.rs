@@ -39,9 +39,13 @@ fn paste(image: &ColorImage) -> Result<Attachment, String> {
     }
     let pixels: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
     let mut data = vec![];
-    image::codecs::png::PngEncoder::new(&mut data)
-        .write_image(&pixels, w as u32, h as u32, image::ExtendedColorType::Rgba8)
-        .map_err(|_| "Could not read the pasted image.")?;
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut data,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    )
+    .write_image(&pixels, w as u32, h as u32, image::ExtendedColorType::Rgba8)
+    .map_err(|_| "Could not read the pasted image.")?;
     Attachment::image("Clipboard.png", data)
 }
 
@@ -187,17 +191,27 @@ struct Cache {
 
 impl Cache {
     fn new(ctx: Context) -> Self {
-        let (sender, requests) = mpsc::sync_channel::<Job>(64);
-        let (images, done) = mpsc::sync_channel(16);
-        let _ = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
-            while let Ok(job) = requests.recv() {
-                let loaded = std::panic::catch_unwind(|| job.src.load()).unwrap_or(None);
-                if images.send((job.key, loaded)).is_err() {
-                    break;
-                }
-                ctx.request_repaint();
-            }
-        });
+        let (sender, requests) = mpsc::sync_channel::<Job>(128);
+        let (images, done) = mpsc::sync_channel(256);
+        let shared_rx = Arc::new(Mutex::new(requests));
+        let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
+        for idx in 0..workers {
+            let rx = Arc::clone(&shared_rx);
+            let tx = images.clone();
+            let ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("freehand-media-{idx}"))
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    while let Some(job) = rx.lock().ok().and_then(|g| g.recv().ok()) {
+                        let loaded = std::panic::catch_unwind(|| job.src.load()).unwrap_or(None);
+                        if tx.send((job.key, loaded)).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                });
+        }
         Self { sender, done, stored: Default::default(), loading: Default::default(), total_bytes: 0, clock: 0 }
     }
 

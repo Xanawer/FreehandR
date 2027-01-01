@@ -19,6 +19,8 @@ enum Source {
 struct Block {
     start: usize,
     user: bool,
+    expandable: bool,
+    ends_nl: bool,
     source: Source,
 }
 
@@ -43,7 +45,8 @@ struct Log {
     palette: &'static str,
     query: String,
     found: Option<Pos>,
-    search_cache: Option<(u64, String, Vec<Pos>)>,
+    search_cache: Option<(u64, String, Vec<Pos>, Vec<usize>)>,
+    plain_cache: Option<(u64, Vec<String>)>,
     view_cache: Option<(u64, usize, usize, Arc<Vec<String>>)>,
     selection: Option<Selection>,
     pressed: Option<(Instant, Pos)>,
@@ -73,19 +76,74 @@ impl Log {
         self.bump();
     }
 
-    fn push(&mut self, user: bool, source: Source) -> usize {
+    fn push(&mut self, user: bool, expandable: bool, source: Source) -> usize {
         let before = self.count();
         let index = self.blocks.len();
         let start = self.lines.len() - 1;
-        match &source {
-            Source::Fixed(text) => self.append(text),
-            Source::Layout(draw) => self.append(&draw(self.width, self.expanded)),
-        }
+        let ends_nl = match &source {
+            Source::Fixed(text) => {
+                let nl = text.is_empty() || text.ends_with('\n');
+                self.append(text);
+                nl
+            }
+            Source::Layout(draw) => {
+                let text = draw(self.width, self.expanded);
+                let nl = text.is_empty() || text.ends_with('\n');
+                self.append(&text);
+                nl
+            }
+        };
         if self.offset > 0 {
             self.offset += self.count() - before;
         }
-        self.blocks.push(Block { start, user, source });
+        self.blocks.push(Block { start, user, expandable, ends_nl, source });
         index
+    }
+
+    /// Re-render a single block and splice its lines without re-executing subsequent layout closures.
+    fn update_block(&mut self, index: usize) {
+        let Some(block) = self.blocks.get(index) else { return };
+        let start = block.start;
+        let was_nl = block.ends_nl;
+        // If an earlier block lacks a trailing newline, this block starts mid-line; rebuild from the earliest such one.
+        let mut from = index;
+        while from > 0 && !self.blocks[from - 1].ends_nl {
+            from -= 1;
+        }
+        if from < index {
+            self.redraw(from, self.blocks[from].start);
+            return;
+        }
+        let old_end = self.blocks.get(index + 1).map_or(self.lines.len().saturating_sub(1), |b| b.start);
+        let rendered = match &block.source {
+            Source::Fixed(text) => text.clone(),
+            Source::Layout(draw) => draw(self.width, self.expanded),
+        };
+        let now_nl = rendered.is_empty() || rendered.ends_with('\n');
+        if !was_nl || !now_nl {
+            self.redraw(index, start);
+            return;
+        }
+        let before = self.count();
+        let mut repl = vec![String::new()];
+        Self::append_lines(&mut repl, &rendered);
+        if repl.last().is_some_and(String::is_empty) {
+            repl.pop();
+        }
+        let new_len = repl.len();
+        let old_len = old_end.saturating_sub(start);
+        self.lines.splice(start..old_end, repl);
+        let delta = new_len as isize - old_len as isize;
+        if delta != 0 {
+            for b in &mut self.blocks[index + 1..] {
+                b.start = b.start.saturating_add_signed(delta);
+            }
+        }
+        self.blocks[index].ends_nl = now_nl;
+        self.bump();
+        if self.offset > 0 {
+            self.offset = (self.offset + self.count()).saturating_sub(before);
+        }
     }
 
     fn show(&mut self, line: usize, row: usize) {
@@ -104,13 +162,20 @@ impl Log {
         self.lines.push(String::new());
         for i in from..self.blocks.len() {
             self.blocks[i].start = self.lines.len() - 1;
-            match &self.blocks[i].source {
-                Source::Fixed(text) => Self::append_lines(&mut self.lines, text),
+            let ends_nl = match &self.blocks[i].source {
+                Source::Fixed(text) => {
+                    let nl = text.is_empty() || text.ends_with('\n');
+                    Self::append_lines(&mut self.lines, text);
+                    nl
+                }
                 Source::Layout(draw) => {
                     let text = draw(self.width, self.expanded);
+                    let nl = text.is_empty() || text.ends_with('\n');
                     Self::append_lines(&mut self.lines, &text);
+                    nl
                 }
-            }
+            };
+            self.blocks[i].ends_nl = ends_nl;
         }
         self.bump();
         if let Some((i, within)) = anchor.filter(|(i, _)| *i >= from) {
@@ -159,20 +224,25 @@ impl ScreenLog {
         }
         let mut log = self.lock();
         // A writer can split a line (even one UTF-8 character) across several writes.
-        if let Some(Block { source: Source::Fixed(raw), .. }) = log.blocks.last_mut() {
+        if let Some(Block { source: Source::Fixed(raw), ends_nl, .. }) = log.blocks.last_mut() {
             raw.push_str(text);
+            *ends_nl = raw.is_empty() || raw.ends_with('\n');
             let before = log.count();
             log.append(text);
             if log.offset > 0 {
                 log.offset += log.count() - before;
             }
         } else {
-            log.push(false, Source::Fixed(text.into()));
+            log.push(false, false, Source::Fixed(text.into()));
         }
     }
 
     pub(crate) fn print(&self, user: bool, draw: Layout) -> usize {
-        self.lock().push(user, Source::Layout(draw))
+        self.lock().push(user, false, Source::Layout(draw))
+    }
+
+    pub(crate) fn print_expandable(&self, user: bool, draw: Layout) -> usize {
+        self.lock().push(user, true, Source::Layout(draw))
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -204,10 +274,7 @@ impl ScreenLog {
     }
 
     pub(crate) fn update(&self, index: usize) {
-        let mut log = self.lock();
-        if let Some(start) = log.blocks.get(index).map(|b| b.start) {
-            log.redraw(index, start);
-        }
+        self.lock().update_block(index);
     }
 
     pub(crate) fn follow(&self, index: usize, path: Option<String>) {
@@ -229,7 +296,70 @@ impl ScreenLog {
         log.expanded = !log.expanded;
         log.offset = 0;
         log.selection = None;
-        log.redraw(0, 0);
+        let expandable_count = log.blocks.iter().filter(|b| b.expandable).count();
+        if expandable_count == 0 {
+            return log.expanded;
+        }
+        let n_blocks = log.blocks.len();
+        if log.blocks.iter().take(n_blocks.saturating_sub(1)).any(|b| !b.ends_nl) {
+            log.redraw(0, 0);
+            return log.expanded;
+        }
+        if expandable_count == 1 {
+            if let Some(idx) = log.blocks.iter().position(|b| b.expandable) {
+                log.update_block(idx);
+            }
+            return log.expanded;
+        }
+        // Single O(n) forward rebuild when multiple command blocks change, reusing unchanged blocks' rendered lines.
+        let old_starts: Vec<usize> = log.blocks.iter().map(|b| b.start).collect();
+        let cap = log.lines.len();
+        let mut old_lines = std::mem::replace(&mut log.lines, Vec::with_capacity(cap));
+        let old_total = old_lines.len();
+        let mut new_lines = vec![String::new()];
+        let width = log.width;
+        let expanded = log.expanded;
+        let mut fallback_from: Option<usize> = None;
+        for i in 0..n_blocks {
+            let old_start = old_starts[i];
+            let old_end = old_starts.get(i + 1).copied().unwrap_or(old_total.saturating_sub(1));
+            let next_start = new_lines.len() - 1;
+            log.blocks[i].start = next_start;
+            if !log.blocks[i].expandable {
+                // Previous expandable block may have omitted its trailing '\n'; fall back to redraw if so.
+                if !new_lines.last().is_some_and(String::is_empty) {
+                    fallback_from = Some(i);
+                    break;
+                }
+                if i + 1 == n_blocks && !log.blocks[i].ends_nl {
+                    // Preserve both complete lines and the unterminated final partial line.
+                    new_lines.pop();
+                    for line in &mut old_lines[old_start..old_total] {
+                        new_lines.push(std::mem::take(line));
+                    }
+                } else if old_end > old_start {
+                    let tail = new_lines.pop().unwrap_or_default();
+                    for line in &mut old_lines[old_start..old_end] {
+                        new_lines.push(std::mem::take(line));
+                    }
+                    new_lines.push(tail);
+                }
+            } else {
+                let text = match &log.blocks[i].source {
+                    Source::Fixed(text) => text.clone(),
+                    Source::Layout(draw) => draw(width, expanded),
+                };
+                log.blocks[i].ends_nl = text.is_empty() || text.ends_with('\n');
+                Log::append_lines(&mut new_lines, &text);
+            }
+        }
+        log.lines = new_lines;
+        if let Some(from) = fallback_from {
+            let start = log.blocks[from].start;
+            log.redraw(from, start);
+        } else {
+            log.bump();
+        }
         log.expanded
     }
 
@@ -255,9 +385,7 @@ impl ScreenLog {
             if size != output.size {
                 output.size = size;
                 let index = output.index;
-                if let Some(start) = log.blocks.get(index).map(|b| b.start) {
-                    log.redraw(index, start);
-                }
+                log.update_block(index);
             }
         }
     }
@@ -546,15 +674,48 @@ impl ScreenLog {
             log.search_cache = None;
             return (0, 0);
         }
-        let cache_hit = log.search_cache.as_ref().is_some_and(|(v, q, _)| *v == log.version && *q == lower);
+        let cache_hit = log.search_cache.as_ref().is_some_and(|(v, q, _, _)| *v == log.version && *q == lower);
         if !cache_hit {
-            let mut all = Vec::new();
-            for (n, line) in log.lines.iter().enumerate() {
-                let vis = shown_cow(line);
-                let plain = clean_cow(&vis);
-                all.extend(hits(&plain, &lower).into_iter().map(|(a, _)| (n, a)));
+            let ver = log.version;
+            if log.plain_cache.as_ref().is_none_or(|(v, _)| *v != ver) {
+                let plain: Vec<String> = log
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        let vis = shown_cow(line);
+                        clean_cow(&vis).into_owned()
+                    })
+                    .collect();
+                log.plain_cache = Some((ver, plain));
             }
-            log.search_cache = Some((log.version, lower, all));
+            let prev_lines = log
+                .search_cache
+                .as_ref()
+                .filter(|(v, q, _, _)| *v == ver && !q.is_empty() && lower.starts_with(q.as_str()))
+                .map(|(_, _, _, lines)| lines.clone());
+            let plain = &log.plain_cache.as_ref().unwrap().1;
+            let mut all = Vec::new();
+            let mut matched_lines = Vec::new();
+            if let Some(candidates) = prev_lines {
+                for n in candidates {
+                    if let Some(text) = plain.get(n) {
+                        let found = hits(text, &lower);
+                        if !found.is_empty() {
+                            matched_lines.push(n);
+                            all.extend(found.into_iter().map(|(a, _)| (n, a)));
+                        }
+                    }
+                }
+            } else {
+                for (n, text) in plain.iter().enumerate() {
+                    let found = hits(text, &lower);
+                    if !found.is_empty() {
+                        matched_lines.push(n);
+                        all.extend(found.into_iter().map(|(a, _)| (n, a)));
+                    }
+                }
+            }
+            log.search_cache = Some((ver, lower, all, matched_lines));
         }
         let all = &log.search_cache.as_ref().unwrap().2;
         if all.is_empty() {
@@ -615,17 +776,24 @@ impl ScreenLog {
         if log.selection.is_none() {
             return;
         }
-        log.view_cache = None;
         let last = log.height.saturating_sub(1);
+        let old_offset = log.offset;
         if row == 0 && log.top > 0 {
             log.offset += 1;
         } else if row >= last {
             log.offset = log.offset.saturating_sub(1);
         }
         let to = (log.top + row.min(last), col);
+        let mut changed = log.offset != old_offset;
         if let Some(sel) = &mut log.selection {
-            sel.to = to;
-            sel.word = false;
+            if sel.to != to || sel.word {
+                sel.to = to;
+                sel.word = false;
+                changed = true;
+            }
+        }
+        if changed {
+            log.view_cache = None;
         }
     }
 
@@ -827,5 +995,57 @@ mod navigation {
         assert_eq!(log.release(), "~/folder/abc.rs:22");
         log.press(0, 99, now);
         assert_eq!(log.release(), "");
+    }
+
+    #[test]
+    fn toggle_commands_rebuilds_many_interleaved_blocks_identically_to_full_redraw() {
+        let log = ScreenLog::default();
+        for i in 0..40 {
+            log.print(false, Box::new(move |_, _| format!("prose block {i}\nsecond line {i}\n")));
+            log.print_expandable(
+                false,
+                Box::new(
+                    move |_, expanded| {
+                        if expanded {
+                            format!("cmd {i}\n  out-a\n  out-b\n  out-c\n")
+                        } else {
+                            format!("cmd {i}\n")
+                        }
+                    },
+                ),
+            );
+        }
+        assert!(log.toggle_commands());
+        let toggled_expanded = log.lines();
+        log.lock().redraw(0, 0);
+        assert_eq!(toggled_expanded, log.lines());
+        assert!(!log.toggle_commands());
+        let toggled_folded = log.lines();
+        log.lock().redraw(0, 0);
+        assert_eq!(toggled_folded, log.lines());
+
+        // Non-expandable block containing both complete lines and an unterminated final partial line.
+        let partial = ScreenLog::default();
+        partial.print_expandable(false, Box::new(|_, e| if e { "c1\nd1\n".into() } else { "c1\n".into() }));
+        partial.print_expandable(false, Box::new(|_, e| if e { "c2\nd2\n".into() } else { "c2\n".into() }));
+        partial.write("complete line\nunterminated tail");
+        assert!(partial.toggle_commands());
+        let got_exp = partial.lines();
+        partial.lock().redraw(0, 0);
+        assert_eq!(got_exp, partial.lines());
+        assert!(got_exp.last().is_some_and(|l| l == "unterminated tail"));
+
+        // Single expandable block preceded by an unterminated write must keep the prefix on toggle and update.
+        let prefixed = ScreenLog::default();
+        prefixed.write("prefix ");
+        let idx = prefixed
+            .print_expandable(false, Box::new(|_, e| if e { "long1\nlong2\n".into() } else { "short\n".into() }));
+        assert_eq!(prefixed.lines(), vec!["prefix short", ""]);
+        assert!(prefixed.toggle_commands());
+        assert_eq!(prefixed.lines(), vec!["prefix long1", "long2", ""]);
+        assert!(!prefixed.toggle_commands());
+        assert_eq!(prefixed.lines(), vec!["prefix short", ""]);
+        prefixed.update(idx);
+        assert_eq!(prefixed.lines(), vec!["prefix short", ""]);
     }
 }

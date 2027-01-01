@@ -15,11 +15,44 @@ pub(super) struct Group {
     calls: Arc<Mutex<Vec<Call>>>,
 }
 
+struct Finished {
+    stopped: bool,
+    ok: bool,
+    status: String,
+    total_lines: usize,
+    expanded_head: Vec<String>,
+    folded_tail: Vec<String>,
+}
+
+impl Finished {
+    fn from_result(result: &str) -> Self {
+        let stopped = result == STOPPED;
+        let (body, ok, status) = parts(result);
+        let mut expanded_head = Vec::new();
+        let mut ring = std::collections::VecDeque::with_capacity(8);
+        let mut total_lines = 0usize;
+        for line in crate::util::splitlines(body.trim_end_matches('\n')) {
+            if total_lines < 500 {
+                expanded_head.push(clean(line));
+            }
+            if !ok && !stopped {
+                if ring.len() == 8 {
+                    ring.pop_front();
+                }
+                ring.push_back(line);
+            }
+            total_lines += 1;
+        }
+        let folded_tail = ring.into_iter().map(clean).collect();
+        Self { stopped, ok, status, total_lines, expanded_head, folded_tail }
+    }
+}
+
 struct Call {
     command: String,
     kind: usize,
     timeout: Option<f64>,
-    result: Option<String>,
+    finished: Option<Finished>,
     output: Option<String>,
 }
 
@@ -31,7 +64,7 @@ impl Group {
         self.calls.lock().unwrap().push(Call {
             command,
             kind: call_kind,
-            result: None,
+            finished: None,
             timeout,
             output: output.clone(),
         });
@@ -49,7 +82,14 @@ impl Group {
         let command = clean(args["command"].as_str().unwrap_or(""));
         let call_kind = kind(&command);
         let timeout = args["timeout_s"].as_f64().or_else(|| args["timeout_s"].as_str()?.parse().ok());
-        self.calls.lock().unwrap().push(Call { command, kind: call_kind, result: Some(result), timeout, output: None });
+        let finished = Finished::from_result(&result);
+        self.calls.lock().unwrap().push(Call {
+            command,
+            kind: call_kind,
+            finished: Some(finished),
+            timeout,
+            output: None,
+        });
     }
 
     pub fn attach(&mut self, log: &ScreenLog) {
@@ -57,7 +97,7 @@ impl Group {
             return;
         }
         let calls = self.calls.clone();
-        self.index = Some(log.print(
+        self.index = Some(log.print_expandable(
             false,
             Box::new(move |width, expanded| {
                 let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
@@ -67,7 +107,7 @@ impl Group {
     }
 
     pub fn running(&self) -> bool {
-        self.calls.lock().unwrap().last().is_some_and(|c| c.result.is_none())
+        self.calls.lock().unwrap().last().is_some_and(|c| c.finished.is_none())
     }
 
     /// A pipe cannot revise earlier output, so print the completed group once, without screen marks.
@@ -80,10 +120,11 @@ impl Group {
     }
 
     pub fn end(&self, log: Option<&ScreenLog>, result: Option<&str>) {
+        let finished = Finished::from_result(result.unwrap_or(STOPPED));
         {
             let mut calls = self.calls.lock().unwrap();
-            let Some(c) = calls.iter_mut().find(|c| c.result.is_none()) else { return };
-            c.result = Some(result.unwrap_or(STOPPED).into());
+            let Some(c) = calls.iter_mut().find(|c| c.finished.is_none()) else { return };
+            c.finished = Some(finished);
             c.output = None;
         }
         if let (Some(log), Some(index)) = (log, self.index) {
@@ -210,22 +251,39 @@ fn lines(out: &mut Vec<Line>, lead: &str, text: Line, width: usize) {
 }
 
 fn detail(out: &mut Vec<Line>, c: &Call, width: usize) {
-    let running;
-    let (body, status, style) = if let Some(result) = &c.result {
-        let (body, ok, status) = parts(result);
-        (body, status, if ok { "dim" } else { "err" })
-    } else {
-        // The file holds the command first. Limit the read as well as the number of displayed lines.
-        use std::io::Read;
-        let mut bytes = vec![];
-        if let Some(file) = c.output.as_ref().and_then(|path| std::fs::File::open(path).ok()) {
-            let _ = file.take(2_000_000).read_to_end(&mut bytes);
+    if let Some(fin) = &c.finished {
+        let style = if fin.ok { "dim" } else { "err" };
+        out.push(header(c, width, BRANCH, &fin.status, style));
+        for part in c.command.trim().lines().skip(1) {
+            let text = rich::expand_tabs_str(part, 4);
+            out.push(vec![
+                seg(" │  \u{2064}", "rule"),
+                seg(fit(&format!("  {text}"), width.saturating_sub(5).max(20)), ""),
+            ]);
         }
-        running = String::from_utf8_lossy(&bytes).into_owned();
-        let text = running.strip_prefix("$ ").and_then(|s| s.split_once('\n')).map_or(&*running, |p| p.1);
-        (text, "running".into(), "accent")
-    };
-    out.push(header(c, width, BRANCH, &status, style));
+        let max_w = width.saturating_sub(7).max(20);
+        if fin.expanded_head.is_empty() {
+            out.push(vec![seg(" │    \u{2064}", "rule"), seg(fit("(no output)", max_w), "dim")]);
+        } else {
+            for text in &fin.expanded_head {
+                out.push(vec![seg(" │    \u{2064}", "rule"), seg(fit(text, max_w), "dim")]);
+            }
+            if fin.total_lines > 500 {
+                let more = format!("… +{} lines", fin.total_lines - 500);
+                out.push(vec![seg(" │    \u{2064}", "rule"), seg(fit(&more, max_w), "dim")]);
+            }
+        }
+        return;
+    }
+    // The file holds the command first. Limit the read as well as the number of displayed lines.
+    use std::io::Read;
+    let mut bytes = vec![];
+    if let Some(file) = c.output.as_ref().and_then(|path| std::fs::File::open(path).ok()) {
+        let _ = file.take(2_000_000).read_to_end(&mut bytes);
+    }
+    let running = String::from_utf8_lossy(&bytes).into_owned();
+    let body = running.strip_prefix("$ ").and_then(|s| s.split_once('\n')).map_or(&*running, |p| p.1);
+    out.push(header(c, width, BRANCH, "running", "accent"));
     for part in c.command.trim().lines().skip(1) {
         let text = rich::expand_tabs_str(part, 4);
         out.push(vec![
@@ -233,7 +291,7 @@ fn detail(out: &mut Vec<Line>, c: &Call, width: usize) {
             seg(fit(&format!("  {text}"), width.saturating_sub(5).max(20)), ""),
         ]);
     }
-    if c.result.is_none() && body.trim().is_empty() {
+    if body.trim().is_empty() {
         return;
     }
     let mut rows = Vec::new();
@@ -268,39 +326,29 @@ fn render(calls: &[Call], width: usize, expanded: bool) -> Vec<Line> {
     let failed: Vec<_> = calls
         .iter()
         .filter_map(|c| {
-            let result = c.result.as_deref().filter(|&s| s != STOPPED)?;
-            let (body, ok, status) = parts(result);
-            (!ok).then_some((c, body, status))
+            let fin = c.finished.as_ref().filter(|f| !f.stopped && !f.ok)?;
+            Some((c, fin))
         })
         .collect();
-    let mut line = summary(calls, calls.last().is_some_and(|c| c.result.is_none()));
+    let mut line = summary(calls, calls.last().is_some_and(|c| c.finished.is_none()));
     if !failed.is_empty() {
         line.push(seg(format!(" · {} failed", failed.len()), "err"));
     }
-    if calls.iter().any(|c| c.result.as_deref() == Some(STOPPED)) {
+    if calls.iter().any(|c| c.finished.as_ref().is_some_and(|f| f.stopped)) {
         line.push(seg(" · stopped", "dim"));
     }
     lines(&mut out, BRANCH, line, width);
-    for &(c, body, ref status) in failed.iter().take(3) {
-        out.push(header(c, width, INDENT, status, "err"));
-        let mut ring = std::collections::VecDeque::with_capacity(8);
-        let mut total = 0usize;
-        for line in crate::util::splitlines(body.trim_end_matches('\n')) {
-            if ring.len() == 8 {
-                ring.pop_front();
-            }
-            ring.push_back(line);
-            total += 1;
-        }
-        let mut tail = Vec::with_capacity(8);
-        if total > 8 {
+    let max_w = width.saturating_sub(9).max(20);
+    for &(c, fin) in failed.iter().take(3) {
+        out.push(header(c, width, INDENT, &fin.status, "err"));
+        let skip = usize::from(fin.total_lines > 8);
+        if fin.total_lines > 8 {
             let hint = if width >= 56 { " (ctrl+o for all of it)" } else { " (ctrl+o)" };
-            tail.push(format!("… +{} earlier lines{hint}", total - 7));
-            ring.pop_front();
+            let note = format!("… +{} earlier lines{hint}", fin.total_lines - 7);
+            out.push(vec![seg(" │      \u{2064}", "rule"), seg(fit(&note, max_w), "dim")]);
         }
-        tail.extend(ring.into_iter().map(clean));
-        for text in tail {
-            out.push(vec![seg(" │      \u{2064}", "rule"), seg(fit(&text, width.saturating_sub(9).max(20)), "dim")]);
+        for text in fin.folded_tail.iter().skip(skip) {
+            out.push(vec![seg(" │      \u{2064}", "rule"), seg(fit(text, max_w), "dim")]);
         }
     }
     if failed.len() > 3 {
@@ -337,7 +385,7 @@ mod tests {
             command: cmd.into(),
             kind: kind(cmd),
             timeout: None,
-            result: None,
+            finished: None,
             output: None,
         });
         assert_eq!(
@@ -363,13 +411,13 @@ mod tests {
                     kind: call_kind,
                     timeout: None,
                     output: None,
-                    result: Some(if n == 0 {
-                        out.clone()
+                    finished: Some(Finished::from_result(if n == 0 {
+                        &out
                     } else if n < 4 {
-                        "\n[exit 2, 3.0s]".into()
+                        "\n[exit 2, 3.0s]"
                     } else {
-                        "fine\n[exit 0, 0.1s]".into()
-                    }),
+                        "fine\n[exit 0, 0.1s]"
+                    })),
                 }
             })
             .collect::<Vec<_>>();

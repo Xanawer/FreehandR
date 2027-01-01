@@ -83,9 +83,9 @@ impl Request {
         let conn = seen.get("connection").map(String::as_str).unwrap_or("");
         let has_token = |want: &str| conn.split(',').any(|t| t.trim().eq_ignore_ascii_case(want));
         let mut keep_alive = match request.version {
-            // Keep HTTP/1.1 GET persistent by default and honor explicit keep-alive on POST, while closing
-            // bare HTTP/1.1 POSTs so one-shot clients reading until EOF finish promptly.
-            Some(1) => !has_token("close") && (!post || has_token("keep-alive")),
+            // Keep GETs persistent by default and honor explicit `Connection: keep-alive` on POSTs;
+            // raw HTTP/1.1 POST clients that omit Connection and read until EOF still receive close.
+            Some(1) => (!post && !has_token("close")) || (post && has_token("keep-alive")),
             Some(0) => has_token("keep-alive"),
             _ => false,
         };
@@ -222,4 +222,51 @@ fn write_both(out: &mut &TcpStream, mut a: &[u8], mut b: &[u8]) -> io::Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn read_raw(raw: &str) -> Request {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let raw = raw.to_owned();
+        let t = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(raw.as_bytes()).unwrap();
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let req = Request::read(&mut reader).unwrap().unwrap();
+        t.join().unwrap();
+        req
+    }
+
+    #[test]
+    fn http11_post_honors_explicit_keep_alive_and_closes_otherwise() {
+        let req = read_raw(concat!(
+            "POST /api/workbench/state HTTP/1.1\r\n",
+            "Host: 127.0.0.1\r\n",
+            "Connection: keep-alive\r\n",
+            "Content-Length: 2\r\n\r\n{}",
+        ));
+        assert!(req.post);
+        assert!(req.keep_alive);
+        let implicit = read_raw(concat!(
+            "POST /api/workbench/state HTTP/1.1\r\n",
+            "Host: 127.0.0.1\r\n",
+            "Content-Length: 2\r\n\r\n{}",
+        ));
+        assert!(!implicit.keep_alive);
+        let closed = read_raw(concat!(
+            "POST /api/workbench/state HTTP/1.1\r\n",
+            "Host: 127.0.0.1\r\n",
+            "Connection: close\r\n",
+            "Content-Length: 2\r\n\r\n{}",
+        ));
+        assert!(!closed.keep_alive);
+    }
 }

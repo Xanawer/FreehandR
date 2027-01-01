@@ -23,6 +23,9 @@ impl Input {
 
     pub(super) fn clear_draft(&mut self, now: Instant) {
         let text = std::mem::take(&mut self.text);
+        if !text.is_empty() {
+            self.text_rev = self.text_rev.wrapping_add(1);
+        }
         self.remember(&text, now);
         self.put("");
         self.flash("Cleared · ↑ brings it back", Duration::from_secs(2), now);

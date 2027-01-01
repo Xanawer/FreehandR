@@ -1272,7 +1272,12 @@ function foldRun(nodes, took, live = false) {
   // Failed checks are steps along the way: keep the aggregate quiet until the turn is over.
   if (failed && !live) head.append(el("span", "n", `${failed} failed`));
   if (stopped) head.append(el("span", "n", `${stopped} stopped`));
-  if (live) head.append(el("span", "took", view.turnStart ? duration((Date.now() - view.turnStart) / 1000) : ""));
+  if (live) {
+    const tookNode = el("span", "took", view.turnStart ? duration((Date.now() - view.turnStart) / 1000) : "");
+    head.append(tookNode);
+    view.liveTitle = label;
+    view.liveTook = tookNode;
+  }
   return box;
 }
 
@@ -1443,7 +1448,7 @@ function settle(change) {
 // *end*: when the turn's last event happened.
 function foldTurn(end = view.clock) {
   const root = view.replayRoot || log;
-  const stick = nearBottom();
+  const stick = !view.replaying && nearBottom();
   let anchor, top;
   const finished = end;
   let nodes = [];
@@ -1478,8 +1483,10 @@ function foldTurn(end = view.clock) {
       answer.querySelector(":scope > .foot").before(changed);
     }
   }
-  if (stick) toBottom();                              // else what the person is reading stays where it is
-  else if (anchor && anchor.parentNode === root) log.scrollTop += anchor.getBoundingClientRect().top - top;
+  if (!view.replaying) {
+    if (stick) toBottom();                            // else what the person is reading stays where it is
+    else if (anchor && anchor.parentNode === root) log.scrollTop += anchor.getBoundingClientRect().top - top;
+  }
 }
 
 let tickTimer = 0;
@@ -1497,17 +1504,24 @@ function setWorking(on) {
 }
 
 function tick() {
-  const titles = log.querySelectorAll(".turn.live > summary > .shimmer");
-  const title = titles[titles.length - 1];
-  if (title && (title.dataset.label !== liveLabel() ||
-      title.classList.contains("model-status") !== liveIsModelText())) {
-    title.dataset.label = liveLabel();
-    title.classList.toggle("model-status", liveIsModelText());
-    title.textContent = liveLabel();
-    title.parentNode.title = liveIsModelText() ? liveLabel() : "";
+  let title = view.liveTitle;
+  if (!title || !title.isConnected || !title.closest(".turn.live")) {
+    const titles = log.querySelectorAll(".turn.live > summary > .shimmer");
+    title = view.liveTitle = titles[titles.length - 1] || null;
   }
-  const boxes = log.querySelectorAll(".turn.live > summary > .took");
-  const took = boxes[boxes.length - 1];
+  const label = liveLabel();
+  const modelText = liveIsModelText();
+  if (title && (title.dataset.label !== label || title.classList.contains("model-status") !== modelText)) {
+    title.dataset.label = label;
+    title.classList.toggle("model-status", modelText);
+    title.textContent = label;
+    title.parentNode.title = modelText ? label : "";
+  }
+  let took = view.liveTook;
+  if (!took || !took.isConnected || !took.closest(".turn.live")) {
+    const boxes = log.querySelectorAll(".turn.live > summary > .took");
+    took = view.liveTook = boxes[boxes.length - 1] || null;
+  }
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
   // a question is not running: it waits, however long the person takes
   if (view.tool && !view.tool.asked) {
@@ -2188,7 +2202,7 @@ function showEvent(ev) {
       if (view.state && !view.state.title && !$("title").isContentEditable) {
         $("title").textContent = clipTitle(ev.text);
       }
-      toBottom();
+      if (!view.replaying) toBottom();
       break;
     case "returned": {
       if (view.replaying) break;
@@ -2233,7 +2247,7 @@ function showEvent(ev) {
         : "Not shared with the model"));
       view.group.classList.add("mine");               // the person's own command: no summary line over it
       endGroup();
-      toBottom();
+      if (!view.replaying) toBottom();
       break;
     }
     case "turn_resume":
@@ -2672,6 +2686,7 @@ function drawHistory(history, busy = false, older = null, previews = [], arrivin
   clearTimeout(view.retrySettle);
   view.waiting = [];
   syncOutbox();
+  view.liveTitle = view.liveTook = null;
   setWorking(false);
   const fragment = document.createDocumentFragment();
   replay(history, busy, fragment);
@@ -2713,7 +2728,7 @@ function patchMarkdownFragment(content, oldCodes, oldScrolls, oldImages) {
     const code = previous.querySelector("pre > code"), next = block.querySelector("pre > code");
     const nextHtml = next.innerHTML;
     if (previous._codeHtml !== nextHtml) {
-      code.innerHTML = nextHtml;
+      code.replaceChildren(...next.childNodes);
       previous._codeHtml = nextHtml;
     }
     const nextLang = block.querySelector(".code-bar > span").textContent;
@@ -2769,18 +2784,60 @@ function renderMarkdown(node, text) {
   const changed = node.querySelector(":scope > .note.changed");   // folded in by foldTurn while it still flowed
   const tailEnd = changed || foot || null;
   const incremental = Boolean(frozenPrefix) && src.startsWith(frozenPrefix);
-  const split = typeof splitStableMarkdown === "function" ? splitStableMarkdown(src) : 0;
-
   if (!incremental && frozenCount) {
     node._frozenPrefix = "";
     node._frozenCount = 0;
+    node._frozenLastNode = null;
   }
   const activeFrozenLen = incremental ? frozenPrefix.length : 0;
   let activeFrozenCount = incremental ? frozenCount : 0;
-  let cursor = copyButton ? copyButton.nextSibling : node.firstChild;
-  for (let k = 0; k < activeFrozenCount && cursor && cursor !== tailEnd; k++) cursor = cursor.nextSibling;
+  const split = typeof splitStableMarkdown === "function" ? splitStableMarkdown(src, activeFrozenLen) : 0;
+
+  let cursor = null;
+  if (activeFrozenCount && node._frozenLastNode && node._frozenLastNode.parentNode === node) {
+    cursor = node._frozenLastNode.nextSibling;
+  } else {
+    cursor = copyButton ? copyButton.nextSibling : node.firstChild;
+    for (let k = 0; k < activeFrozenCount && cursor && cursor !== tailEnd; k++) cursor = cursor.nextSibling;
+  }
   const tailNodes = [];
   for (let n = cursor; n && n !== tailEnd; n = n.nextSibling) tailNodes.push(n);
+
+  // Fast path: streaming inside a single unclosed fenced code block at the tail avoids tearing down `.code`.
+  if (split <= activeFrozenLen && tailNodes.length === 1 && tailNodes[0].classList?.contains("code")) {
+    const tailSrc = src.slice(activeFrozenLen);
+    const nl = tailSrc.indexOf("\n");
+    if (nl > 0) {
+      const firstLine = tailSrc.charCodeAt(nl - 1) === 13 ? tailSrc.slice(0, nl - 1) : tailSrc.slice(0, nl);
+      const openFence = /^\s*(```+|~~~+)\s*([\w+#.-]*)$/.exec(firstLine);
+      if (openFence) {
+        const fence = openFence[1], lang = openFence[2], body = tailSrc.slice(nl + 1).replace(/\r\n?/g, "\n");
+        let closed = false;
+        for (let p = 0; p < body.length;) {
+          const e = body.indexOf("\n", p);
+          const line = e < 0 ? body.slice(p) : body.slice(p, e);
+          if (line.trim().startsWith(fence)) { closed = true; break; }
+          if (e < 0) break;
+          p = e + 1;
+        }
+        if (!closed) {
+          const block = tailNodes[0];
+          const code = block.querySelector("code");
+          const nextHtml = highlight(body, lang);
+          if (code && block._codeHtml !== nextHtml) {
+            code.innerHTML = nextHtml;
+            block._codeHtml = nextHtml;
+          }
+          if (block._lang !== lang) {
+            const label = block.querySelector(".code-bar > span");
+            if (label) label.textContent = lang;
+            block._lang = lang;
+          }
+          return;
+        }
+      }
+    }
+  }
 
   const focus = node.contains(document.activeElement) ? document.activeElement : null;
   const { oldCodes, oldScrolls, oldImages } = collectMarkdownState(tailNodes);
@@ -2800,11 +2857,14 @@ function renderMarkdown(node, text) {
   };
 
   let newFrozenFrag = null;
+  let newFrozenLast = node._frozenLastNode || null;
   if (split > activeFrozenLen) {
     newFrozenFrag = parseFrag(src.slice(activeFrozenLen, split));
     activeFrozenCount += newFrozenFrag.childNodes.length;
+    if (newFrozenFrag.lastChild) newFrozenLast = newFrozenFrag.lastChild;
     node._frozenPrefix = src.slice(0, split);
     node._frozenCount = activeFrozenCount;
+    node._frozenLastNode = newFrozenLast;
   }
   const tailText = src.slice(split > activeFrozenLen ? split : activeFrozenLen);
   const tailFrag = tailText ? parseFrag(tailText) : null;
@@ -3247,7 +3307,10 @@ function commandPalette() {
           request = new AbortController();
           const found = await api(withCwd(`/api/search?q=${encodeURIComponent(q)}`), undefined, request.signal);
           if (mine === generation && box.open && search.isConnected) draw(found);
-        } catch (err) { if (mine === generation && search.isConnected) status.textContent = err.message; }
+        } catch (err) {
+          if (err?.name === "AbortError") return;
+          if (mine === generation && search.isConnected) status.textContent = err.message;
+        }
       }, 160);
     });
     search.addEventListener("keydown", (event) => {
@@ -4543,7 +4606,7 @@ function drawSessionLists() {
   if ((view.overview?.projects_total ?? projects.length) > shown.length) list.append(viewAll("projects"));
   drawActivity();
   drawTitle();
-  markStuck();
+  scheduleMarkStuck();
 }
 
 // The sidebar's three headings stay in sight: one whose list is above the fold stacks at the top, one whose list is
@@ -6908,11 +6971,12 @@ const refreshChanged = guard(async () => {
   clearTimeout(changedTimer);
   if (!view.session) { setChanges(null); return; }
   const load = sessionLoad, request = ++changesRequest, drawer = drawerRequest;
-  const data = await api(at("changes")).catch(() => null);
+  const drawerOpen = view.drawer === "changes" && !view.drawerCommit;
+  const data = await api(at("changes") + (drawerOpen ? "" : "?summary=1")).catch(() => null);
   if (load !== sessionLoad || request !== changesRequest) return;
   setChanges({ files: data?.files || [], label: data?.label });
   if (data && drawer === drawerRequest && view.drawer === "changes" && !view.drawerCommit) {
-    showChanges(null, null, true, data);
+    showChanges(null, null, true, drawerOpen && data.patch !== undefined ? data : null);
   }
 });
 let changedTimer = 0;
@@ -7053,8 +7117,13 @@ function drawChanges(preserve = true) {
     button.addEventListener("click", () => {
       diffPreferences[key] = !diffPreferences[key];
       keep(key === "split" ? "freehand.diffSplit" : "freehand.diffWrap", diffPreferences[key]);
+      if (key === "wrap") {
+        pane.querySelector(".diff")?.classList.toggle("wrap", diffPreferences.wrap);
+        button.setAttribute("aria-pressed", String(diffPreferences.wrap));
+        return;
+      }
       drawChanges();
-      $("drawer-tools").querySelectorAll("button")[key === "split" ? 0 : 1]?.focus({ preventScroll: true });
+      $("drawer-tools").querySelectorAll("button")[0]?.focus({ preventScroll: true });
     });
     if (data.files.length) tools.push(button);
   }
@@ -8219,7 +8288,7 @@ find.addEventListener("input", () => {
       if (view.filter.trim().toLowerCase() !== q) return;      // typed on meanwhile
       view.found = { q, hits, projects: projects || [] };
       drawSessions();
-    } catch { /* the names already shown stay */ }
+    } catch { /* aborted or the names already shown stay */ }
   }, 250);
 });
 find.addEventListener("keydown", (event) => {

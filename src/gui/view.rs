@@ -60,17 +60,66 @@ struct ConvLayout {
 }
 
 struct StreamingMd {
-    prefix_len: usize,
-    prefix_hash: u64,
-    prefix_blocks: Vec<md::Block>,
-    full_key: u64,
-    full_blocks: Arc<Vec<md::Block>>,
+    stream_id: Id,
+    prefix_text: String,
+    prefix_blocks: Vec<Arc<md::Block>>,
+    full_text: String,
+    full_blocks: Arc<Vec<Arc<md::Block>>>,
+}
+
+/// Strip leading CommonMark container markers (blockquotes and list markers) and indentation.
+fn strip_container_markers(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start_matches([' ', '\t']);
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            s = rest;
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        if matches!(bytes.first(), Some(b'-' | b'*' | b'+')) && bytes.get(1).is_some_and(|&b| b == b' ' || b == b'\t') {
+            s = &trimmed[2..];
+            continue;
+        }
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits)
+            && bytes.get(digits).is_some_and(|&b| b == b'.' || b == b')')
+            && bytes.get(digits + 1).is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            s = &trimmed[digits + 2..];
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn is_link_ref_def(line: &str) -> bool {
+    let inner = strip_container_markers(line);
+    let bytes = inner.as_bytes();
+    let starts_bracket = bytes.first() == Some(&b'[');
+    let mut i = usize::from(starts_bracket);
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            return false;
+        }
+        if bytes[i] == b']' {
+            if bytes[i + 1] == b':' {
+                return !starts_bracket || i > 1;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Find the end of the last top-level block boundary (`\n\n`) outside any open code fence so streaming
 /// only re-parses the active tail block instead of the entire reply on every chunk.
 fn stable_markdown_prefix(text: &str) -> usize {
-    if text.len() < 1024 || text.contains("]:") {
+    if text.len() < 256 {
         return 0;
     }
     let bytes = text.as_bytes();
@@ -91,10 +140,14 @@ fn stable_markdown_prefix(text: &str) -> usize {
             }
             prev_blank = false;
         } else {
+            if is_link_ref_def(line) {
+                // Link reference definitions (including inside quotes/lists) can resolve earlier or later links.
+                return 0;
+            }
             let blank = trimmed.is_empty();
             if prev_blank && !blank && indent == 0 {
                 let first = trimmed.as_bytes()[0];
-                // Lists, tables, blockquotes, and setext underlines can couple with neighboring blocks.
+                // Setext underlines and continuation blocks can couple with the immediately preceding block.
                 let safe_start = !matches!(first, b'|' | b'>' | b'-' | b'*' | b'+' | b'=' | b'0'..=b'9');
                 if safe_start {
                     best = offset;
@@ -127,10 +180,41 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+/// Check whether *text* contains a reference-link definition (top-level or inside a container) outside fences.
+fn has_link_ref_def(text: &str) -> bool {
+    let mut fence: Option<(u8, usize)> = None;
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if let Some((ch, min_len)) = fence {
+            if indent <= 3 {
+                let run = trimmed.bytes().take_while(|&b| b == ch).count();
+                if run >= min_len && trimmed[run..].bytes().all(|b| b == b' ' || b == b'\t') {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if is_link_ref_def(line) {
+            return true;
+        }
+        if indent <= 3 {
+            if let Some(first @ (b'`' | b'~')) = trimmed.as_bytes().first().copied() {
+                let run = trimmed.bytes().take_while(|&b| b == first).count();
+                if run >= 3 && (first == b'~' || !trimmed.as_bytes()[run..].contains(&b'`')) {
+                    fence = Some((first, run));
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Parsed replies, streaming buffer, and per-entry heights for virtualized scrolling.
 #[derive(Default)]
 pub struct MdCache {
-    blocks: HashMap<u64, Arc<Vec<md::Block>>>,
+    blocks: HashMap<u64, Arc<Vec<Arc<md::Block>>>>,
     streaming: Option<StreamingMd>,
     layouts: HashMap<String, ConvLayout>,
 }
@@ -140,63 +224,67 @@ impl MdCache {
         Self::default()
     }
 
-    fn parsed(&mut self, text: &str, live: bool) -> Arc<Vec<md::Block>> {
-        let key = hash_str(text);
+    fn parsed(&mut self, stream_id: Id, text: &str, live: bool) -> Arc<Vec<Arc<md::Block>>> {
         if live {
             if let Some(ref mut s) = self.streaming {
-                if s.full_key == key {
-                    return s.full_blocks.clone();
-                }
-                if s.prefix_len > 0
-                    && s.prefix_len < text.len()
-                    && text.is_char_boundary(s.prefix_len)
-                    && hash_str(&text[..s.prefix_len]) == s.prefix_hash
-                {
-                    let rest = &text[s.prefix_len..];
-                    let extra = stable_markdown_prefix(rest);
-                    let tail = if extra > 0 {
-                        s.prefix_blocks.extend(md::parse(&rest[..extra]));
-                        s.prefix_len += extra;
-                        s.prefix_hash = hash_str(&text[..s.prefix_len]);
-                        &text[s.prefix_len..]
-                    } else {
-                        rest
-                    };
-                    let mut all = Vec::with_capacity(s.prefix_blocks.len() + 4);
-                    all.extend(s.prefix_blocks.iter().cloned());
-                    all.extend(md::parse(tail));
-                    let blocks = Arc::new(all);
-                    s.full_key = key;
-                    s.full_blocks = blocks.clone();
-                    return blocks;
+                if s.stream_id == stream_id {
+                    if s.full_text == text {
+                        return s.full_blocks.clone();
+                    }
+                    let prefix_len = s.prefix_text.len();
+                    if prefix_len > 0
+                        && text.len() > prefix_len
+                        && text.as_bytes().starts_with(s.prefix_text.as_bytes())
+                        && !has_link_ref_def(&text[prefix_len..])
+                    {
+                        let rest = &text[prefix_len..];
+                        let extra = stable_markdown_prefix(rest);
+                        let tail = if extra > 0 {
+                            s.prefix_blocks.extend(md::parse(&rest[..extra]).into_iter().map(Arc::new));
+                            s.prefix_text.push_str(&rest[..extra]);
+                            &text[s.prefix_text.len()..]
+                        } else {
+                            rest
+                        };
+                        let mut all = Vec::with_capacity(s.prefix_blocks.len() + 4);
+                        // Only Arc pointer clones for frozen prefix blocks (O(1) per block, zero AST deep clones).
+                        all.extend(s.prefix_blocks.iter().cloned());
+                        all.extend(md::parse(tail).into_iter().map(Arc::new));
+                        let blocks = Arc::new(all);
+                        s.full_text.clear();
+                        s.full_text.push_str(text);
+                        s.full_blocks = blocks.clone();
+                        return blocks;
+                    }
                 }
             }
             let prefix_len = stable_markdown_prefix(text);
-            let (prefix_hash, prefix_blocks, all) = if prefix_len > 0 {
-                let p_blocks = md::parse(&text[..prefix_len]);
+            let (prefix_text, prefix_blocks, all) = if prefix_len > 0 {
+                let p_blocks: Vec<Arc<md::Block>> = md::parse(&text[..prefix_len]).into_iter().map(Arc::new).collect();
                 let mut all = p_blocks.clone();
-                all.extend(md::parse(&text[prefix_len..]));
-                (hash_str(&text[..prefix_len]), p_blocks, all)
+                all.extend(md::parse(&text[prefix_len..]).into_iter().map(Arc::new));
+                (text[..prefix_len].to_owned(), p_blocks, all)
             } else {
-                (0, Vec::new(), md::parse(text))
+                (String::new(), Vec::new(), md::parse(text).into_iter().map(Arc::new).collect())
             };
             let blocks = Arc::new(all);
             self.streaming = Some(StreamingMd {
-                prefix_len,
-                prefix_hash,
+                stream_id,
+                prefix_text,
                 prefix_blocks,
-                full_key: key,
+                full_text: text.to_owned(),
                 full_blocks: blocks.clone(),
             });
             return blocks;
         }
+        let key = hash_str(text);
         if let Some(blocks) = self.blocks.get(&key) {
             return blocks.clone();
         }
         if self.blocks.len() > 512 {
             self.blocks.clear();
         }
-        let blocks = Arc::new(md::parse(text));
+        let blocks: Arc<Vec<Arc<md::Block>>> = Arc::new(md::parse(text).into_iter().map(Arc::new).collect());
         self.blocks.insert(key, blocks.clone());
         blocks
     }
@@ -313,8 +401,8 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                         Entry::Reply(text) => {
                             ui.add_space(12.0);
                             let live = busy && i + 1 == entries.len();
-                            let blocks = cache.parsed(text, live);
-                            md::show(ui, &blocks, chat);
+                            let blocks = cache.parsed(Id::unique(("reply", &key, i)), text, live);
+                            md::show(ui, &blocks, chat, i, live);
                             let ends_turn = !matches!(entries.get(i + 1), Some(Entry::Work(_)) | Some(Entry::Reply(_)));
                             if ends_turn && !live {
                                 let fork = chat.dir.clone().filter(|_| !busy).zip(entry_turns.checked_sub(1));
@@ -624,9 +712,9 @@ fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, cache: &mut MdCache, p: 
                         if thinking == "full" && !body.is_empty() {
                             let look = md::Look { size: 13.5, color: p.muted, weight: 400 };
                             let live = running && k + 1 == w.steps.len();
-                            let blocks = cache.parsed(body, live);
+                            let blocks = cache.parsed(Id::unique(("thought", id, k)), body, live);
                             for b in blocks.iter() {
-                                if let md::Block::Paragraph(spans) = b {
+                                if let md::Block::Paragraph(spans) = b.as_ref() {
                                     md::text(ui, spans, look);
                                 }
                             }
@@ -1568,5 +1656,77 @@ mod tests {
         let mut inc = md::parse(&closed[..split2]);
         inc.extend(md::parse(&closed[split2..]));
         assert_eq!(inc.len(), md::parse(&closed).len());
+
+        // Equal-length strings sharing head/mid/tail 32-byte slices must never collide in MdCache.
+        let mut cache = MdCache::new();
+        let pad = "a".repeat(80);
+        let s1 = format!("{pad}ALPHA{pad}MID{pad}OMEGA{pad}");
+        let s2 = format!("{pad}BETAX{pad}MID{pad}OMEGA{pad}");
+        assert_eq!(s1.len(), s2.len());
+        let b1 = cache.parsed(Id::unique(("reply", "sess-a", 1usize)), &s1, true);
+        let b2 = cache.parsed(Id::unique(("reply", "sess-a", 1usize)), &s2, true);
+        assert!(!Arc::ptr_eq(&b1, &b2));
+        // Different session/entry identity must not reuse another stream's blocks even with shared prefix.
+        let b3 = cache.parsed(Id::unique(("reply", "sess-b", 1usize)), &s1, true);
+        assert!(!Arc::ptr_eq(&b1, &b3));
+
+        // A later chunk introducing a link-reference definition must re-parse earlier blocks so references resolve.
+        let ref_intro = format!("See [docs][d] here. {}\n\nSecond paragraph.", "word ".repeat(60));
+        let stream = Id::unique(("reply", "sess-ref", 0usize));
+        let before_def = cache.parsed(stream, &ref_intro, true);
+        let with_def = format!("{ref_intro}\n\n[d]: https://example.com\n");
+        let after_def = cache.parsed(stream, &with_def, true);
+        let full_parsed = md::parse(&with_def);
+        assert_eq!(after_def.len(), full_parsed.len());
+        assert!(!Arc::ptr_eq(&before_def[0], &after_def[0]));
+        if let md::Block::Paragraph(spans) = after_def[0].as_ref() {
+            assert!(spans.iter().any(|sp| sp.link.as_deref() == Some("https://example.com")));
+        } else {
+            panic!("expected paragraph");
+        }
+
+        // Quoted link-reference definitions resolve globally in pulldown-cmark too (both late and early).
+        let stream_q = Id::unique(("reply", "sess-qref", 0usize));
+        let _ = cache.parsed(stream_q, &ref_intro, true);
+        let with_quoted_def = format!("{ref_intro}\n\n> [d]: https://quoted.example\n");
+        let after_q = cache.parsed(stream_q, &with_quoted_def, true);
+        if let md::Block::Paragraph(spans) = after_q[0].as_ref() {
+            assert!(spans.iter().any(|sp| sp.link.as_deref() == Some("https://quoted.example")));
+        } else {
+            panic!("expected paragraph");
+        }
+        let early_q = format!("> [d]: https://early.example\n\n{}\n\nMid paragraph.", "word ".repeat(60));
+        assert_eq!(stable_markdown_prefix(&early_q), 0);
+        let stream_early = Id::unique(("reply", "sess-early-q", 0usize));
+        let _ = cache.parsed(stream_early, &early_q, true);
+        let early_plus_use = format!("{early_q}\n\nUse [docs][d].");
+        let resolved_early = cache.parsed(stream_early, &early_plus_use, true);
+        if let md::Block::Paragraph(spans) = resolved_early.last().unwrap().as_ref() {
+            assert!(spans.iter().any(|sp| sp.link.as_deref() == Some("https://early.example")));
+        } else {
+            panic!("expected paragraph");
+        }
+
+        // Escaped brackets in labels and multiline labels whose closing line begins with `]:` must also invalidate.
+        let esc_intro = format!("See [esc][a\\]b] here. {}\n\nSecond paragraph.", "word ".repeat(60));
+        let stream_esc = Id::unique(("reply", "sess-esc", 0usize));
+        let _ = cache.parsed(stream_esc, &esc_intro, true);
+        let with_esc = format!("{esc_intro}\n\n[a\\]b]: https://escaped.example\n");
+        let after_esc = cache.parsed(stream_esc, &with_esc, true);
+        if let md::Block::Paragraph(spans) = after_esc[0].as_ref() {
+            assert!(spans.iter().any(|sp| sp.link.as_deref() == Some("https://escaped.example")));
+        } else {
+            panic!("expected paragraph");
+        }
+        let ml_intro = format!("See [multi][m] here. {}\n\nSecond paragraph.", "word ".repeat(60));
+        let stream_ml = Id::unique(("reply", "sess-ml", 0usize));
+        let _ = cache.parsed(stream_ml, &ml_intro, true);
+        let with_ml = format!("{ml_intro}\n\n[m\n]: https://multiline.example\n");
+        let after_ml = cache.parsed(stream_ml, &with_ml, true);
+        if let md::Block::Paragraph(spans) = after_ml[0].as_ref() {
+            assert!(spans.iter().any(|sp| sp.link.as_deref() == Some("https://multiline.example")));
+        } else {
+            panic!("expected paragraph");
+        }
     }
 }

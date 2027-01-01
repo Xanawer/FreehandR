@@ -1332,12 +1332,31 @@ impl Live {
 
     /// Draw, read a key, act on it, until the person leaves.
     fn keys(&mut self, screen: &mut tui::FullScreen, first: Option<String>) -> std::io::Result<()> {
+        crate::markdown::warm_syntax();
+        self.input.prewarm_files();
         self.sync_window();
         if let Some(text) = first {
             if self.submit(&text) == Flow::Quit {
                 return Ok(());
             }
         }
+        let is_coalescable = |k: &tui::Key| {
+            matches!(
+                k,
+                tui::Key::Char(_)
+                    | tui::Key::Paste(_)
+                    | tui::Key::Mouse(_)
+                    | tui::Key::Backspace
+                    | tui::Key::Delete
+                    | tui::Key::Left
+                    | tui::Key::Right
+                    | tui::Key::Up
+                    | tui::Key::Down
+                    | tui::Key::PageUp
+                    | tui::Key::PageDown
+            )
+        };
+        let mut pending: Option<tui::Key> = None;
         loop {
             if !self.collect() {
                 return Ok(()); // the worker is gone without the session
@@ -1374,89 +1393,116 @@ impl Live {
                 // wake for what another window does with this session
                 Some(self.input.next_wake(now).map_or(follow::FOLLOW, |w| w.min(follow::FOLLOW)))
             };
-            let Some(key) = self.input.read_key(wait)? else { continue };
-            // The worker can finish between drawing the frame and receiving a key. Handle it with
-            // the returned session and draft, especially for Ctrl-D, Esc, and between-turn commands.
-            if !self.collect() {
-                return Ok(());
-            }
-            if key == tui::Key::Redraw {
-                screen.invalidate();
-            }
-            if key == tui::Key::Expand {
-                if let Some(repl) = self.repl.as_mut().filter(|r| r.hidden_steps > 0) {
-                    // Toggle expanded before replaying all hidden steps so we render once instead of twice.
-                    let expanded = self.log.flip_expanded();
-                    repl.draw_conversation(false, true, true);
-                    let msg = if expanded {
-                        "Showing every command and its output · ctrl+o to fold"
-                    } else {
-                        "Commands folded · ctrl+o to show them"
-                    };
-                    self.input.flash(msg, Duration::from_secs(4), Instant::now());
-                    continue;
+            let mut key = match pending.take() {
+                Some(k) => k,
+                None => match self.input.read_key(wait)? {
+                    Some(k) => k,
+                    None => continue,
+                },
+            };
+            // Coalesce buffered edit/scroll bursts before redrawing, drawing first before Submit/Esc/commands.
+            for batch in 0..64 {
+                // The worker can finish between drawing the frame and receiving a key. Handle it with
+                // the returned session and draft, especially for Ctrl-D, Esc, and between-turn commands.
+                if !self.collect() {
+                    return Ok(());
                 }
-            }
-            if let Some(outcome) = self.input.answer_key(&key, Instant::now()) {
-                if let tui::Outcome::Answer(id, answers) = outcome {
-                    self.answer(&id, answers);
+                let coalescable = is_coalescable(&key);
+                if !self.process_key(screen, key)? {
+                    return Ok(());
                 }
-                continue;
-            }
-            if self.input.navigate(&key, &self.log, Instant::now()) {
-                continue;
-            }
-            if self.input.rewind_key(&key, Instant::now()) {
-                if let Some(repl) = self.repl.as_mut() {
-                    if let Some(text) = repl.rewind() {
-                        self.input.put(&text)
-                    }
+                if !coalescable || batch + 1 == 64 {
+                    break;
                 }
-                continue;
-            }
-            let ctrl_x = std::mem::take(&mut self.input.ctrl_x);
-            match key {
-                tui::Key::History if !self.input.menu_visible() => {
-                    self.input.history_search(&self.log);
-                    continue;
+                let Some(next) = self.input.try_read_key() else { break };
+                if !is_coalescable(&next) {
+                    pending = Some(next);
+                    break;
                 }
-                tui::Key::CtrlX => {
-                    self.input.ctrl_x = true;
-                    continue;
-                }
-                tui::Key::Editor | tui::Key::End if key == tui::Key::Editor || ctrl_x => {
-                    self.input.edit_draft();
-                    continue;
-                }
-                tui::Key::Suspend => {
-                    let _ = tui::suspended(|| nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP));
-                    continue;
-                }
-                _ => {}
-            }
-            match self.input.handle(key, Instant::now()) {
-                tui::Outcome::Edit => {}
-                tui::Outcome::Submit(text) => {
-                    if self.submit(&text) == Flow::Quit {
-                        return Ok(());
-                    }
-                }
-                tui::Outcome::Quit => return Ok(()),
-                tui::Outcome::Model => {
-                    if let Some(repl) = self.repl.as_mut() {
-                        repl.choose_model();
-                    }
-                }
-                tui::Outcome::Stop => {
-                    if let Some(t) = self.turn.as_mut() {
-                        t.stopping = true;
-                        t.shared.cancel();
-                    }
-                }
-                tui::Outcome::TakeBack => self.take_back(),
-                tui::Outcome::Answer(..) => {}
+                key = next;
             }
         }
+    }
+
+    /// Handle one key event; returns `Ok(false)` when the user quits.
+    fn process_key(&mut self, screen: &mut tui::FullScreen, key: tui::Key) -> std::io::Result<bool> {
+        if key == tui::Key::Redraw {
+            screen.invalidate();
+        }
+        if key == tui::Key::Expand {
+            if let Some(repl) = self.repl.as_mut().filter(|r| r.hidden_steps > 0) {
+                // Toggle expanded before replaying all hidden steps so we render once instead of twice.
+                let expanded = self.log.flip_expanded();
+                repl.draw_conversation(false, true, true);
+                let msg = if expanded {
+                    "Showing every command and its output · ctrl+o to fold"
+                } else {
+                    "Commands folded · ctrl+o to show them"
+                };
+                self.input.flash(msg, Duration::from_secs(4), Instant::now());
+                return Ok(true);
+            }
+        }
+        if let Some(outcome) = self.input.answer_key(&key, Instant::now()) {
+            if let tui::Outcome::Answer(id, answers) = outcome {
+                self.answer(&id, answers);
+            }
+            return Ok(true);
+        }
+        if self.input.navigate(&key, &self.log, Instant::now()) {
+            return Ok(true);
+        }
+        if self.input.rewind_key(&key, Instant::now()) {
+            if let Some(repl) = self.repl.as_mut() {
+                if let Some(text) = repl.rewind() {
+                    self.input.put(&text)
+                }
+            }
+            return Ok(true);
+        }
+        let ctrl_x = std::mem::take(&mut self.input.ctrl_x);
+        match key {
+            tui::Key::History if !self.input.menu_visible() => {
+                self.input.history_search(&self.log);
+                return Ok(true);
+            }
+            tui::Key::CtrlX => {
+                self.input.ctrl_x = true;
+                return Ok(true);
+            }
+            tui::Key::Editor | tui::Key::End if key == tui::Key::Editor || ctrl_x => {
+                self.input.edit_draft();
+                return Ok(true);
+            }
+            tui::Key::Suspend => {
+                let _ = tui::suspended(|| nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP));
+                return Ok(true);
+            }
+            _ => {}
+        }
+        match self.input.handle(key, Instant::now()) {
+            tui::Outcome::Edit => {}
+            tui::Outcome::Submit(text) => {
+                if self.submit(&text) == Flow::Quit {
+                    return Ok(false);
+                }
+            }
+            tui::Outcome::Quit => return Ok(false),
+            tui::Outcome::Model => {
+                if let Some(repl) = self.repl.as_mut() {
+                    repl.choose_model();
+                }
+            }
+            tui::Outcome::Stop => {
+                if let Some(t) = self.turn.as_mut() {
+                    t.stopping = true;
+                    t.shared.cancel();
+                }
+            }
+            tui::Outcome::TakeBack => self.take_back(),
+            tui::Outcome::Answer(..) => {}
+        }
+        Ok(true)
     }
 
     fn questions(&self) -> Option<&Asked> {

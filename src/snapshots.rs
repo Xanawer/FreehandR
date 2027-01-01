@@ -89,6 +89,29 @@ fn store_at(home: &Path, workdir: &Path) -> PathBuf {
 }
 
 pub fn ignores_case(folder: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static DEV_CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+    let dev = folder.symlink_metadata().ok().map(|m| m.dev());
+    if let Some(d) = dev {
+        if let Ok(guard) = DEV_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            if let Some(&cached) = guard.get(&d) {
+                return cached;
+            }
+        }
+    }
+    let result = ignores_case_uncached(folder);
+    if let Some(d) = dev {
+        if let Ok(mut guard) = DEV_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            if guard.len() < 64 {
+                guard.insert(d, result);
+            }
+        }
+    }
+    result
+}
+
+fn ignores_case_uncached(folder: &Path) -> bool {
     let Ok(entries) = folder.read_dir() else { return false };
     for path in entries.flatten().take(200).map(|e| e.path()).chain([folder.to_owned()]) {
         let Some(name) = path.file_name().and_then(OsStr::to_str) else { continue };
@@ -333,6 +356,8 @@ impl Snapshots {
 
     fn init(&self) -> Result<()> {
         self.git(&["init", "-q", "--template="])?;
+        let _ = self.git(&["config", "core.untrackedCache", "true"]);
+        let _ = self.git(&["config", "index.threads", "true"]);
         fs::write(self.git_dir.join("workdir"), format!("{}\n", self.workdir.display()))?;
         if let Ok(out) = run(git(&self.workdir).args(["rev-parse", "--git-common-dir"])).and_then(git_text) {
             let objects = stage::objects(&self.workdir, &out);
@@ -644,6 +669,10 @@ impl Snapshots {
     }
 
     fn diff_locked(&self, id: &str, to: &str, max_chars: usize, paths: &[String]) -> Result<Value> {
+        if id == to {
+            check_id(id)?;
+            return Ok(json!({"commit":id,"to":to,"files":[],"patch":"","cut":false}));
+        }
         let every = self.pairs(id, to, paths)?.len();
         let status: BTreeMap<_, _> = self.covered(id, to, paths)?.into_iter().map(|(s, p)| (p, s)).collect();
         if status.is_empty() {

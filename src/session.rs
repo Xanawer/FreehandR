@@ -301,7 +301,7 @@ pub(crate) fn title_mode(settings: &Map<String, Value>) -> &str {
 /// The "gateway" setting: one service that serves GPT through the Responses API and Claude through the Messages API
 /// with one key (such as LiteLLM). With it, the model's name picks the API.
 pub fn gateway() -> Option<Map<String, Value>> {
-    load_settings().get("gateway").and_then(Value::as_object).filter(|g| truthy(g.get("api_base"))).cloned()
+    load_settings_arc().get("gateway").and_then(Value::as_object).filter(|g| truthy(g.get("api_base"))).cloned()
 }
 
 pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Map<String, Value> {
@@ -465,7 +465,7 @@ pub(crate) fn catalog_profile_id<'a>(cfg: &'a Map<String, Value>, settings: &'a 
 }
 
 pub fn saved_models(cfg: &Map<String, Value>) -> Option<Vec<String>> {
-    let settings = load_settings();
+    let settings = load_settings_arc();
     let id = catalog_profile_id(cfg, &settings)?;
     let profile = &settings["connections"][id];
     let models = profile.get("models")?.as_array().filter(|m| !m.is_empty())?;
@@ -899,7 +899,7 @@ pub fn model_metadata(model: &str, known: Option<&Value>) -> Map<String, Value> 
     if metadata.is_empty() {
         metadata = crate::modelmetadata::lookup(&base_model(model))
     }
-    let cache = known.is_none().then(models_cache);
+    let cache = known.is_none().then(models_cache_arc);
     let known = known.or_else(|| cache.as_ref()?.get("models"));
     if let Some(entry) = known.and_then(|m| m.get(model)) {
         metadata.extend(crate::modelmetadata::clean(entry))
@@ -912,7 +912,7 @@ pub fn model_metadata(model: &str, known: Option<&Value>) -> Map<String, Value> 
 
 /// Only explicitly configured per-model options override connection defaults.
 pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value> {
-    model_changes_with_cache(config, model, &models_cache())
+    model_changes_with_cache(config, model, &models_cache_arc())
 }
 
 fn model_changes_with_cache(
@@ -995,7 +995,7 @@ pub(crate) fn reaches_another(settings: &Map<String, Value>, svc: &Service) -> b
 
 /// The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides.
 pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>) -> Map<String, Value> {
-    config_from_settings(cwd, interactive, overrides, &load_settings())
+    config_from_settings(cwd, interactive, overrides, &load_settings_arc())
 }
 
 pub(crate) fn config_from_settings(
@@ -1111,7 +1111,7 @@ pub(crate) fn config_from_settings(
         defaults.insert(k.into(), overrides.get(k).or_else(|| config.get(k)).cloned().unwrap_or(Value::Null));
     }
     config.insert("model_defaults".into(), Value::Object(defaults));
-    let cache = models_cache();
+    let cache = models_cache_arc();
     let model = pick(Some(overrides), "model").or_else(|| pick(Some(&config), "model")).unwrap_or_default();
     let changes = model_changes_with_cache(&config, &model, &cache);
     config.extend(changes);
@@ -1257,7 +1257,15 @@ fn mtime(p: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn info_with_data(d: &Path, data: Map<String, Value>) -> Info {
+fn mtime_of(meta: &std::fs::Metadata) -> f64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn info_with_data(d: &Path, data: Map<String, Value>, session_mtime: Option<f64>, meta_mtime: Option<f64>) -> Info {
     let meta_path = d.join(".state").join("meta.json");
     let meta = util::read_json(&meta_path)
         .ok()
@@ -1266,7 +1274,11 @@ fn info_with_data(d: &Path, data: Map<String, Value>) -> Info {
             _ => None,
         })
         .unwrap_or_default();
-    let updated = if meta.is_empty() { mtime(&d.join("session.json")) } else { mtime(&meta_path) };
+    let updated = if meta.is_empty() {
+        session_mtime.unwrap_or_else(|| mtime(&d.join("session.json")))
+    } else {
+        meta_mtime.unwrap_or_else(|| mtime(&meta_path))
+    };
     let (asked, has_messages) = messages_summary(&d.join("messages.json"));
     let title = data
         .get("title")
@@ -1312,16 +1324,26 @@ fn messages_summary(path: &Path) -> (f64, bool) {
     if len <= 3 {
         return (0.0, false);
     }
-    if len > 4096 {
-        let mut tail = vec![0u8; 4096];
-        if file.seek(SeekFrom::Start(len - 4096)).is_ok() && file.read_exact(&mut tail).is_ok() {
-            if let Some(t) = parse_tail_time(&tail) {
-                return (t, true);
-            }
+    let tail_len = (len as usize).min(4096);
+    let mut tail = vec![0u8; tail_len];
+    let seek_ok = if len > 4096 { file.seek(SeekFrom::Start(len - 4096)).is_ok() } else { true };
+    if seek_ok && file.read_exact(&mut tail).is_ok() {
+        if let Some(t) = parse_tail_time(&tail) {
+            return (t, true);
         }
-        if file.seek(SeekFrom::Start(0)).is_err() {
-            return (0.0, false);
+        if len <= 4096 {
+            let Ok(Value::Array(r)) = serde_json::from_slice::<Value>(&tail) else {
+                return (0.0, false);
+            };
+            return if r.is_empty() {
+                (0.0, false)
+            } else {
+                (r.last().and_then(|x| x.get("time")).and_then(Value::as_f64).unwrap_or(0.0), true)
+            };
         }
+    }
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return (0.0, false);
     }
     let mut bytes = Vec::with_capacity(len.min(16 * 1024 * 1024) as usize);
     if file.read_to_end(&mut bytes).is_err() {
@@ -1342,7 +1364,13 @@ struct CachedInfo {
     meta: Option<util::FileStamp>,
     messages: Option<util::FileStamp>,
     transcript: Option<Option<util::FileStamp>>,
-    info: Info,
+    info: Arc<Info>,
+}
+
+struct CachedHeader {
+    stamp: util::FileStamp,
+    cwd: Option<String>,
+    interactive: bool,
 }
 
 fn info_cache() -> &'static Mutex<HashMap<PathBuf, CachedInfo>> {
@@ -1350,14 +1378,22 @@ fn info_cache() -> &'static Mutex<HashMap<PathBuf, CachedInfo>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn info(d: &Path) -> Option<Info> {
-    filtered_info(d, false)
+fn header_cache() -> &'static Mutex<HashMap<PathBuf, CachedHeader>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedHeader>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn filtered_info(d: &Path, interactive_only: bool) -> Option<Info> {
+pub(crate) fn info_arc(d: &Path) -> Option<Arc<Info>> {
+    filtered_info_arc(d, false)
+}
+
+fn filtered_info_arc(d: &Path, interactive_only: bool) -> Option<Arc<Info>> {
     let session_path = d.join("session.json");
-    let session_stamp = util::FileStamp::path(&session_path);
-    let meta_stamp = util::FileStamp::path(&d.join(".state").join("meta.json"));
+    let session_meta = std::fs::metadata(&session_path).ok();
+    let session_stamp = session_meta.as_ref().and_then(util::FileStamp::of);
+    let meta_path = d.join(".state").join("meta.json");
+    let meta_meta = std::fs::metadata(&meta_path).ok();
+    let meta_stamp = meta_meta.as_ref().and_then(util::FileStamp::of);
     let msg_stamp = util::FileStamp::path(&d.join("messages.json"));
     if let Some(s_st) = session_stamp {
         if let Ok(guard) = info_cache().lock() {
@@ -1368,7 +1404,7 @@ fn filtered_info(d: &Path, interactive_only: bool) -> Option<Info> {
                         Some(t_st) => util::FileStamp::path(&d.join("transcript.json")) == t_st,
                     };
                     if transcript_ok {
-                        return (!interactive_only || entry.info.interactive()).then(|| entry.info.clone());
+                        return (!interactive_only || entry.info.interactive()).then(|| Arc::clone(&entry.info));
                     }
                 }
             }
@@ -1383,19 +1419,37 @@ fn filtered_info(d: &Path, interactive_only: bool) -> Option<Info> {
     }
     let has_explicit_title = data.get("title").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
     let transcript = (!has_explicit_title).then(|| util::FileStamp::path(&d.join("transcript.json")));
-    let info = info_with_data(d, data);
+    let cwd = data.get("cwd").and_then(Value::as_str).map(str::to_owned);
+    let interactive = data.get("interactive").and_then(Value::as_bool).unwrap_or(true);
+    let info = Arc::new(info_with_data(d, data, session_meta.as_ref().map(mtime_of), meta_meta.as_ref().map(mtime_of)));
     if let Some(s_st) = session_stamp {
+        if let Ok(mut guard) = header_cache().lock() {
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+            guard.insert(d.to_path_buf(), CachedHeader { stamp: s_st, cwd, interactive });
+        }
         if let Ok(mut guard) = info_cache().lock() {
             if guard.len() >= 4096 {
                 guard.clear();
             }
             guard.insert(
                 d.to_path_buf(),
-                CachedInfo { session: s_st, meta: meta_stamp, messages: msg_stamp, transcript, info: info.clone() },
+                CachedInfo {
+                    session: s_st,
+                    meta: meta_stamp,
+                    messages: msg_stamp,
+                    transcript,
+                    info: Arc::clone(&info),
+                },
             );
         }
     }
     Some(info)
+}
+
+pub fn info(d: &Path) -> Option<Info> {
+    info_arc(d).map(|i| (*i).clone())
 }
 
 /// transcript.json whether wrapped in {"items": [...]} or edited as a bare list.
@@ -1505,16 +1559,13 @@ fn first_user_from_prefix(buf: &[u8]) -> Option<Option<String>> {
 /// The person's first words in the session, without the context block that precedes them.
 pub fn first_user_text(d: &Path) -> String {
     let path = d.join("transcript.json");
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 64 * 1024 {
-            use std::io::Read;
-            if let Ok(f) = std::fs::File::open(&path) {
-                let mut buf = Vec::with_capacity(128 * 1024);
-                if f.take(128 * 1024).read_to_end(&mut buf).is_ok() {
-                    if let Some(Some(text)) = first_user_from_prefix(&buf) {
-                        return text;
-                    }
-                }
+    if let Ok(f) = std::fs::File::open(&path) {
+        use std::io::Read;
+        let cap = f.metadata().map(|m| (m.len() as usize).min(128 * 1024)).unwrap_or(4096);
+        let mut buf = Vec::with_capacity(cap);
+        if f.take(128 * 1024).read_to_end(&mut buf).is_ok() {
+            if let Some(Some(text)) = first_user_from_prefix(&buf) {
+                return text;
             }
         }
     }
@@ -1580,18 +1631,58 @@ pub(crate) fn working_in(work: &Path, except: Option<&Path>) -> bool {
 }
 
 /// Every session the person has sent a message in, or that has run a model call; the one written to last first.
-pub fn all_sessions() -> Vec<Info> {
-    listed_sessions(false)
+pub(crate) fn all_sessions_arc() -> Vec<Arc<Info>> {
+    listed_sessions_arc(false)
 }
 
-pub(crate) fn listed_sessions(interactive_only: bool) -> Vec<Info> {
-    let mut found: Vec<Info> = session_dirs()
-        .iter()
-        .filter_map(|d| filtered_info(d, interactive_only))
-        .filter(|s| s.turns != 0 || s.has_messages)
-        .collect();
+pub(crate) fn listed_sessions_arc(interactive_only: bool) -> Vec<Arc<Info>> {
+    let dirs = session_dirs();
+    let mut found: Vec<Arc<Info>> = Vec::with_capacity(dirs.len());
+    let mut misses: Vec<PathBuf> = Vec::new();
+    {
+        let guard = info_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for d in dirs {
+            let s_st = util::FileStamp::path(&d.join("session.json"));
+            let m_st = util::FileStamp::path(&d.join(".state").join("meta.json"));
+            let msg_st = util::FileStamp::path(&d.join("messages.json"));
+            if let Some(s_st) = s_st {
+                if let Some(entry) = guard.get(&d) {
+                    if entry.session == s_st && entry.meta == m_st && entry.messages == msg_st {
+                        let tr_ok = match entry.transcript {
+                            None => true,
+                            Some(t_st) => util::FileStamp::path(&d.join("transcript.json")) == t_st,
+                        };
+                        if tr_ok {
+                            if (!interactive_only || entry.info.interactive())
+                                && (entry.info.turns != 0 || entry.info.has_messages)
+                            {
+                                found.push(Arc::clone(&entry.info));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            misses.push(d);
+        }
+    }
+    for d in misses {
+        if let Some(info) = filtered_info_arc(&d, interactive_only) {
+            if info.turns != 0 || info.has_messages {
+                found.push(info);
+            }
+        }
+    }
     found.sort_by(|a, b| b.asked.partial_cmp(&a.asked).unwrap_or(std::cmp::Ordering::Equal));
     found
+}
+
+pub fn all_sessions() -> Vec<Info> {
+    all_sessions_arc().into_iter().map(|i| (*i).clone()).collect()
+}
+
+pub(crate) fn has_other_session(except: &Path) -> bool {
+    session_dirs().iter().any(|d| d != except && info_arc(d).is_some_and(|s| s.turns != 0 || s.has_messages))
 }
 
 pub fn find(prefix: &str) -> Option<PathBuf> {
@@ -1612,21 +1703,50 @@ pub fn find(prefix: &str) -> Option<PathBuf> {
 /// Sessions started in *cwd* (the interactive ones, unless told otherwise), most recently used first.
 pub fn for_cwd(cwd: &Path, interactive_only: bool) -> Vec<Info> {
     let want = cwd.to_string_lossy();
-    let mut found: Vec<Info> = session_dirs()
+    let dirs = session_dirs();
+    let mut candidates = Vec::new();
+    let mut misses = Vec::new();
+    {
+        let hguard = header_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for d in dirs {
+            let sp = d.join("session.json");
+            let st = util::FileStamp::path(&sp);
+            if let Some(st) = st {
+                if let Some(h) = hguard.get(&d).filter(|h| h.stamp == st) {
+                    if h.cwd.as_deref() == Some(want.as_ref()) && (!interactive_only || h.interactive) {
+                        candidates.push(d);
+                    }
+                    continue;
+                }
+                misses.push((d, sp, Some(st)));
+            } else if sp.is_file() {
+                // Coarse-timestamp filesystems return `None`; read uncached rather than dropping the session.
+                misses.push((d, sp, None));
+            }
+        }
+    }
+    for (d, sp, st) in misses {
+        let Ok(Value::Object(data)) = util::read_json(&sp) else { continue };
+        let cwd_val = data.get("cwd").and_then(Value::as_str).map(str::to_owned);
+        let interactive = data.get("interactive").and_then(Value::as_bool).unwrap_or(true);
+        let matches = cwd_val.as_deref() == Some(want.as_ref()) && (!interactive_only || interactive);
+        if let Some(st) = st {
+            if let Ok(mut hguard) = header_cache().lock() {
+                if hguard.len() >= 4096 {
+                    hguard.clear();
+                }
+                hguard.insert(d.clone(), CachedHeader { stamp: st, cwd: cwd_val, interactive });
+            }
+        }
+        if matches {
+            candidates.push(d);
+        }
+    }
+    let mut found: Vec<Info> = candidates
         .iter()
-        .filter_map(|d| {
-            let Value::Object(data) = util::read_json(&d.join("session.json")).ok()? else {
-                return None;
-            };
-            if data.get("cwd").and_then(Value::as_str) != Some(want.as_ref()) {
-                return None;
-            }
-            if interactive_only && !data.get("interactive").and_then(Value::as_bool).unwrap_or(true) {
-                return None;
-            }
-            let s = info_with_data(d, data);
-            (s.turns != 0 || s.has_messages).then_some(s)
-        })
+        .filter_map(|d| info_arc(d))
+        .filter(|s| s.turns != 0 || s.has_messages)
+        .map(|s| (*s).clone())
         .collect();
     found.sort_by(|a, b| b.asked.partial_cmp(&a.asked).unwrap_or(std::cmp::Ordering::Equal));
     found
@@ -1787,6 +1907,231 @@ fn python_num(v: Option<&Value>) -> String {
     }
 }
 
+/// Read bash output lines for Markdown export without loading huge multi-MB logs into memory.
+fn read_export_output_lines(path: &Path, max_output_lines: usize) -> Vec<String> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if meta.len() <= 2 * 1024 * 1024 {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let body_text = text.split_once('\n').map(|(_, r)| r).unwrap_or(&text);
+        let mut body: Vec<String> = util::splitlines(body_text.trim_end_matches('\n')).map(str::to_string).collect();
+        if body.len() > max_output_lines {
+            let half = max_output_lines / 2;
+            let n = body.len();
+            let mut cut = body[..half].to_vec();
+            cut.push(format!("… {} lines …", n - max_output_lines));
+            cut.extend(body[n - half..].iter().cloned());
+            body = cut;
+        }
+        return body;
+    }
+    stream_export_output_lines(path, max_output_lines)
+}
+
+/// Stream a large bash output file with the same separator and trailing-LF rules as `util::splitlines()`.
+fn stream_export_output_lines(path: &Path, max_output_lines: usize) -> Vec<String> {
+    use std::collections::VecDeque;
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut raw_chunk = vec![0u8; 64 * 1024];
+    let mut pending_bytes: Vec<u8> = Vec::new();
+    let mut skipped_header = false;
+    let mut header_buf: Vec<u8> = Vec::new();
+    let mut line_buf = String::new();
+    let mut pending_cr = false;
+    let mut trailing_lf: usize = 0;
+    let half = max_output_lines / 2;
+    let mut head = Vec::with_capacity(half.min(1024));
+    let mut tail: VecDeque<String> = VecDeque::with_capacity(half.min(1024) + 1);
+    let mut total: usize = 0;
+    let mut emit = |line: String| {
+        total += 1;
+        if head.len() < max_output_lines {
+            head.push(line.clone());
+        }
+        if half > 0 {
+            if tail.len() == half {
+                tail.pop_front();
+            }
+            tail.push_back(line);
+        }
+    };
+    let mut feed_str = |s: &str, eof: bool| {
+        let mut bytes = s.as_bytes();
+        let mut i = 0usize;
+        if pending_cr {
+            pending_cr = false;
+            if bytes.first() == Some(&b'\n') {
+                // `\r\n` split across chunk boundary: emit the line completed by `\r\n`.
+                for _ in 0..trailing_lf {
+                    emit(String::new());
+                }
+                trailing_lf = 0;
+                emit(std::mem::take(&mut line_buf));
+                i = 1;
+            } else {
+                // Bare `\r` at previous chunk end.
+                for _ in 0..trailing_lf {
+                    emit(String::new());
+                }
+                trailing_lf = 0;
+                emit(std::mem::take(&mut line_buf));
+            }
+        }
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    if line_buf.is_empty() {
+                        trailing_lf += 1;
+                    } else {
+                        for _ in 0..trailing_lf {
+                            emit(String::new());
+                        }
+                        trailing_lf = 0;
+                        emit(std::mem::take(&mut line_buf));
+                    }
+                    i += 1;
+                }
+                0x0b | 0x0c | 0x1c..=0x1e => {
+                    for _ in 0..trailing_lf {
+                        emit(String::new());
+                    }
+                    trailing_lf = 0;
+                    emit(std::mem::take(&mut line_buf));
+                    i += 1;
+                }
+                b'\r' => {
+                    if i + 1 < bytes.len() {
+                        for _ in 0..trailing_lf {
+                            emit(String::new());
+                        }
+                        trailing_lf = 0;
+                        emit(std::mem::take(&mut line_buf));
+                        i += if bytes[i + 1] == b'\n' { 2 } else { 1 };
+                    } else if eof {
+                        for _ in 0..trailing_lf {
+                            emit(String::new());
+                        }
+                        trailing_lf = 0;
+                        emit(std::mem::take(&mut line_buf));
+                        i += 1;
+                    } else {
+                        pending_cr = true;
+                        i += 1;
+                    }
+                }
+                0xc2 if i + 1 < bytes.len() && bytes[i + 1] == 0x85 => {
+                    for _ in 0..trailing_lf {
+                        emit(String::new());
+                    }
+                    trailing_lf = 0;
+                    emit(std::mem::take(&mut line_buf));
+                    i += 2;
+                }
+                0xe2 if i + 2 < bytes.len()
+                    && bytes[i + 1] == 0x80
+                    && (bytes[i + 2] == 0xa8 || bytes[i + 2] == 0xa9) =>
+                {
+                    for _ in 0..trailing_lf {
+                        emit(String::new());
+                    }
+                    trailing_lf = 0;
+                    emit(std::mem::take(&mut line_buf));
+                    i += 3;
+                }
+                _ => {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len()
+                        && !matches!(bytes[i], b'\n' | b'\r' | 0x0b | 0x0c | 0x1c..=0x1e | 0xc2 | 0xe2)
+                    {
+                        i += 1;
+                    }
+                    if trailing_lf > 0 {
+                        for _ in 0..trailing_lf {
+                            emit(String::new());
+                        }
+                        trailing_lf = 0;
+                    }
+                    line_buf.push_str(&s[start..i]);
+                }
+            }
+        }
+        bytes = &[];
+        let _ = bytes;
+        if eof && !line_buf.is_empty() {
+            for _ in 0..trailing_lf {
+                emit(String::new());
+            }
+            trailing_lf = 0;
+            emit(std::mem::take(&mut line_buf));
+        }
+    };
+    while let Ok(n) = file.read(&mut raw_chunk) {
+        if n == 0 {
+            if !skipped_header {
+                let text = String::from_utf8_lossy(&header_buf);
+                feed_str(&text, true);
+            } else {
+                let tail_str = String::from_utf8_lossy(&pending_bytes);
+                feed_str(&tail_str, true);
+            }
+            break;
+        }
+        let slice = &raw_chunk[..n];
+        let body_slice = if !skipped_header {
+            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                skipped_header = true;
+                header_buf.clear();
+                &slice[pos + 1..]
+            } else {
+                header_buf.extend_from_slice(slice);
+                continue;
+            }
+        } else {
+            slice
+        };
+        pending_bytes.extend_from_slice(body_slice);
+        // Decode valid UTF-8 prefix, leaving any incomplete trailing codepoint (<=3 bytes) for next chunk.
+        let mut consumed = 0usize;
+        while consumed < pending_bytes.len() {
+            match std::str::from_utf8(&pending_bytes[consumed..]) {
+                Ok(valid) => {
+                    feed_str(valid, false);
+                    consumed = pending_bytes.len();
+                }
+                Err(e) => {
+                    if e.valid_up_to() > 0 {
+                        let valid = std::str::from_utf8(&pending_bytes[consumed..consumed + e.valid_up_to()]).unwrap();
+                        feed_str(valid, false);
+                        consumed += e.valid_up_to();
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        feed_str("\u{fffd}", false);
+                        consumed += err_len;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        pending_bytes.drain(..consumed);
+    }
+    if total <= max_output_lines {
+        return head;
+    }
+    let mut cut = head[..half].to_vec();
+    cut.push(format!("… {} lines …", total - max_output_lines));
+    cut.extend(tail);
+    cut
+}
+
 /// The conversation after rewinds as Markdown: every message, command, output and context edit, including what the
 /// model later removed from its own context.
 pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
@@ -1868,23 +2213,11 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
                 if !open_console {
                     out.push(format!("{fence}console"));
                 }
-                let body_text = ev
+                let body = ev
                     .get("output")
                     .and_then(Value::as_str)
-                    .and_then(|p| std::fs::read(p).ok())
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-                    .map(|t| t.split_once('\n').map(|(_, r)| r.to_string()).unwrap_or(t))
+                    .map(|p| read_export_output_lines(Path::new(p), max_output_lines))
                     .unwrap_or_default();
-                let mut body: Vec<String> =
-                    util::splitlines(body_text.trim_end_matches('\n')).map(str::to_string).collect();
-                if body.len() > max_output_lines {
-                    let half = max_output_lines / 2;
-                    let n = body.len();
-                    let mut cut = body[..half].to_vec();
-                    cut.push(format!("… {} lines …", n - max_output_lines));
-                    cut.extend(body[n - half..].iter().cloned());
-                    body = cut;
-                }
                 let status = if truthy(ev.get("killed")) {
                     "killed (timeout)".into()
                 } else {
@@ -2051,7 +2384,7 @@ pub fn project_key(cwd: &Path) -> String {
 
 /// Some(true/false) once the person has said whether they trust this folder (`projects` in config.json), else None.
 pub fn trust(cwd: &Path) -> Option<bool> {
-    let settings = load_settings();
+    let settings = load_settings_arc();
     match settings.get("projects").and_then(|p| p.get(project_key(cwd))).and_then(Value::as_str) {
         Some("trusted") => Some(true),
         Some("untrusted") => Some(false),
@@ -2876,5 +3209,31 @@ mod tests {
         let b = info(&dir).unwrap();
         assert_eq!(b.title, "renamed title");
         assert_eq!(b.turns, 12);
+    }
+
+    #[test]
+    fn streaming_export_output_lines_matches_in_memory_splitlines_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("out.txt");
+        // Mix LF, CRLF, bare CR, VT, FF, NEL, LS/PS, trailing LFs, multibyte UTF-8 and invalid bytes.
+        let mut raw = b"$ complex_cmd\n".to_vec();
+        for i in 0..3000 {
+            match i % 7 {
+                0 => raw.extend_from_slice(format!("lf-{i}-界😀\n").as_bytes()),
+                1 => raw.extend_from_slice(format!("crlf-{i}\r\n").as_bytes()),
+                2 => raw.extend_from_slice(format!("cr-{i}\r").as_bytes()),
+                3 => raw.extend_from_slice(format!("vff-{i}\x0bmid\x0c").as_bytes()),
+                4 => raw.extend_from_slice(format!("nel-{i}\u{0085}ls\u{2028}ps\u{2029}").as_bytes()),
+                5 => raw.extend_from_slice(b"bad-\xff-bytes\n\n"),
+                _ => raw.extend_from_slice(format!("pad-{i}-{}\n", "x".repeat(40)).as_bytes()),
+            }
+        }
+        raw.extend_from_slice(b"\n\n\n");
+        std::fs::write(&path, &raw).unwrap();
+        for max in [10, 40, 10_000] {
+            let expected = read_export_output_lines(&path, max);
+            let streamed = stream_export_output_lines(&path, max);
+            assert_eq!(streamed, expected, "mismatch for max={max}");
+        }
     }
 }

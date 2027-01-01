@@ -95,13 +95,13 @@ fn newer(db: &Transaction<'_>, key: &str, client: &str, seq: i64) -> Result<bool
     if client.is_empty() {
         return Ok(true);
     }
-    let n = db
-        .execute(
+    let mut stmt = db
+        .prepare_cached(
             "INSERT INTO revisions(key,client,seq) VALUES(?,?,?) ON CONFLICT(key,client)
         DO UPDATE SET seq=excluded.seq WHERE revisions.seq<excluded.seq",
-            params![key, client, seq],
         )
         .map_err(db_error)?;
+    let n = stmt.execute(params![key, client, seq]).map_err(db_error)?;
     Ok(n > 0)
 }
 
@@ -131,7 +131,9 @@ pub(super) fn patch(data: &Value) -> Result<Value> {
             let invalid = || Error::bad("UI state is too large or invalid.");
             let (old_len, saved) = if let Some(map) = value.as_object() {
                 let current: Option<String> = tx
-                    .query_row("SELECT value FROM ui WHERE key=?", [key], |r| r.get(0))
+                    .prepare_cached("SELECT value FROM ui WHERE key=?")
+                    .map_err(db_error)?
+                    .query_row([key], |r| r.get(0))
                     .optional()
                     .map_err(db_error)?;
                 let old_len = current.as_ref().map_or(0i64, |s| s.len() as i64);
@@ -172,7 +174,10 @@ pub(super) fn patch(data: &Value) -> Result<Value> {
                 return Err(invalid());
             }
             total_bytes += saved.len() as i64 - old_len;
-            tx.execute("INSERT OR REPLACE INTO ui VALUES(?,?)", params![key, saved]).map_err(db_error)?;
+            tx.prepare_cached("INSERT OR REPLACE INTO ui VALUES(?,?)")
+                .map_err(db_error)?
+                .execute(params![key, saved])
+                .map_err(db_error)?;
         }
         if total_bytes > 96_000_000 {
             return Err(Error::bad("Saved drafts exceed 96 MB. Remove some attachments before saving more."));
@@ -202,8 +207,10 @@ pub(crate) fn update_seen(
     update: impl FnOnce(&mut serde_json::Map<String, Value>),
 ) -> std::result::Result<serde_json::Map<String, Value>, String> {
     with_cached(|c| {
-        let out = update_seen_in(&mut c.db, update)?;
-        c.data_version = -1; // refresh cached total_bytes on next patch()
+        let (out, wrote) = update_seen_in(&mut c.db, update)?;
+        if wrote {
+            c.data_version = -1; // refresh cached total_bytes on next patch()
+        }
         Ok(out)
     })
     .map_err(|_| "Could not save conversation review times.".into())
@@ -213,17 +220,22 @@ pub(crate) fn update_seen(
 fn update_seen_in(
     db: &mut Connection,
     update: impl FnOnce(&mut serde_json::Map<String, Value>),
-) -> Result<serde_json::Map<String, Value>> {
+) -> Result<(serde_json::Map<String, Value>, bool)> {
+    // Evaluate `update` strictly inside the IMMEDIATE transaction so concurrent review updates never race.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
     let mut values = seen(&tx)?;
-    let old = values.clone();
+    let before = values.clone();
     update(&mut values);
-    if values != old {
+    let wrote = values != before;
+    if wrote {
         let text = pyjson::to_string(&Value::Object(values.clone()), pyjson::UNICODE);
-        tx.execute("INSERT OR REPLACE INTO ui VALUES('freehand.seen',?)", [text]).map_err(db_error)?;
+        tx.prepare_cached("INSERT OR REPLACE INTO ui VALUES('freehand.seen',?)")
+            .map_err(db_error)?
+            .execute([text])
+            .map_err(db_error)?;
     }
     tx.commit().map_err(db_error)?;
-    Ok(values)
+    Ok((values, wrote))
 }
 
 #[cfg(all(test, feature = "gui"))]

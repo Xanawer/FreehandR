@@ -105,6 +105,67 @@ pub(crate) fn active_page(
     (events, pics.into_iter().flatten().collect())
 }
 
+/// Lightweight active user/assistant text strings for full-text search without reading images,
+/// tool outputs, or parsing non-message journal lines.
+pub(crate) fn active_text_messages(dir: &Path) -> Vec<String> {
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = fs::File::open(dir.join("log/journal.jsonl")) else {
+        return Vec::new();
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut line = Vec::with_capacity(1024);
+    let mut texts: Vec<Option<String>> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut known: Option<Known> = None;
+    let has = |hay: &[u8], pat: &[u8]| hay.windows(pat.len()).any(|w| w == pat);
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let interesting = has(&line, b"\"kind\":\"user\"")
+                    || has(&line, b"\"kind\": \"user\"")
+                    || has(&line, b"\"kind\":\"assistant\"")
+                    || has(&line, b"\"kind\": \"assistant\"")
+                    || has(&line, b"\"kind\":\"rewind\"")
+                    || has(&line, b"\"kind\": \"rewind\"");
+                if !interesting {
+                    continue;
+                }
+                let Ok(ev @ Value::Object(_)) = serde_json::from_slice(&line) else { continue };
+                match s(&ev, "kind") {
+                    "rewind" => {
+                        let users = ev["users"].as_u64().unwrap_or(0) as usize;
+                        if let Some(&index) = starts.get(users) {
+                            texts.truncate(index);
+                            starts.truncate(users);
+                        }
+                    }
+                    "user" if !truthy(ev.get("context_only")) => {
+                        if !truthy(ev.get("queued")) {
+                            starts.push(texts.len());
+                        }
+                        texts.push(Some(session::user_text(s(&ev, "text")).to_owned()));
+                    }
+                    "assistant" => {
+                        let text = s(&ev, "text");
+                        let cut = text.len() >= OLD_TEXT_CUT
+                            && text.len() <= OLD_TEXT_CUT * 4
+                            && text.chars().count() == OLD_TEXT_CUT;
+                        let whole = cut
+                            .then(|| known.get_or_insert_with(|| known_calls(dir)).get(&format!("text:{text}")))
+                            .flatten()
+                            .and_then(Value::as_str);
+                        texts.push(Some(whole.unwrap_or(text).to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    texts.into_iter().flatten().collect()
+}
+
 /// Lightweight active user/assistant messages without reading tool outputs or full transcripts.
 pub(crate) fn active_messages(dir: &Path) -> Vec<Value> {
     let (events, pics) = active_events_and_pictures(dir);
@@ -299,17 +360,89 @@ impl OutputReader {
     }
 
     pub(crate) fn read(&self, path: &str, command: Option<&str>) -> Option<String> {
+        self.read_inner(path, command, None).map(|(s, _)| s)
+    }
+
+    /// Bounded read for callers that clip long command outputs to a head/tail window.
+    /// Avoids reading multi-MB files whole into RAM when only the edges are kept.
+    pub(crate) fn read_clipped(&self, path: &str, command: Option<&str>, max_edge_bytes: usize) -> Option<String> {
+        self.read_inner(path, command, Some((max_edge_bytes.saturating_mul(2), max_edge_bytes))).map(|(s, _)| s)
+    }
+
+    fn read_inner(
+        &self,
+        path: &str,
+        command: Option<&str>,
+        clip_limits: Option<(usize, usize)>,
+    ) -> Option<(String, bool)> {
+        use std::io::{Read, Seek, SeekFrom};
         let outputs = self.outputs.as_ref()?;
         let path = Path::new(path);
         if !path.parent()?.ends_with("log/outputs") {
             return None;
         }
         let local = outputs.join(path.file_name()?);
-        if !local.symlink_metadata().ok()?.is_file() {
+        let meta = local.symlink_metadata().ok()?;
+        if !meta.is_file() {
             return None;
         }
-        let data = fs::read(local).ok()?;
-        let mut body = if data.contains(&b'\r') {
+        let file_len = meta.len();
+        let header_hint = command.map_or(0, |c| (2 + c.len() + 1).min(65_536));
+        let clipped_edge = clip_limits.and_then(|(min_body_bytes, edge)| {
+            let threshold = (header_hint as u64)
+                .saturating_add(min_body_bytes.max(edge.saturating_mul(2)) as u64)
+                .saturating_add(4096);
+            (file_len > threshold).then_some(edge)
+        });
+        let (data, clipped) = if let Some(edge) = clipped_edge {
+            let mut f = fs::File::open(&local).ok()?;
+            let mut head = vec![0u8; header_hint + edge];
+            f.read_exact(&mut head).ok()?;
+            // Trim an incomplete trailing UTF-8 codepoint at the head cut boundary.
+            let mut head_end = head.len();
+            if head_end > 0 {
+                let mut back = 0usize;
+                while back < 3 && head_end > back && (head[head_end - 1 - back] & 0xc0) == 0x80 {
+                    back += 1;
+                }
+                if head_end > back {
+                    let lead = head[head_end - 1 - back];
+                    let expected = match lead {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf7 => 4,
+                        _ => 1,
+                    };
+                    if back + 1 < expected {
+                        head_end -= back + 1;
+                    }
+                }
+            }
+            let head_kept = &head[..head_end];
+            f.seek(SeekFrom::End(-(edge as i64))).ok()?;
+            let mut tail = Vec::with_capacity(edge);
+            f.read_to_end(&mut tail).ok()?;
+            // Align tail to a line boundary only when non-newline content follows that newline,
+            // otherwise align to a UTF-8 char boundary so long single-line outputs ending in `\n\n` keep their tail.
+            let tail_skip = match tail.iter().position(|&b| b == b'\n') {
+                Some(nl) if tail[nl + 1..].iter().any(|&b| b != b'\n' && b != b'\r') => nl + 1,
+                _ => tail.iter().take(3).take_while(|&&b| (b & 0xc0) == 0x80).count(),
+            };
+            let tail_kept = &tail[tail_skip..];
+            let mut joined = Vec::with_capacity(head_kept.len() + tail_kept.len() + 64);
+            joined.extend_from_slice(head_kept);
+            if !joined.ends_with(b"\n") {
+                joined.push(b'\n');
+            }
+            let omitted = file_len.saturating_sub((head_kept.len() + tail_kept.len()) as u64);
+            joined.extend_from_slice(format!("… ({omitted} bytes omitted) …\n").as_bytes());
+            joined.extend_from_slice(tail_kept);
+            (joined, true)
+        } else {
+            (fs::read(&local).ok()?, false)
+        };
+        let body = if data.contains(&b'\r') {
             String::from_utf8_lossy(&data).replace("\r\n", "\n").replace('\r', "\n")
         } else {
             match String::from_utf8(data) {
@@ -327,13 +460,33 @@ impl OutputReader {
             .or_else(|| body.find('\n').map(|i| i + 1))
             .unwrap_or(0);
         if strip_len > 0 {
-            body.drain(..strip_len);
+            Some((body[strip_len..].to_owned(), clipped))
+        } else {
+            Some((body, clipped))
         }
-        Some(body)
     }
 
     pub(crate) fn bash_output(&self, item: &Value) -> String {
         self.read(s(&item["result"], "output"), item["args"]["command"].as_str()).unwrap_or_default()
+    }
+
+    pub(crate) fn bash_output_clipped(&self, item: &Value, max_edge_bytes: usize) -> String {
+        self.read_clipped(s(&item["result"], "output"), item["args"]["command"].as_str(), max_edge_bytes)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn bash_output_clipped_flag(
+        &self,
+        item: &Value,
+        min_body_bytes: usize,
+        max_edge_bytes: usize,
+    ) -> (String, bool) {
+        self.read_inner(
+            s(&item["result"], "output"),
+            item["args"]["command"].as_str(),
+            Some((min_body_bytes, max_edge_bytes)),
+        )
+        .unwrap_or_default()
     }
 }
 
@@ -395,4 +548,70 @@ pub fn replies(dir: &Path) -> Vec<String> {
         .filter(|t| !t.trim().is_empty())
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyjson;
+    use serde_json::json;
+
+    #[test]
+    fn clipped_output_reader_preserves_head_and_tail_for_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("log/outputs");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let p = out_dir.join("0001.txt");
+        let mut content = String::from("$ big_cmd\n");
+        for i in 0..2000 {
+            content.push_str(&format!("row-{i:04}: payload-data-0123456789\n"));
+        }
+        std::fs::write(&p, &content).unwrap();
+        let reader = OutputReader::new(dir.path());
+        let clipped = reader.read_clipped(p.to_str().unwrap(), Some("big_cmd"), 512).unwrap();
+        assert!(clipped.starts_with("row-0000:"), "got: {}", &clipped[..40.min(clipped.len())]);
+        assert!(clipped.contains("bytes omitted"), "missing omission marker");
+        assert!(clipped.ends_with("row-1999: payload-data-0123456789\n"));
+        assert!(clipped.len() < 2048);
+        let small = reader.read_clipped(p.to_str().unwrap(), Some("big_cmd"), 200_000).unwrap();
+        assert_eq!(small, content.split_once('\n').unwrap().1);
+
+        // Long single-line UTF-8 output ending in '\n' or '\n\n' must keep its tail with zero replacement chars.
+        for suffix in ["END_MARKER\n", "END_MARKER\n\n"] {
+            let p2 = out_dir.join("0002.txt");
+            let single = format!("$ utf8_cmd\n{}{suffix}", "界😀".repeat(2000));
+            std::fs::write(&p2, &single).unwrap();
+            let clipped2 = reader.read_clipped(p2.to_str().unwrap(), Some("utf8_cmd"), 257).unwrap();
+            assert!(clipped2.ends_with(suffix), "lost single-line tail ({suffix:?}): {clipped2:?}");
+            assert!(!clipped2.contains('\u{fffd}'), "UTF-8 boundary split produced replacement char");
+            let marker_start = clipped2.find("… (").unwrap() + "… (".len();
+            let marker_end = clipped2[marker_start..].find(" bytes omitted)").unwrap() + marker_start;
+            let reported_omitted: usize = clipped2[marker_start..marker_end].parse().unwrap();
+            let kept_bytes = clipped2.find("\n… (").unwrap()
+                + ("$ utf8_cmd\n".len())
+                + (clipped2.len() - (clipped2.find(" bytes omitted) …\n").unwrap() + " bytes omitted) …\n".len()));
+            assert_eq!(reported_omitted, single.len() - kept_bytes);
+        }
+    }
+
+    #[test]
+    fn active_text_messages_matches_active_messages_on_rewinds_and_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("log")).unwrap();
+        let rows = [
+            json!({"kind":"user","text":"first"}),
+            json!({"kind":"tool_call","tool":"bash","args":"{\"command\":\"ls\"}"}),
+            json!({"kind":"tool_result","tool":"bash","output":"x"}),
+            json!({"kind":"assistant","text":"reply one"}),
+            json!({"kind":"user","text":"erased"}),
+            json!({"kind":"assistant","text":"erased reply"}),
+            json!({"kind":"rewind","users":1}),
+            json!({"kind":"user","context_only":true,"text":"hidden"}),
+            json!({"kind":"assistant","text":"final answer"}),
+        ];
+        let text = rows.iter().map(|r| pyjson::to_string(r, pyjson::UNICODE)).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.path().join("log/journal.jsonl"), text).unwrap();
+        let got = active_text_messages(dir.path());
+        assert_eq!(got, vec!["first", "reply one", "final answer"]);
+    }
 }

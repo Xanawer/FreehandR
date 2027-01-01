@@ -114,7 +114,7 @@ impl Renderer {
                 } else {
                     format!("[exit {}, {:.1}s]", r["exit_code"], r["duration_s"].as_f64().unwrap_or(0.0))
                 };
-                let body = outputs.bash_output(e);
+                let body = outputs.bash_output_clipped(e, 131_072);
                 let result = format!("{}\n{tail}", body.trim_end_matches('\n'));
                 if self.live {
                     self.settle();

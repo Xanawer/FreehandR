@@ -29,20 +29,21 @@ static TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[Pasted text #(\d+) \+\d+ lines\]|\[Image #(\d+)\]").unwrap());
 
 pub fn span(text: &str, mut edit: Range<usize>) -> Range<usize> {
-    if !text.as_bytes().contains(&b'[') {
+    // Tokens are at most ~40 bytes wide; slice the local window first so per-keystroke checks stay O(1).
+    let mut win_start = edit.start.saturating_sub(64);
+    while win_start > 0 && !text.is_char_boundary(win_start) {
+        win_start -= 1;
+    }
+    let mut win_end = edit.end.saturating_add(64).min(text.len());
+    while win_end < text.len() && !text.is_char_boundary(win_end) {
+        win_end += 1;
+    }
+    let window = &text[win_start..win_end];
+    if !window.as_bytes().contains(&b'[') {
         return edit;
     }
-    if text.contains("[Pasted text #") || text.contains("[Image #") {
-        // Tokens are at most ~40 bytes wide; scanning only a local window around `edit` avoids O(N) per keystroke.
-        let mut win_start = edit.start.saturating_sub(64);
-        while win_start > 0 && !text.is_char_boundary(win_start) {
-            win_start -= 1;
-        }
-        let mut win_end = edit.end.saturating_add(64).min(text.len());
-        while win_end < text.len() && !text.is_char_boundary(win_end) {
-            win_end += 1;
-        }
-        for t in TOKEN.find_iter(&text[win_start..win_end]) {
+    if window.contains("[Pasted text #") || window.contains("[Image #") {
+        for t in TOKEN.find_iter(window) {
             let ts = win_start + t.start();
             let te = win_start + t.end();
             if edit.is_empty() && ts < edit.start && edit.start < te {
@@ -103,6 +104,9 @@ fn resolve(raw: &str, cwd: &Path, escaped: bool) -> Option<PathBuf> {
 
 fn image_path(text: &str, cwd: &Path) -> Option<PathBuf> {
     let raw = text.trim();
+    if raw.len() > 4096 {
+        return None;
+    }
     let quoted = raw.len() > 1 && raw.starts_with(['\'', '"']) && raw.as_bytes().first() == raw.as_bytes().last();
     let raw = if quoted { &raw[1..raw.len() - 1] } else { raw };
     if raw.contains('\n') || !EXT.is_match(raw) {
@@ -435,5 +439,21 @@ mod tests {
         assert_eq!(drafts.for_history(&input), format!("{path} {body} {path} end"));
         assert!(drafts.add(PNG.into(), None, 1).unwrap_err().contains("above"));
         assert!(drafts.add(vec![], None, 99).unwrap_err().contains("not a png"));
+    }
+
+    #[test]
+    fn span_window_and_oversized_image_path_stay_bounded() {
+        let d = tempfile::tempdir().unwrap();
+        let prefix = "x ".repeat(10_000);
+        let token = "[Image #12]";
+        let text = format!("{prefix}{token} tail");
+        let start = prefix.len();
+        assert_eq!(span(&text, start + 3..start + 4), start..start + token.len());
+        assert_eq!(
+            span(&text, start + token.len() + 2..start + token.len() + 3),
+            start + token.len() + 2..start + token.len() + 3
+        );
+        let huge = format!("{}.png", "a".repeat(5000));
+        assert!(image_path(&huge, d.path()).is_none());
     }
 }

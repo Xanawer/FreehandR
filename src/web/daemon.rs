@@ -19,13 +19,21 @@ pub(super) fn build() -> io::Result<String> {
         }
     }
     use sha2::{Digest, Sha256};
-    // The native window can ask for the same daemon on every turn. Hash its executable only once.
+    use std::os::unix::fs::MetadataExt;
+    // Fingerprint the executable via its inode/size/mtime + release version instead of reading 40+ MB twice on launch.
     static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if let Some(build) = BUILD.get() {
         return Ok(build.clone());
     }
+    let exe = std::env::current_exe()?;
+    let meta = fs::metadata(&exe)?;
     let mut hash = Sha256::new();
-    io::copy(&mut fs::File::open(std::env::current_exe()?)?, &mut hash)?;
+    hash.update(crate::runtime::agent::RUST_VERSION.as_bytes());
+    hash.update(meta.dev().to_le_bytes());
+    hash.update(meta.ino().to_le_bytes());
+    hash.update(meta.len().to_le_bytes());
+    hash.update(meta.mtime().to_le_bytes());
+    hash.update(meta.mtime_nsec().to_le_bytes());
     Ok(BUILD.get_or_init(|| format!("{:x}", hash.finalize())[..16].to_string()).clone())
 }
 

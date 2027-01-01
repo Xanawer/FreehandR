@@ -234,6 +234,24 @@ pub fn icon_for(model: &str) -> String {
     if ICONS.is_empty() || model.is_empty() {
         return String::new();
     }
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, RwLock};
+    static CACHE: LazyLock<RwLock<HashMap<String, &'static str>>> = LazyLock::new(RwLock::default);
+    if let Some(&hit) = CACHE.read().unwrap_or_else(|e| e.into_inner()).get(model) {
+        return hit.to_owned();
+    }
+    let found = icon_for_uncached(model);
+    let interned = ICONS.binary_search(&found.as_str()).ok().map_or("", |i| ICONS[i]);
+    if let Ok(mut map) = CACHE.write() {
+        if map.len() >= 2048 {
+            map.clear();
+        }
+        map.insert(model.to_owned(), interned);
+    }
+    interned.to_owned()
+}
+
+fn icon_for_uncached(model: &str) -> String {
     let parts: Vec<&str> = model.split('/').collect();
     let hints: Vec<String> = parts[..parts.len() - 1].iter().map(|p| norm(p)).collect();
     let b = base(model);

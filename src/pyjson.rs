@@ -150,7 +150,7 @@ pub fn dumps(v: &Value) -> String {
 }
 
 pub fn to_string(v: &Value, style: Style) -> String {
-    let mut out = String::with_capacity(estimate_size(v, style));
+    let mut out = String::with_capacity(shallow_capacity(v));
     write_value_sink(&mut out, v, style, 0);
     out
 }
@@ -160,7 +160,7 @@ pub(crate) fn push_to(out: &mut String, v: &Value, style: Style) {
 }
 
 pub fn to_string_with_newline(v: &Value, style: Style) -> String {
-    let mut out = String::with_capacity(estimate_size(v, style) + 1);
+    let mut out = String::with_capacity(shallow_capacity(v) + 1);
     write_value_sink(&mut out, v, style, 0);
     out.push('\n');
     out
@@ -171,20 +171,20 @@ pub fn dumps_object(m: &Map<String, Value>) -> String {
 }
 
 pub fn to_string_object(m: &Map<String, Value>, style: Style) -> String {
-    let mut out = String::with_capacity(estimate_map_size(m, style));
+    let mut out = String::with_capacity(shallow_map_capacity(m));
     write_object_sink(&mut out, m, style, 0);
     out
 }
 
 pub fn to_string_object_with_newline(m: &Map<String, Value>, style: Style) -> String {
-    let mut out = String::with_capacity(estimate_map_size(m, style) + 1);
+    let mut out = String::with_capacity(shallow_map_capacity(m) + 1);
     write_object_sink(&mut out, m, style, 0);
     out.push('\n');
     out
 }
 
 pub(crate) fn to_string_items_file(items: &[Value]) -> String {
-    let mut out = String::with_capacity(16 + items.iter().map(|x| estimate_size(x, FILE) + 4).sum::<usize>());
+    let mut out = String::with_capacity(32 + items.len().saturating_mul(256));
     out.push_str("{\n \"items\": ");
     write_array_sink(&mut out, items, FILE, 1);
     out.push_str("\n}\n");
@@ -192,7 +192,7 @@ pub(crate) fn to_string_items_file(items: &[Value]) -> String {
 }
 
 pub(crate) fn to_string_sorted(v: &Value, style: Style) -> String {
-    let mut out = String::with_capacity(estimate_size(v, style));
+    let mut out = String::with_capacity(shallow_capacity(v));
     write_sorted_sink(&mut out, v, style);
     out
 }
@@ -201,6 +201,54 @@ pub(crate) fn hash_value(v: &Value, style: Style) -> (String, usize) {
     let mut sink = HashSink::new();
     write_value_sink(&mut sink, v, style, 0);
     sink.finish()
+}
+
+/// Stream a single JSON value directly into an existing `Sha256` hasher, returning bytes written.
+pub(crate) fn update_hash_value(hasher: &mut Sha256, v: &Value, style: Style) -> usize {
+    struct BorrowedHashSink<'a> {
+        hasher: &'a mut Sha256,
+        len: usize,
+        buf: [u8; 4096],
+        pos: usize,
+    }
+    impl BorrowedHashSink<'_> {
+        #[inline]
+        fn flush(&mut self) {
+            if self.pos > 0 {
+                self.hasher.update(&self.buf[..self.pos]);
+                self.pos = 0;
+            }
+        }
+    }
+    impl Sink for BorrowedHashSink<'_> {
+        #[inline]
+        fn push_str(&mut self, s: &str) {
+            let b = s.as_bytes();
+            self.len += b.len();
+            if self.pos + b.len() > self.buf.len() {
+                self.flush();
+                if b.len() >= self.buf.len() {
+                    self.hasher.update(b);
+                    return;
+                }
+            }
+            self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
+            self.pos += b.len();
+        }
+        #[inline]
+        fn push_byte(&mut self, b: u8) {
+            self.len += 1;
+            if self.pos == self.buf.len() {
+                self.flush();
+            }
+            self.buf[self.pos] = b;
+            self.pos += 1;
+        }
+    }
+    let mut sink = BorrowedHashSink { hasher, len: 0, buf: [0u8; 4096], pos: 0 };
+    write_value_sink(&mut sink, v, style, 0);
+    sink.flush();
+    sink.len
 }
 
 pub(crate) fn hash_object(m: &Map<String, Value>, style: Style) -> (String, usize) {
@@ -302,23 +350,31 @@ pub(crate) fn hash_sorted_slice_prefix_and_full(items: &[Value], prefix: usize, 
     (prefix_hash, full_hash)
 }
 
-fn estimate_size(v: &Value, style: Style) -> usize {
+#[inline]
+fn shallow_capacity(v: &Value) -> usize {
     match v {
         Value::Null => 4,
         Value::Bool(_) => 5,
-        Value::Number(_) => 12,
+        Value::Number(_) => 16,
         Value::String(s) => s.len() + 2,
-        Value::Array(a) => {
-            let pad = if style.indent.is_some() { 4 } else { 2 };
-            2 + a.iter().map(|x| estimate_size(x, style) + pad).sum::<usize>()
-        }
-        Value::Object(m) => estimate_map_size(m, style),
+        Value::Array(a) => 16 + a.len().saturating_mul(64),
+        Value::Object(m) => shallow_map_capacity(m),
     }
 }
 
-fn estimate_map_size(m: &Map<String, Value>, style: Style) -> usize {
-    let pad = if style.indent.is_some() { 8 } else { 6 };
-    2 + m.iter().map(|(k, v)| k.len() + estimate_size(v, style) + pad).sum::<usize>()
+#[inline]
+fn shallow_map_capacity(m: &Map<String, Value>) -> usize {
+    let mut cap = 16 + m.len().saturating_mul(32);
+    for (k, v) in m {
+        cap += k.len();
+        match v {
+            Value::String(s) => cap += s.len(),
+            Value::Array(a) => cap += a.len().saturating_mul(128),
+            Value::Object(o) => cap += o.len().saturating_mul(32),
+            _ => {}
+        }
+    }
+    cap
 }
 
 /// Split Python's default encoding around a top-level array so the trace verifier can stream
@@ -567,6 +623,30 @@ fn push_u16_escape<S: Sink>(out: &mut S, u: u16) {
     out.push_str(std::str::from_utf8(&esc).unwrap());
 }
 
+#[inline]
+fn has_escape_word(word: u64, ensure_ascii: bool) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    // Fast-path clean 7-bit ASCII chunks; any non-ASCII byte falls back to the scalar table.
+    if (word & HI) != 0 {
+        return true;
+    }
+    // Since every byte has bit 7 == 0, `word - 0x20*LO` sets bit 7 iff some byte < 0x20.
+    if (word.wrapping_sub(0x20 * LO) & HI) != 0 {
+        return true;
+    }
+    // When ensure_ascii, 0x7f also needs escaping: `word + 0x01*LO` sets bit 7 iff some byte == 0x7f.
+    if ensure_ascii && (word.wrapping_add(LO) & HI) != 0 {
+        return true;
+    }
+    let q = word ^ (0x22 * LO);
+    if (q.wrapping_sub(LO) & !q & HI) != 0 {
+        return true;
+    }
+    let bs = word ^ (0x5c * LO);
+    (bs.wrapping_sub(LO) & !bs & HI) != 0
+}
+
 fn write_str_sink<S: Sink>(out: &mut S, s: &str, ensure_ascii: bool) {
     out.push_byte(b'"');
     let table = if ensure_ascii { &ESCAPE_ASCII } else { &ESCAPE_UNICODE };
@@ -574,6 +654,16 @@ fn write_str_sink<S: Sink>(out: &mut S, s: &str, ensure_ascii: bool) {
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
+        while i + 8 <= bytes.len() {
+            let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if has_escape_word(word, ensure_ascii) {
+                break;
+            }
+            i += 8;
+        }
+        if i >= bytes.len() {
+            break;
+        }
         let code = table[bytes[i] as usize];
         if code == 0 {
             i += 1;
@@ -637,6 +727,22 @@ pub fn write_str(out: &mut String, s: &str, ensure_ascii: bool) {
     write_str_sink(out, s, ensure_ascii);
 }
 
+struct StackFloatBuf {
+    buf: [u8; 40],
+    len: usize,
+}
+
+impl std::fmt::Write for StackFloatBuf {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let b = s.as_bytes();
+        let n = b.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
 fn write_float_sink<S: Sink>(out: &mut S, f: f64) {
     if f.is_nan() {
         out.push_str("NaN");
@@ -648,7 +754,11 @@ fn write_float_sink<S: Sink>(out: &mut S, f: f64) {
     }
     // At decimal ties Python and serde_json pick the even final digit. Rust's LowerExp can
     // pick the larger digit instead. Keep serde_json's digits and normalize the exponent.
-    let text = serde_json::Number::from_f64(f).unwrap().to_string();
+    let num = serde_json::Number::from_f64(f).unwrap();
+    let mut sb = StackFloatBuf { buf: [0u8; 40], len: 0 };
+    use std::fmt::Write as _;
+    let _ = write!(sb, "{num}");
+    let text = std::str::from_utf8(&sb.buf[..sb.len]).unwrap();
     if let Some((mantissa, exponent)) = text.split_once('e') {
         let exp = exponent.parse::<i32>().unwrap();
         out.push_str(mantissa);
@@ -675,7 +785,7 @@ fn write_float_sink<S: Sink>(out: &mut S, f: f64) {
         out.push_str("e-05");
         return;
     }
-    out.push_str(&text);
+    out.push_str(text);
 }
 
 /// `repr(float)`: the shortest digits that read back as the same float, in fixed notation from 1e-4 up to 1e16 and in
@@ -796,5 +906,48 @@ mod tests {
             hash_object_with_marked(m, "messages", &items, &[1], mark_fn, DEFAULT),
             hash_object(&manual, DEFAULT)
         );
+    }
+
+    #[test]
+    fn swar_string_escape_matches_every_char_and_alignment() {
+        let mut special: Vec<char> = (0u8..=0x7fu8).map(char::from).collect();
+        special.extend(['é', '界', '😀']);
+        for lead in 0..9 {
+            let prefix = "a".repeat(lead);
+            for &ch in &special {
+                let s = format!("{prefix}{ch}bbbbbbbb");
+                let v = Value::String(s.clone());
+                for style in [DEFAULT, UNICODE] {
+                    let got = to_string(&v, style);
+                    let mut ref_out = String::from("\"");
+                    for c in s.chars() {
+                        match c {
+                            '"' => ref_out.push_str("\\\""),
+                            '\\' => ref_out.push_str("\\\\"),
+                            '\x08' => ref_out.push_str("\\b"),
+                            '\x0c' => ref_out.push_str("\\f"),
+                            '\n' => ref_out.push_str("\\n"),
+                            '\r' => ref_out.push_str("\\r"),
+                            '\t' => ref_out.push_str("\\t"),
+                            c if (c as u32) < 0x20 => ref_out.push_str(&format!("\\u{:04x}", c as u32)),
+                            c if style.ensure_ascii && (c as u32) >= 0x7f => {
+                                let mut buf = [0u16; 2];
+                                for u in c.encode_utf16(&mut buf) {
+                                    ref_out.push_str(&format!("\\u{u:04x}"));
+                                }
+                            }
+                            c => ref_out.push(c),
+                        }
+                    }
+                    ref_out.push('"');
+                    assert_eq!(got, ref_out, "lead={lead} ch={ch:?} ascii={}", style.ensure_ascii);
+                }
+            }
+        }
+        let sample = json!({"k": "abcdefgh\"12345678\\世界", "n": [1, 2.5, -0.0, true, null]});
+        let mut hasher = Sha256::new();
+        update_hash_value(&mut hasher, &sample, DEFAULT);
+        let direct = crate::util::digest_hex(&hasher.finalize());
+        assert_eq!(direct, crate::util::sha_hex(dumps(&sample).as_bytes()));
     }
 }

@@ -206,12 +206,13 @@ impl Snapshots {
         let Some(root) = self.index.parent().and_then(Path::parent) else { return Ok(()) };
         for dir in root.read_dir()?.flatten().map(|d| d.path()) {
             let index = dir.join("snapshots.json");
-            if index == self.index || !index.is_file() {
+            if index == self.index || !index.metadata().is_ok_and(|m| m.is_file() && m.len() > 2) {
                 continue;
             }
             let Ok(cfg) = util::read_json(&dir.join("config.json")) else { continue };
             let Some(work) = cfg["workdir"].as_str() else { continue };
-            if !Path::new(work).canonicalize().is_ok_and(|p| p == self.workdir) {
+            let work_path = Path::new(work);
+            if work_path != self.workdir && !work_path.canonicalize().is_ok_and(|p| p == self.workdir) {
                 continue;
             }
             for entry in entries(&index) {

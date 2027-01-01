@@ -48,11 +48,24 @@ static ROLES: LazyLock<Vec<(Scope, &'static str)>> = LazyLock::new(|| {
 
 static PARAM: LazyLock<Scope> = LazyLock::new(|| Scope::new("variable.parameter").unwrap());
 
-// Map each syntect Scope to (lowest matching index in ROLES or u8::MAX, is variable.parameter).
-// Process-wide so worker threads spawned per turn reuse warm caches instead of starting empty.
+// Process-wide caches so worker threads spawned per turn reuse warm tables instead of starting empty.
 static SCOPE_CACHE: LazyLock<RwLock<HashMap<Scope, (u8, bool)>>> = LazyLock::new(RwLock::default);
 static TOKEN_CACHE: LazyLock<RwLock<HashMap<String, Option<&'static SyntaxReference>>>> =
     LazyLock::new(RwLock::default);
+type HighlightKey = (String, u64, usize, u64);
+static HIGHLIGHT_CACHE: LazyLock<RwLock<HashMap<HighlightKey, Option<Line>>>> = LazyLock::new(RwLock::default);
+
+/// Pre-warm the bundled syntax definitions on a background thread so the first code block doesn't stall.
+pub(crate) fn warm() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("freehand-syntax-warm".into()).spawn(|| {
+            let _ = &*SYNTAXES;
+            let _ = &*ROLES;
+            let _ = &*PARAM;
+        });
+    });
+}
 
 fn compute_scope_info(scope: Scope) -> (u8, bool) {
     let idx = ROLES.iter().position(|(prefix, _)| prefix.is_prefix_of(scope)).map_or(u8::MAX, |i| i as u8);
@@ -68,22 +81,15 @@ fn scope_info(shared: &HashMap<Scope, (u8, bool)>, local: &mut HashMap<Scope, (u
     info
 }
 
-fn stack_state(
-    shared: &HashMap<Scope, (u8, bool)>,
-    local: &mut HashMap<Scope, (u8, bool)>,
-    stack: &ScopeStack,
-) -> (&'static str, bool) {
-    let mut best = u8::MAX;
-    let mut has_param = false;
-    for &s in &stack.scopes {
-        let (idx, param) = scope_info(shared, local, s);
-        if idx < best {
-            best = idx;
-        }
-        has_param |= param;
-    }
-    let style = if best == u8::MAX { "" } else { ROLES[best as usize].1 };
-    (style, has_param)
+fn code_cache_key(token: &str, code: &str) -> HighlightKey {
+    use std::hash::{Hash, Hasher};
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut h1);
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    code.len().hash(&mut h2);
+    code.as_bytes().get(..64).hash(&mut h2);
+    code.as_bytes().get(code.len().saturating_sub(64)..).hash(&mut h2);
+    (token.to_owned(), h1.finish(), code.len(), h2.finish())
 }
 
 fn find_syntax(token: &str) -> Option<&'static SyntaxReference> {
@@ -117,9 +123,15 @@ pub(super) fn highlight(lang: &str, code: &str) -> Option<Line> {
         "patch" => "diff",
         other => other,
     };
+    let key = code_cache_key(token, code);
+    if let Some(hit) = HIGHLIGHT_CACHE.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
     let syntax = find_syntax(token)?;
     let mut parser = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
+    // Running prefix (min role index, any variable.parameter) at each stack depth: O(1) push/pop.
+    let mut prefix: Vec<(u8, bool)> = Vec::with_capacity(32);
     let mut out = vec![];
     let mut state = ("", false);
     let mut new_scopes = HashMap::new();
@@ -138,12 +150,32 @@ pub(super) fn highlight(lang: &str, code: &str) -> Option<Line> {
                     break;
                 };
                 append(&mut out, state.0, state.1, slice);
+                let prev_len = stack.len();
                 if stack.apply(&op).is_err() || stack.len() > 96 {
-                    // Every span scans the active scopes. Avoid quadratic work on deeply nested generated code.
+                    // Avoid pathological work on deeply nested generated code.
                     ok = false;
                     break;
                 }
-                state = stack_state(&shared, &mut new_scopes, &stack);
+                let new_len = stack.len();
+                if new_len < prefix.len() {
+                    prefix.truncate(new_len);
+                } else if new_len > prev_len {
+                    for &s in &stack.scopes[prev_len..new_len] {
+                        let (idx, param) = scope_info(&shared, &mut new_scopes, s);
+                        let (prev_best, prev_param) = prefix.last().copied().unwrap_or((u8::MAX, false));
+                        prefix.push((prev_best.min(idx), prev_param | param));
+                    }
+                } else if new_len > 0 && new_len == prev_len {
+                    // Clear/replace op could alter scopes in-place; recompute prefix safely.
+                    prefix.clear();
+                    for &s in &stack.scopes {
+                        let (idx, param) = scope_info(&shared, &mut new_scopes, s);
+                        let (prev_best, prev_param) = prefix.last().copied().unwrap_or((u8::MAX, false));
+                        prefix.push((prev_best.min(idx), prev_param | param));
+                    }
+                }
+                let (best, has_param) = prefix.last().copied().unwrap_or((u8::MAX, false));
+                state = (if best == u8::MAX { "" } else { ROLES[best as usize].1 }, has_param);
                 start = at;
             }
             if !ok {
@@ -159,6 +191,12 @@ pub(super) fn highlight(lang: &str, code: &str) -> Option<Line> {
     };
     if !new_scopes.is_empty() {
         SCOPE_CACHE.write().unwrap_or_else(|e| e.into_inner()).extend(new_scopes);
+    }
+    if let Ok(mut cache) = HIGHLIGHT_CACHE.write() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
     }
     result
 }

@@ -1276,7 +1276,7 @@ each got an error result. Re-run them if still needed."
         self.meta.insert("transcript_sha".into(), json!(self.transcript_sha));
         // An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good && !self.edited_pending {
-            std::fs::copy(&path, self.state_dir.join("transcript.last_good.json"))?;
+            util::write_atomic(&self.state_dir.join("transcript.last_good.json"), &raw)?;
         }
         Ok(())
     }
@@ -1367,7 +1367,7 @@ each got an error result. Re-run them if still needed."
         let items_val = Value::Array(items);
         let (t1, i0, i1) = images::estimate_tokens(t0, &old_val, &items_val);
         self.context_est = t1;
-        let viewed = if when != "between turns" { images::viewed_images(&old_val, &items_val) } else { None };
+        let viewed = if when != "between turns" && i1 > 0 { images::viewed_images(&old_val, &items_val) } else { None };
         let t0v = if t0 != 0 { json!(t0) } else { Value::Null };
         self.journal(
             "transcript_edit",

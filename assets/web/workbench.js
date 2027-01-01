@@ -1327,6 +1327,7 @@
           clearInterval(timer);
           return;
         }
+        if (document.hidden) return;
         for (const card of cards.values()) {
           const clockNode = card.querySelector(".act-clock");
           if (clockNode) clockNode.textContent = clock(Number(card.dataset.since));

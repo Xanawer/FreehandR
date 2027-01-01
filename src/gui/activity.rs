@@ -166,11 +166,14 @@ fn worker(rx: Receiver<Request>, out: Sender<Update>, notify: Notify) {
         };
         let update = if let Request::Refresh(infos, busy, _) = request {
             let names = crate::projects::Settings::load().projects.names;
+            let now = util::now();
             items = infos
                 .into_iter()
                 .map(|info| {
-                    let active =
-                        busy.contains(&info.path) || util::FileLock::held(&info.path.join(".state/session.lock"));
+                    let maybe_external = info.meta.get("status").and_then(Value::as_str) == Some("running")
+                        || now - info.updated < 300.0;
+                    let active = busy.contains(&info.path)
+                        || (maybe_external && util::FileLock::held(&info.path.join(".state/session.lock")));
                     let review = seen.get(&info.id()).cloned().unwrap_or_default();
                     Item { row: web::activity_row(&info, active, review, &names), dir: info.path }
                 })

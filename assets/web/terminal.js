@@ -58,6 +58,7 @@
       this._sbHead = 0;
       this._sbLen = 0;
       this._sbRev = (this._sbRev || 0) + 1;
+      this._sbClearRev = (this._sbClearRev || 0) + 1;
       this.x = 0; this.y = 0; this.pendingWrap = false;
       this.top = 0; this.bottom = this.rows - 1;
       this.saved = { x: 0, y: 0, attr: PLAIN };
@@ -117,6 +118,7 @@
       this._sbHead = 0;
       this._sbLen = 0;
       this._sbRev++;
+      this._sbClearRev++;
     }
     grid(n) { return Array.from({ length: n }, () => this.row()); }
     row(fillAttr = PLAIN, reuse = null) {
@@ -149,7 +151,7 @@
       this.cols = cols;
       for (const line of this.main) fitLine(line);
       for (let i = 0; i < this._sbLen; i++) fitLine(this._sbAt(i));
-      if (this._sbLen > 0) this._sbRev++;
+      if (this._sbLen > 0) { this._sbRev++; this._sbClearRev++; }
       if (this.alt) for (const line of this.alt) fitLine(line);
       const adjust = (lines, isMain) => {
         while (lines.length > rows) {
@@ -452,10 +454,29 @@
     }
     // the screen as HTML-free rows of runs: [{text, style}] per line, the cursor marked
     rowRuns(line, cursorCol) {
+      const len = line.length;
+      if (cursorCol < 0) {
+        let plain = true;
+        for (let c = 0; c < len; c++) {
+          if (line[c].attr !== PLAIN) { plain = false; break; }
+        }
+        if (plain) {
+          let text = "";
+          for (let c = 0; c < len; c++) {
+            const ch = line[c].ch;
+            if (ch !== "") text += ch;
+          }
+          return text ? [{ text, style: "", cursor: false }] : [];
+        }
+      }
       const out = [];
       let prevAttr = null;
       let prevStyle = "";
-      for (let c = 0; c < line.length; c++) {
+      let curText = "";
+      let curStyle = "";
+      let curCursor = false;
+      let hasCur = false;
+      for (let c = 0; c < len; c++) {
         const cell = line[c];
         if (cell.ch === "") continue;
         const cursor = c === cursorCol;
@@ -465,10 +486,14 @@
           style = styleOf(cell.attr, cursor);
           if (!cursor) { prevAttr = cell.attr; prevStyle = style; }
         }
-        const last = out[out.length - 1];
-        if (last && last.style === style && !cursor && !last.cursor) last.text += cell.ch;
-        else out.push({ text: cell.ch, style, cursor });
+        if (hasCur && curStyle === style && !cursor && !curCursor) {
+          curText += cell.ch;
+        } else {
+          if (hasCur) out.push({ text: curText, style: curStyle, cursor: curCursor });
+          curText = cell.ch; curStyle = style; curCursor = cursor; hasCur = true;
+        }
       }
+      if (hasCur) out.push({ text: curText, style: curStyle, cursor: curCursor });
       return out;
     }
     runs(withScrollback = true) {
@@ -531,18 +556,29 @@
     const lineAt = (i) => (i < sbLen ? screen._sbAt(i) : screen.lines[i - sbLen]);
     const firstId = total > 0 ? lineAt(0)._id : 0;
     let rows = node._rowNodes;
-    if (!rows || rows.length !== node.childElementCount) rows = node._rowNodes = Array.from(node.children);
-    let sbChanged = node._lastSbLen !== sbLen || node._lastSbRev !== screen._sbRev || node._lastFirstId !== firstId
+    let synced = Boolean(rows && rows.length === node.childElementCount);
+    if (!synced) rows = node._rowNodes = Array.from(node.children);
+    const prevSbLen = node._lastSbLen || 0;
+    let sbChanged = prevSbLen !== sbLen || node._lastSbRev !== screen._sbRev || node._lastFirstId !== firstId
       || node._lastUseScroll !== useScroll;
+    let fullScan = !synced || node._lastUseScroll !== useScroll || node._lastCols !== screen.cols
+      || node._lastRows !== screen.rows || node._lastSbClearRev !== screen._sbClearRev;
+    let drop = 0;
     if (firstId && rows.length > 0 && rows[0]._rowId !== firstId) {
-      let drop = 0;
       while (drop < rows.length && rows[drop]._rowId !== firstId) drop++;
       if (drop < rows.length) {
-        const range = document.createRange();
-        range.setStartBefore(rows[0]);
-        range.setEndAfter(rows[drop - 1]);
-        range.deleteContents();
-        rows.splice(0, drop);
+        if (drop === 1 && typeof rows[0].remove === "function") {
+          rows[0].remove();
+          rows.shift();
+        } else {
+          const range = document.createRange();
+          range.setStartBefore(rows[0]);
+          range.setEndAfter(rows[drop - 1]);
+          range.deleteContents();
+          rows.splice(0, drop);
+        }
+      } else {
+        fullScan = true;
       }
       sbChanged = true;
     }
@@ -564,7 +600,15 @@
       sbChanged = true;
     }
     const offset = total - screen.rows;
-    const start = sbChanged ? 0 : Math.max(0, offset);
+    let start;
+    if (!sbChanged && !fullScan) {
+      start = Math.max(0, offset);
+    } else if (!fullScan && prevSbLen > 0 && sbLen > 0) {
+      const kept = Math.min(Math.max(0, prevSbLen - drop), sbLen);
+      start = kept > 0 && rows[0]._rowId === firstId && rows[kept - 1]._rowId === lineAt(kept - 1)._id ? kept : 0;
+    } else {
+      start = 0;
+    }
     let mutated = sbChanged;
     for (let i = start; i < total; i++) {
       const line = lineAt(i);
@@ -584,19 +628,25 @@
         div.textContent = runs[0].text;
         continue;
       }
-      div.replaceChildren(...runs.map((run) => {
-        if (!run.style && !run.cursor) return document.createTextNode(run.text);
+      const nodes = new Array(runs.length);
+      for (let r = 0; r < runs.length; r++) {
+        const run = runs[r];
+        if (!run.style && !run.cursor) { nodes[r] = document.createTextNode(run.text); continue; }
         const span = document.createElement("span");
         span.textContent = run.text;
         if (run.style) span.style.cssText = run.style;
         if (run.cursor) span.className = "cursor";
-        return span;
-      }));
+        nodes[r] = span;
+      }
+      div.replaceChildren(...nodes);
     }
     node._lastSbLen = sbLen;
     node._lastSbRev = screen._sbRev;
     node._lastFirstId = firstId;
     node._lastUseScroll = useScroll;
+    node._lastCols = screen.cols;
+    node._lastRows = screen.rows;
+    node._lastSbClearRev = screen._sbClearRev;
     if (atEnd && mutated) node.scrollTop = node.scrollHeight;
   }
 

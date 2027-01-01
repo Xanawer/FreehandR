@@ -74,6 +74,7 @@ struct Inner {
     prediction: Option<Arc<Shared>>,
     seq: u64,
     events: VecDeque<Arc<String>>,
+    events_bytes: usize,
     asked: Option<usize>,
     last_follow: Instant,
     last_used: Instant,
@@ -88,7 +89,8 @@ struct Inner {
     windows: BTreeMap<u64, Vec<String>>,
 }
 
-const EVENT_RING_CAP: usize = 2048;
+const EVENT_RING_CAP: usize = 8192;
+const EVENT_RING_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Unsent messages, each event until a draft with it is saved: a tab, or the service, can end before that. Several
 /// services can have one conversation open, so the file is what counts and none keeps a copy.
 const RETURNS: &str = ".state/returns.json";
@@ -205,7 +207,10 @@ impl Inner {
         self.journal_size = journal_size(&session.agent.h);
         self.elsewhere = false;
     }
-    fn remember(&mut self, mut e: Value) {
+    fn remember(&mut self, e: Value) {
+        self.remember_bounded(e, EVENT_RING_MAX_BYTES);
+    }
+    fn remember_bounded(&mut self, mut e: Value, max_bytes: usize) {
         match s(&e, "type") {
             "retry" => self.retry = e.clone(),
             "model_call" | "text" | "reasoning" | "tool_start" | "retry_end" | "turn_end" | "transport_fallback"
@@ -230,10 +235,23 @@ impl Inner {
         update_doing(&mut self.doing, &e);
         self.seq += 1;
         e["seq"] = json!(self.seq);
-        if self.events.len() == EVENT_RING_CAP {
-            self.events.pop_front();
+        let frame = format_sse_frame(self.seq, &e);
+        let frame_len = frame.len();
+        if frame_len > max_bytes {
+            // Skip caching oversized frames in the ring so memory stays bounded; readers resync from snapshot.
+            self.events.clear();
+            self.events_bytes = 0;
+            return;
         }
-        self.events.push_back(format_sse_frame(self.seq, &e));
+        while !self.events.is_empty()
+            && (self.events.len() >= EVENT_RING_CAP || self.events_bytes + frame_len > max_bytes)
+        {
+            if let Some(evicted) = self.events.pop_front() {
+                self.events_bytes = self.events_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.events_bytes += frame_len;
+        self.events.push_back(frame);
     }
     fn replay_into(&self, after: u64, out: &mut Vec<Arc<String>>) -> bool {
         if after > self.seq || self.seq - after > self.events.len() as u64 {
@@ -352,6 +370,7 @@ impl Conversation {
                 prediction: None,
                 seq: 0,
                 events: VecDeque::new(),
+                events_bytes: 0,
                 asked: None,
                 last_follow: Instant::now() - Duration::from_secs(1),
                 last_used: Instant::now(),
@@ -746,21 +765,109 @@ impl StateSnap {
     }
 }
 
-#[test]
-fn progress_labels_expire_and_a_manual_retry_lasts_through_dispatch() {
-    let mut state = Value::Null;
-    let tool = json!({"type":"tool_start","name":"bash","args":{"description":"check the result"}});
-    update_doing(&mut state, &tool);
-    assert_eq!(state["label"], "check the result");
-    for (kind, expected) in [
-        ("tool_end", "thinking"),
-        ("turn_resume", "retrying"),
-        ("model_call", "retrying"),
-        ("retry_end", "thinking"),
-        ("text", "writing"),
-        ("reasoning", "thinking"),
-    ] {
-        update_doing(&mut state, &json!({"type":kind}));
-        assert_eq!(state, json!({"kind":expected}), "{kind}");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_labels_expire_and_a_manual_retry_lasts_through_dispatch() {
+        let mut state = Value::Null;
+        let tool = json!({"type":"tool_start","name":"bash","args":{"description":"check the result"}});
+        update_doing(&mut state, &tool);
+        assert_eq!(state["label"], "check the result");
+        for (kind, expected) in [
+            ("tool_end", "thinking"),
+            ("turn_resume", "retrying"),
+            ("model_call", "retrying"),
+            ("retry_end", "thinking"),
+            ("text", "writing"),
+            ("reasoning", "thinking"),
+        ] {
+            update_doing(&mut state, &json!({"type":kind}));
+            assert_eq!(state, json!({"kind":expected}), "{kind}");
+        }
+    }
+
+    fn empty_inner() -> Inner {
+        Inner {
+            session: None,
+            journal_size: 0,
+            elsewhere: false,
+            cfg: Obj::new(),
+            meta: Obj::new(),
+            context: ContextUse::default(),
+            items: 0,
+            since: 0.0,
+            first: String::new(),
+            stopping: false,
+            retry: Value::Null,
+            transport: Value::Null,
+            doing: Value::Null,
+            shell: None,
+            queue: Vec::new(),
+            pending: Obj::new(),
+            suggestion: Value::Null,
+            prediction: None,
+            seq: 0,
+            events: VecDeque::new(),
+            events_bytes: 0,
+            asked: None,
+            last_follow: Instant::now(),
+            last_used: Instant::now(),
+            said: String::new(),
+            said_turn: Value::Null,
+            reply_start: 0,
+            returns: Obj::new(),
+            windows: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn remember_skips_oversized_frame_and_forces_snapshot_resync() {
+        let mut inner = empty_inner();
+        let cap = 180;
+        inner.remember_bounded(json!({"type": "text", "text": "one"}), cap);
+        inner.remember_bounded(json!({"type": "text", "text": "two"}), cap);
+        assert_eq!(inner.seq, 2);
+        assert_eq!(inner.events.len(), 2);
+        assert!(inner.events_bytes <= cap);
+
+        // A single frame larger than the byte budget must never be retained, and must force resync.
+        inner.remember_bounded(json!({"type": "history", "text": "x".repeat(cap)}), cap);
+        assert_eq!(inner.seq, 3);
+        assert!(inner.events.is_empty());
+        assert_eq!(inner.events_bytes, 0);
+
+        let mut out = Vec::new();
+        assert!(!inner.replay_into(2, &mut out));
+        assert!(inner.replay_into(3, &mut out));
+        assert!(out.is_empty());
+
+        // Subsequent small frames resume normal replay from the post-resync sequence only.
+        inner.remember_bounded(json!({"type": "text", "text": "after"}), cap);
+        assert_eq!(inner.seq, 4);
+        assert_eq!(inner.events.len(), 1);
+        assert!(inner.events_bytes <= cap);
+        assert!(!inner.replay_into(2, &mut out));
+        assert!(inner.replay_into(3, &mut out));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn remember_evicts_oldest_events_to_stay_within_byte_budget() {
+        let mut inner = empty_inner();
+        let cap = 120;
+        for i in 0..5 {
+            inner.remember_bounded(json!({"type": "text", "text": format!("msg-{i:04}")}), cap);
+            let actual: usize = inner.events.iter().map(|f| f.len()).sum();
+            assert_eq!(inner.events_bytes, actual);
+            assert!(inner.events_bytes <= cap);
+        }
+        assert_eq!(inner.seq, 5);
+        assert!(inner.events.len() < 5);
+        let mut out = Vec::new();
+        assert!(!inner.replay_into(0, &mut out));
+        assert!(inner.replay_into(5 - inner.events.len() as u64, &mut out));
+        assert_eq!(out.len(), inner.events.len());
     }
 }

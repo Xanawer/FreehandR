@@ -62,9 +62,12 @@ pub fn validate(value: Option<&Value>) -> Result<(), String> {
         Some(Value::Object(m)) => m,
         Some(_) => return Err("compaction must be a JSON object".into()),
     };
-    let allowed: HashSet<&str> =
-        ["enabled", "threshold_tokens", "reserve_tokens", "keep_recent_tokens", "model_overrides"].into();
-    if v.keys().any(|k| !allowed.contains(k.as_str())) {
+    if v.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "enabled" | "threshold_tokens" | "reserve_tokens" | "keep_recent_tokens" | "model_overrides"
+        )
+    }) {
         return Err("unknown compaction setting".into());
     }
     if let Some(e) = v.get("enabled") {
@@ -282,10 +285,33 @@ fn calls_and_results(item: &Value) -> (Vec<String>, Vec<String>) {
 }
 
 fn user_start(item: &Value) -> bool {
+    if item.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    if !calls_and_results(item).1.is_empty() {
+        return false;
+    }
+    let first_str = match item.get("content") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| {
+                let s = p.get("text").and_then(Value::as_str).unwrap_or("");
+                (!s.is_empty()).then_some(s)
+            })
+            .next(),
+        _ => None,
+    };
+    if let Some(s) = first_str {
+        if s.starts_with("[harness]") || s.starts_with(PREFIX) {
+            return false;
+        }
+        if s.len() >= "[harness]".len().max(PREFIX.len()) {
+            return true;
+        }
+    }
     let t = text(item.get("content").unwrap_or(&Value::Null));
-    item.get("role").and_then(Value::as_str) == Some("user")
-        && calls_and_results(item).1.is_empty()
-        && !(t.starts_with("[harness]") || t.starts_with(PREFIX))
+    !(t.starts_with("[harness]") || t.starts_with(PREFIX))
 }
 
 pub struct Prepared {

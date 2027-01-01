@@ -116,3 +116,67 @@ test("refuse incompatible service addresses without disclosing them", async () =
     await assert.rejects(h.start(url), (e) => e.message.includes("no valid") && !e.message.includes(key));
   }
 });
+
+test("recovery WAL repairs torn trailing records and never resurrects acked drafts on compaction crash", () => {
+  const os = require("node:os");
+  const recoveryPath = require.resolve(path.join(__dirname, "..", "recovery.js"));
+  const freshRecovery = () => {
+    delete require.cache[recoveryPath];
+    return require(recoveryPath);
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fh-rec-crash-"));
+  const file = path.join(dir, "draft-recovery.json");
+  const wal = file + ".log";
+  try {
+    const big = "X".repeat(200_000);
+    // Blocker 1: torn WAL tail without trailing newline must be repaired before the next save appends.
+    let rec = freshRecovery();
+    rec.save(file, { "freehand.draftImages": { s0: [big] } });
+    rec.save(file, { "freehand.drafts": { s1: "before-crash" } });
+    fs.appendFileSync(wal, '{"g":"stale","op":"s","c":{"freehand.drafts":{"s2":"torn');
+    rec = freshRecovery();
+    rec.save(file, { "freehand.drafts": { s3: "after-recovery" } });
+    rec = freshRecovery();
+    const afterTorn = rec.read(file);
+    assert.equal(afterTorn["freehand.drafts"].s1, "before-crash");
+    assert.equal(afterTorn["freehand.drafts"].s3, "after-recovery");
+    assert.equal(afterTorn["freehand.drafts"].s2, undefined);
+
+    // Blocker 2: crash after compaction rename before unlinking old WAL must never resurrect acked drafts.
+    const oldWal = fs.readFileSync(wal);
+    rec.ack(file, {
+      "freehand.draftImages": { s0: [big] },
+      "freehand.drafts": { s1: "before-crash", s3: "after-recovery" },
+    });
+    assert.equal(fs.existsSync(wal), false);
+    // Simulate a crash right after renameSync(tmp, file) and before unlinkSync(wal) by restoring the old WAL.
+    fs.writeFileSync(wal, oldWal);
+    rec = freshRecovery();
+    assert.deepEqual(rec.read(file), {});
+
+    // Round 2 blocker: transient WAL read error must propagate and never poison cache or let ack discard unread drafts.
+    rec = freshRecovery();
+    rec.save(file, { "freehand.draftImages": { s0: [big] } });
+    rec.save(file, { "freehand.drafts": { s4: "unread-wal-draft" } });
+    rec = freshRecovery();
+    const origRead = fs.readFileSync;
+    let failOnce = true;
+    fs.readFileSync = function patchedRead(target, ...rest) {
+      if (failOnce && target === wal) {
+        failOnce = false;
+        const err = new Error("transient WAL I/O failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origRead.call(this, target, ...rest);
+    };
+    try {
+      assert.throws(() => rec.read(file), /transient WAL I\/O failure/);
+    } finally {
+      fs.readFileSync = origRead;
+    }
+    assert.equal(rec.read(file)["freehand.drafts"].s4, "unread-wal-draft");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

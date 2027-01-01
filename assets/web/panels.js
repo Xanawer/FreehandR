@@ -135,9 +135,11 @@
     }[action] || "";
   }
 
+  let lastRefreshAt = 0;
   async function refresh({ pr = true } = {}) {
     const key = placeKey();
     const id = ++summaryReq, revision = scriptsRevision;
+    lastRefreshAt = Date.now();
     if (!key) { summary = null; scripts = []; drawAll(); return; }
     try {
       const [s, sc] = await Promise.all([get("git-summary", pr ? {} : { pr: "0" }),
@@ -782,7 +784,9 @@
       action.title = describe(key);
     }
   });
-  addEventListener("focus", () => soon(100));
+  addEventListener("focus", () => {
+    if (placeKey() !== summaryFor || Date.now() - lastRefreshAt >= 5000) soon(100);
+  });
   window.freehandPanels = { drawTabs, openPanel, togglePanel, terminal, refresh, summary: () => summary };
   drawAll();
 })();

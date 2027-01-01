@@ -6,7 +6,7 @@ use super::theme::{self, Palette};
 use super::{icons, math, media};
 use eframe::egui;
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Align, CornerRadius, FontId, Frame, Margin, Sense, Stroke, Ui};
+use egui::{Align, CornerRadius, FontId, Frame, Id, Margin, Sense, Stroke, Ui};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -393,14 +393,16 @@ fn typeset(ui: &mut Ui, mut spans: &[Span], look: Look, p: &Palette, width: f32)
     }
 }
 
-/// A run of text that wraps, with its links clickable.
+/// A run of text that wraps, with its links clickable. Caches the constructed `Arc<LayoutJob>` across frames
+/// while delegating galley shaping to epaint's own font-atlas-aware galley cache.
 pub fn text(ui: &mut Ui, spans: &[Span], look: Look) {
     let p = theme::pal(ui);
     let width = ui.available_width();
     if spans.iter().any(|s| s.style.math.is_some()) {
         return typeset(ui, spans, look, &p, width);
     }
-    let galley = ui.fonts_mut(|f| f.layout_job(job(spans, look, &p, width)));
+    let layout_job = cached_text_job(spans, look, &p, width);
+    let galley = ui.fonts_mut(|f| f.layout_job(layout_job));
     let response = ui.add(egui::Label::new(galley.clone()).selectable(true));
     if !spans.iter().any(|s| s.link.is_some()) {
         return;
@@ -424,19 +426,50 @@ pub fn text(ui: &mut Ui, spans: &[Span], look: Look) {
     }
 }
 
+fn cached_text_job(spans: &[Span], look: Look, p: &Palette, width: f32) -> LayoutJob {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static CACHE: RefCell<HashMap<u64, LayoutJob>> = RefCell::new(HashMap::new());
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (spans.len(), look.size.to_bits(), look.color.to_array(), look.weight, width.round().to_bits(), p.dark)
+        .hash(&mut h);
+    for s in spans {
+        s.text.hash(&mut h);
+        (s.style.strong, s.style.emphasis, s.style.strike, s.style.code, s.link.is_some()).hash(&mut h);
+    }
+    let key = h.finish();
+    if let Some(hit) = CACHE.with(|cell| cell.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let built = job(spans, look, p, width);
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= 1024 {
+            map.clear();
+        }
+        map.insert(key, built.clone());
+    });
+    built
+}
+
 fn body(p: &Palette) -> Look {
     Look { size: SIZE, color: p.ink, weight: 400 }
 }
 
 /// Draw a reply's blocks.
-pub fn show(ui: &mut Ui, blocks: &[Block], chat: &crate::chat::Chat) {
+pub fn show(ui: &mut Ui, blocks: &[std::sync::Arc<Block>], chat: &crate::chat::Chat, entry_id: usize, live: bool) {
     let p = theme::pal(ui);
     ui.spacing_mut().item_spacing.y = 0.0;
+    let base = Id::unique(("md_entry", entry_id));
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 {
             ui.add_space(gap(b));
         }
-        block(ui, b, &p, body(&p), chat);
+        let is_live_tail = live && i + 1 == blocks.len();
+        block(ui, b, &p, body(&p), chat, base.with(i), is_live_tail);
     }
 }
 
@@ -448,7 +481,7 @@ fn gap(b: &Block) -> f32 {
     }
 }
 
-fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look, chat: &crate::chat::Chat) {
+fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look, chat: &crate::chat::Chat, id: Id, live: bool) {
     match b {
         Block::Paragraph(spans) => text(ui, spans, look),
         Block::Image { path, alt } => super::media::picture(ui, chat, path, alt, false),
@@ -461,8 +494,8 @@ fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look, chat: &crate::chat::Ch
             };
             text(ui, spans, Look { size, color: p.ink, weight: 600 });
         }
-        Block::Code { lang, text } => code(ui, lang, text, p),
-        Block::List { start, items } => list(ui, *start, items, p, look, chat),
+        Block::Code { lang, text } => code(ui, lang, text, p, id, live),
+        Block::List { start, items } => list(ui, *start, items, p, look, chat, id, live),
         Block::Quote(blocks) => {
             let r = ui.horizontal_top(|ui| {
                 ui.add_space(14.0);
@@ -471,7 +504,7 @@ fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look, chat: &crate::chat::Ch
                         if i > 0 {
                             ui.add_space(gap(b));
                         }
-                        block(ui, b, p, Look { color: p.muted, ..look }, chat);
+                        block(ui, b, p, Look { color: p.muted, ..look }, chat, id.with(("quote", i)), live);
                     }
                 });
             });
@@ -488,7 +521,17 @@ fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look, chat: &crate::chat::Ch
     }
 }
 
-fn list(ui: &mut Ui, start: Option<u64>, items: &[Item], p: &Palette, look: Look, chat: &crate::chat::Chat) {
+#[allow(clippy::too_many_arguments)]
+fn list(
+    ui: &mut Ui,
+    start: Option<u64>,
+    items: &[Item],
+    p: &Palette,
+    look: Look,
+    chat: &crate::chat::Chat,
+    id: Id,
+    live: bool,
+) {
     for (n, item) in items.iter().enumerate() {
         if n > 0 {
             ui.add_space(4.0);
@@ -523,7 +566,7 @@ fn list(ui: &mut Ui, start: Option<u64>, items: &[Item], p: &Palette, look: Look
                     if i > 0 {
                         ui.add_space(6.0);
                     }
-                    block(ui, b, p, look, chat);
+                    block(ui, b, p, look, chat, id.with(("item", n, i)), live);
                 }
             });
         });
@@ -704,34 +747,39 @@ pub fn highlight(code: &str, p: &Palette, size: f32) -> LayoutJob {
     job
 }
 
-fn cached_highlight(text: &str, p: &Palette, size: f32) -> std::sync::Arc<LayoutJob> {
+fn cached_code_job(text: &str, p: &Palette, size: f32, live: bool) -> LayoutJob {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
-    use std::sync::Arc;
+    if live {
+        // Streaming code blocks change on every chunk; skip inserting transient snapshots into the shared cache.
+        let mut job = highlight(text, p, size);
+        job.wrap.max_width = f32::INFINITY;
+        return job;
+    }
+    type CodeJobKey = (u64, usize, bool, u32);
     thread_local! {
-        static CACHE: RefCell<HashMap<(u64, bool, u32), Arc<LayoutJob>>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<HashMap<CodeJobKey, LayoutJob>> = RefCell::new(HashMap::new());
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    let key = (h.finish(), p.dark, size.to_bits());
+    let key = (h.finish(), text.len(), p.dark, size.to_bits());
+    if let Some(hit) = CACHE.with(|cell| cell.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let mut built = highlight(text, p, size);
+    built.wrap.max_width = f32::INFINITY;
     CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
-        if let Some(job) = map.get(&key) {
-            return job.clone();
-        }
-        if map.len() > 256 {
+        if map.len() >= 256 {
             map.clear();
         }
-        let mut job = highlight(text, p, size);
-        job.wrap.max_width = f32::INFINITY;
-        let arc = Arc::new(job);
-        map.insert(key, arc.clone());
-        arc
-    })
+        map.insert(key, built.clone());
+    });
+    built
 }
 
-fn code(ui: &mut Ui, lang: &str, text: &str, p: &Palette) {
+fn code(ui: &mut Ui, lang: &str, text: &str, p: &Palette, id: Id, live: bool) {
     Frame::new()
         .fill(p.codebg)
         .stroke(Stroke::new(1.0, p.hair))
@@ -752,9 +800,10 @@ fn code(ui: &mut Ui, lang: &str, text: &str, p: &Palette) {
                 });
             });
             ui.add_space(4.0);
-            egui::ScrollArea::horizontal().id_salt(("code", text.len(), lang)).show(ui, |ui| {
-                let job = cached_highlight(text, p, 12.5);
-                ui.add(egui::Label::new(job).selectable(true).extend());
+            egui::ScrollArea::horizontal().id_salt(id.with("code")).show(ui, |ui| {
+                let job = cached_code_job(text, p, 12.5, live);
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                ui.add(egui::Label::new(galley).selectable(true).extend());
             });
         });
 }
@@ -937,5 +986,26 @@ mod tests {
         let job = job(spans, look, &p, 600.0);
         let boxes = job.sections.iter().filter(|s| s.format.background != egui::Color32::TRANSPARENT).count();
         assert_eq!(boxes, 1, "{:?}", job.sections);
+    }
+
+    #[test]
+    fn deeply_nested_quotes_and_lists_render_without_id_overflow() {
+        let mut quote = Block::Code { lang: "rust".into(), text: "let x = 1;".into() };
+        for _ in 0..24 {
+            quote = Block::Quote(vec![quote]);
+        }
+        let mut nested_list = Block::Code { lang: "rust".into(), text: "let y = 2;".into() };
+        for _ in 0..24 {
+            nested_list = Block::List { start: None, items: vec![Item { checked: None, blocks: vec![nested_list] }] };
+        }
+        let blocks = vec![std::sync::Arc::new(quote), std::sync::Arc::new(nested_list)];
+        let chat = crate::chat::Chat::new_loose(Default::default());
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(600.0);
+            show(ui, &blocks, &chat, 7, false);
+        });
+        out.textures_delta.clear();
     }
 }

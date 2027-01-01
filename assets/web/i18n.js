@@ -1867,6 +1867,7 @@
     return "en";
   }
   const originals = new WeakMap();
+  const lookupCache = new Map();
   let messages = null, scheduled = false, revision = 0;
   // The packs name upstream's app. A text that differs from theirs only in the name uses their translation.
   function translate(source) {
@@ -1881,18 +1882,25 @@
     if (Object.hasOwn(messages, source)) return messages[source];
     const key = source.trim();
     if (key !== source && Object.hasOwn(messages, key)) return messages[key];
+    const cached = lookupCache.get(key);
+    if (cached !== undefined) return cached === null ? source : cached;
+    let out = null;
     for (const [re, id, singular] of patterns) {
       const match = re.exec(key);
       if (!match) continue;
       // In count labels with two values (cost and sessions), the last capture is the count.
       const name = singular && match.at(-1) === "1" ? singular : id;
       const template = messages[name];
-      if (template) return format(template, match);
+      if (template) { out = format(template, match); break; }
     }
-    // Keyboard shortcuts are platform-specific and are not part of the translated label.
-    const shortcut = key.match(/^(.+) (\([^)]+\))$/);
-    if (shortcut && Object.hasOwn(messages, shortcut[1])) return `${messages[shortcut[1]]} ${shortcut[2]}`;
-    return source;
+    if (out === null) {
+      // Keyboard shortcuts are platform-specific and are not part of the translated label.
+      const shortcut = key.match(/^(.+) (\([^)]+\))$/);
+      if (shortcut && Object.hasOwn(messages, shortcut[1])) out = `${messages[shortcut[1]]} ${shortcut[2]}`;
+    }
+    if (lookupCache.size >= 4096) lookupCache.clear();
+    lookupCache.set(key, out);
+    return out === null ? source : out;
   }
   // One pass: a branch or title containing “$2” must not be treated as another placeholder.
   function format(template, args) {
@@ -1957,6 +1965,7 @@
     pending.clear();
   }
   const observer = new MutationObserver((changes) => {
+    if (!messages) return;
     for (const { target, addedNodes } of changes) {
       const parent = target.nodeType === Node.TEXT_NODE ? target.parentElement : target;
       const root = parent?.closest(roots);
@@ -1989,6 +1998,7 @@
       if (request !== revision) return;
     }
     const changed = messages !== pack;
+    if (changed) lookupCache.clear();
     messages = pack;
     document.documentElement.lang = code === "zh" ? "zh-CN" : code;
     const title = $("title");
