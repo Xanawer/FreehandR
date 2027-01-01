@@ -423,6 +423,10 @@ pub(crate) fn wrap_for(text: &[Seg], width: usize, tab_size: usize, marked: bool
             continue;
         }
         let line = expand_tabs_owned(line, tab_size);
+        if has_tab && line.iter().map(|s| s.text.len()).sum::<usize>() <= width {
+            out.push(line);
+            continue;
+        }
         let chars: Vec<char> = line.iter().flat_map(|s| s.text.chars()).collect();
         let at = divide_line(&chars, width, true);
         if at.is_empty() {
@@ -467,7 +471,23 @@ pub(crate) fn cell_lines(text: &[Seg], width: usize, trim: bool) -> Vec<Line> {
     }
     let mut out = vec![];
     for line in split_lines(text) {
+        let mut total_bytes = 0usize;
+        let mut has_tab = false;
+        for s in &line {
+            total_bytes += s.text.len();
+            if !has_tab && s.text.as_bytes().contains(&b'\t') {
+                has_tab = true;
+            }
+        }
+        if !has_tab && total_bytes <= width {
+            out.push(if trim { rstrip_end(line, 0) } else { line });
+            continue;
+        }
         let line = expand_tabs_owned(line, 8);
+        if has_tab && line.iter().map(|s| s.text.len()).sum::<usize>() <= width {
+            out.push(if trim { rstrip_end(line, 0) } else { line });
+            continue;
+        }
         let chars: Vec<_> = line.iter().flat_map(|s| s.text.chars()).collect();
         for piece in divide(&line, &divide_line(&chars, width, false)) {
             let mut piece = rstrip_end(piece, if trim { 0 } else { width });

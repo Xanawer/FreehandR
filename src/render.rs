@@ -384,27 +384,44 @@ pub fn paint_spinner(p: &'static crate::meter::Palette, system: Option<rich::Col
     })
 }
 
-/// The lines a running command has written to *path* (*size* bytes when it was looked at), without the "$ command"
-/// line the file starts with and without blank ones; of a line rewritten in place (\r), what it says last.
-fn tail_lines(path: &str, size: u64, args: Option<&Value>) -> std::io::Result<Vec<String>> {
+/// The last `limit` lines a running command has written to *path* (*size* bytes when it was looked at),
+/// without the "$ command" line the file starts with and without blank ones; of a line rewritten in place (\r),
+/// what it says last. Scans backwards so a 16 KB chunk doesn't allocate hundreds of discarded lines.
+fn tail_lines(path: &str, size: u64, args: Option<&Value>, limit: usize) -> std::io::Result<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
+    if limit == 0 {
+        return Ok(vec![]);
+    }
     let mut f = std::fs::File::open(path)?;
     f.seek(SeekFrom::Start(size.saturating_sub(16384)))?;
     let mut bytes = vec![];
     f.read_to_end(&mut bytes)?;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    let raw = String::from_utf8_lossy(&bytes);
+    let mut text: &str = &raw;
     if let Some(args) = args.filter(|_| size <= 16384) {
-        let prefix = format!("$ {}\n", args.get("command").map(py).unwrap_or_default());
-        if let Some(rest) = text.strip_prefix(&prefix) {
-            text = rest.to_string();
+        let cmd = args.get("command").map(py).unwrap_or_default();
+        if let Some(rest) =
+            text.strip_prefix("$ ").and_then(|s| s.strip_prefix(&cmd)).and_then(|s| s.strip_prefix('\n'))
+        {
+            text = rest;
         }
     }
     if text.trim().is_empty() {
         return Ok(vec![]);
     }
-    let text = text.replace("\r\n", "\n");
-    let lines = text.trim_end_matches('\n').split('\n').map(|line| line.rsplit('\r').next().unwrap_or(""));
-    Ok(lines.filter(|line| !line.trim().is_empty()).map(String::from).collect())
+    let mut out = Vec::with_capacity(limit);
+    for raw_line in text.trim_end_matches(['\n', '\r']).rsplit('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        let shown = line.rsplit('\r').next().unwrap_or("");
+        if !shown.trim().is_empty() {
+            out.push(shown.to_owned());
+            if out.len() == limit {
+                break;
+            }
+        }
+    }
+    out.reverse();
+    Ok(out)
 }
 
 /// What a person sees of a running agent, as the Python Freehand's `ui.Renderer` shows it: each turn hangs off a
@@ -559,7 +576,8 @@ impl Renderer {
         if same_size {
             self.tail.0 = Some(key);
         } else {
-            let lines = tail_lines(&key.0, size, self.tool.as_ref().map(|(_, args)| args)).unwrap_or_default();
+            let lines = tail_lines(&key.0, size, self.tool.as_ref().map(|(_, args)| args), limit.max(TAIL_LINES))
+                .unwrap_or_default();
             self.tail = (Some(key), lines);
         }
         let lines = &self.tail.1;
@@ -814,6 +832,17 @@ impl Renderer {
         }
     }
 
+    fn layout_expandable(&mut self, user: bool, draw: impl Fn(usize, bool) -> Vec<Line> + Send + 'static) {
+        if let Some(log) = &self.log {
+            log.print_expandable(
+                user,
+                Box::new(move |w, expanded| Self::draw_lines(&draw(w, expanded), Some(rich::ColorSystem::TrueColor))),
+            );
+        } else {
+            self.print(&draw(self.cols(), false));
+        }
+    }
+
     /// The zero-width marks are private to the screen. They never reach a pipe or the scrollback on exit.
     fn block(&mut self, mark: Line, rest: Option<Line>, text: Line, user: bool) {
         let marked = self.log.is_some();
@@ -1003,7 +1032,7 @@ impl Renderer {
         let lines: Vec<_> = crate::util::splitlines(output.trim_end_matches('\n')).map(clean).collect();
         let live = self.live;
         let marked = self.log.is_some();
-        self.layout(false, move |width, expanded| {
+        self.layout_expandable(false, move |width, expanded| {
             let mut rows = Vec::new();
             let mut add = |text: &str, style: &str| {
                 let prefix = if marked { format!("{indent}\u{2064}") } else { indent.to_string() };
@@ -2116,5 +2145,27 @@ mod tests {
         r.observe("tool_end", &json!({"name": "bash", "args": args, "result": "[exit 0, 0.1s]"}));
         assert!(r.running(now).is_none());
         assert_eq!(r.doing(now), "Thinking");
+    }
+
+    #[test]
+    fn ctrl_o_expands_and_collapses_long_user_shell_output_without_model_commands() {
+        let log = Arc::new(crate::tui::ScreenLog::default());
+        let mut r = Renderer::new(Box::new(Buf::default()), true);
+        r.log = Some(log.clone());
+        let out: String = (0..80).map(|i| format!("shell-line-{i:02}\n")).collect();
+        r.shell("seq 0 79", 0, &out);
+
+        let folded = log.lines().join("\n");
+        assert!(folded.contains("shell-line-00"), "missing head: {folded}");
+        assert!(folded.contains("shell-line-79"), "missing tail: {folded}");
+        assert!(!folded.contains("shell-line-40"), "expected folded middle: {folded}");
+
+        assert!(log.toggle_commands());
+        let expanded = log.lines().join("\n");
+        assert!(expanded.contains("shell-line-40"), "ctrl+o must expand ! shell output: {expanded}");
+
+        assert!(!log.toggle_commands());
+        let refolded = log.lines().join("\n");
+        assert!(!refolded.contains("shell-line-40"), "ctrl+o must collapse ! shell output: {refolded}");
     }
 }

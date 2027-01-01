@@ -234,7 +234,8 @@ impl Conversation {
                     c.work(turn_start.take().unwrap_or(ts)).steps.push(step);
                 }
                 "tool_result" => {
-                    let output = outputs.read(s(&ev, "output"), command.take().as_deref()).unwrap_or_default();
+                    let output =
+                        outputs.read_clipped(s(&ev, "output"), command.take().as_deref(), 65_536).unwrap_or_default();
                     let num = |k: &str| ev.get(k).map(|v| v.to_string()).unwrap_or_else(|| "?".into());
                     let status = if truthy(ev.get("killed")) {
                         "killed (timeout)".to_string()

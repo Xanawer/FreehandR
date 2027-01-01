@@ -1484,7 +1484,11 @@ export default {
   "Not a text file": "不是文字檔",
   "Could not read this file": "無法讀取此檔案",
   "This image could not be read back": "無法重新讀取這張圖片",
-  "take back": "收回",
+  "Up next": "下一則",
+  "Show less": "收合",
+  "Collapse": "收合",
+  "Take back": "收回",
+  "$1 more": "還有 $1 則",
   "Back to the question, before the model reads it": "在模型讀取前，回到問題",
   "Back into the input, before the model reads it": "在模型讀取前，收回至輸入框",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

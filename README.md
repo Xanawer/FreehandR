@@ -236,6 +236,34 @@ Save the key with `freehand login --key-env GATEWAY_KEY`, or set the variable. T
 | `google` | Google Application Default Credentials |
 | `none` | nothing, for a local server |
 
+### Routing models through one gateway
+
+For a gateway serving multiple APIs, set `gateway` in `~/.freehand/config.json`. In Workbench, enter the
+inner object in **Gateway (JSON)**. This example sends `private-large` to Responses, other `private-` models
+to Chat Completions and `team-writer` to Anthropic Messages.
+
+```json
+{
+  "gateway": {
+    "api_base": "http://127.0.0.1:4000/v1",
+    "api_key_env": "GATEWAY_KEY",
+    "model_providers": {
+      "private-*": "openai-chat",
+      "private-large": "openai-responses",
+      "team-writer": "anthropic"
+    }
+  }
+}
+```
+
+Rules match the case-sensitive model ID in the picker before account pinning. An exact match wins,
+followed by the longest matching prefix ending in `*`. Use `*` alone to set a fallback for all other IDs.
+New sessions use the latest rules. Existing sessions keep their saved gateway settings.
+
+Without a matching rule, Claude uses Messages at `anthropic_api_base` or the base without its final `/v1`.
+Gemini, DeepSeek, Kimi, Moonshot, Qwen, QwQ, GLM, ChatGLM, MiniMax, Grok, GPT-OSS, Llama, Gemma, Phi and
+the Mistral family use Chat Completions. Other models use Responses. Both OpenAI APIs use `api_base` as given.
+
 ### Abliteration AI
 
 Add an **Abliteration AI** API key in Settings or use the terminal. The preset uses
@@ -341,9 +369,16 @@ Press Esc twice at the prompt to rewind. `!command` shares shell output with the
 it local. Ctrl-D leaves an empty prompt.
 
 The terminal opens the model picker with the connection’s saved list when available. Otherwise it starts
-fetching the list in the background at launch. At 85% context usage the terminal displays a warning.
+fetching the list in the background at launch. Where available, prices show standard USD per million
+tokens for input, cache reads, cache writes and output. Your provider’s actual rates may differ.
+
+At 85% context usage the terminal displays a warning.
 In the native window and the browser, the ring beside the model's name shows how full the context is. It turns
 amber at 85% and red at 95%, and follows a running turn. Click it to see what fills the context.
+
+In the browser and Workbench, messages queued for a separate turn keep the model you chose when you sent
+them. Open the queue to see what runs next. Use the effort control on a message to change just that turn.
+
 A turn lasting at least 30 seconds rings the bell. Set `"notify": "off"` in `config.json` to silence it or
 `"notify": "system"` for a macOS notification.
 
@@ -626,6 +661,9 @@ We ran 30 pairs on one Google Colab CPU VM (2 vCPUs, Intel Xeon, Python 3.13.18)
 Run `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings`. Tests use local fake
 model services. See [AGENTS.md](AGENTS.md) for repository rules and [PORTING.md](PORTING.md) for the upstream
 reference, comparison scripts and compatibility details.
+
+For feedback on an idea for the upstream Python project, ask in `#contributors` on the
+[FreeHand Discord](https://discord.gg/FPwy4egNnw).
 
 ## The macOS app
 

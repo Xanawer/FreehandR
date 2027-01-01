@@ -57,7 +57,7 @@ impl Titling {
             return;
         }
         // Capture the completed exchange before a queued turn can add progress messages to the journal.
-        let task = match session::title_mode(&session::load_settings()) {
+        let task = match session::title_mode(&session::load_settings_arc()) {
             "off" => return,
             "codex" => Some(codex_input(ask, reply)),
             _ => None,

@@ -70,7 +70,8 @@ impl Conversation {
             (s(q, "commit"), "")
         };
         let to = q["to"].as_str().filter(|s| !s.is_empty());
-        let mut diff = self.snaps.diff(commit, to, 400_000, &[]).map_err(|e| {
+        let max_chars = if q["summary"] == "1" { 0 } else { 400_000 };
+        let mut diff = self.snaps.diff(commit, to, max_chars, &[]).map_err(|e| {
             let mut msg = Error::refused(
                 "The saved checkpoint for these changes could not be read, so they cannot be \
                 shown here. The Git panel still shows the folder's uncommitted changes.",

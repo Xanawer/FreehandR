@@ -15,7 +15,7 @@ pub type Obj = Map<String, Value>;
 
 /// Inode + nanosecond timestamps identifying one immutable file version.
 /// Returns `None` on coarse-timestamp filesystems (`nsec == 0`) so callers bypass caching safely.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FileStamp {
     dev: u64,
     ino: u64,

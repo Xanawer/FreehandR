@@ -46,34 +46,47 @@ fn signature(cfg: &Config) -> std::borrow::Cow<'_, str> {
 pub fn scope(cfg: &Config) -> String {
     use std::cell::RefCell;
     type FastKey = (String, String, String, String, String);
+    type FastGwKey = (String, Map<String, Value>);
     thread_local! {
         static FAST: RefCell<Option<(FastKey, String)>> = const { RefCell::new(None) };
+        static FAST_GW: RefCell<Option<(FastGwKey, String)>> = const { RefCell::new(None) };
     }
-    if cfg.get("gateway").and_then(Value::as_object).is_none() {
+    if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
         let cid = setting(cfg, "connection_id", "current");
-        let prov = setting(cfg, "provider", providers::RESPONSES);
-        let base = setting(cfg, "api_base", "");
-        let env = setting(cfg, "api_key_env", "");
-        let auth = &*signature(cfg);
-        let hit = FAST.with(|cell| {
+        let hit = FAST_GW.with(|cell| {
             let guard = cell.borrow();
-            guard.as_ref().and_then(|(k, v)| {
-                (k.0 == cid && k.1 == prov && k.2 == base && k.3 == env && k.4 == auth).then(|| v.clone())
-            })
+            guard.as_ref().and_then(|((k_cid, k_gw), v)| (k_cid == cid && k_gw == gw).then(|| v.clone()))
         });
         if let Some(v) = hit {
             return v;
         }
-        let identity = json!([cid, [prov, base, env, auth]]);
+        let identity = json!([cid, models_key(cfg)]);
         let digest = util::sha_hex(pyjson::dumps(&identity).as_bytes());
-        FAST.with(|cell| {
-            *cell.borrow_mut() =
-                Some(((cid.into(), prov.into(), base.into(), env.into(), auth.into()), digest.clone()));
+        FAST_GW.with(|cell| {
+            *cell.borrow_mut() = Some(((cid.into(), gw.clone()), digest.clone()));
         });
         return digest;
     }
-    let identity = json!([setting(cfg, "connection_id", "current"), models_key(cfg)]);
-    util::sha_hex(pyjson::dumps(&identity).as_bytes())
+    let cid = setting(cfg, "connection_id", "current");
+    let prov = setting(cfg, "provider", providers::RESPONSES);
+    let base = setting(cfg, "api_base", "");
+    let env = setting(cfg, "api_key_env", "");
+    let auth = &*signature(cfg);
+    let hit = FAST.with(|cell| {
+        let guard = cell.borrow();
+        guard.as_ref().and_then(|(k, v)| {
+            (k.0 == cid && k.1 == prov && k.2 == base && k.3 == env && k.4 == auth).then(|| v.clone())
+        })
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let identity = json!([cid, [prov, base, env, auth]]);
+    let digest = util::sha_hex(pyjson::dumps(&identity).as_bytes());
+    FAST.with(|cell| {
+        *cell.borrow_mut() = Some(((cid.into(), prov.into(), base.into(), env.into(), auth.into()), digest.clone()));
+    });
+    digest
 }
 
 /// Do not pass third-party response bodies through to a picker or the browser.
@@ -460,7 +473,7 @@ pub fn reply(cfg: &Config) -> Result<Value, DiscoveryError> {
         Some(m) => m,
         None => models_now(cfg)?,
     };
-    let cache = session::models_cache();
+    let cache = session::models_cache_arc();
     let efforts: Map<_, _> =
         models.iter().map(|m| (m.clone(), json!(session::efforts_with_cache(cfg, m, &cache)))).collect();
     Ok(json!({"models":models,"current":cfg.get("model"),"models_scope":scope(cfg),"efforts":efforts}))

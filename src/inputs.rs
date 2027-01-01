@@ -35,6 +35,10 @@ pub struct FileIndex {
     refreshing: Option<mpsc::Receiver<Vec<Entry>>>,
     /// Folders the person added. Their files go by their whole path.
     more: Vec<FileIndex>,
+    /// Cached matching indices for the last query so typing `@s` -> `@sr` -> `@src` narrows in O(hits).
+    last_query: Option<(String, Vec<usize>)>,
+    /// Pre-sorted top-30 results for empty query `""`.
+    empty_top: Vec<(String, String)>,
 }
 
 fn generated(path: &str) -> bool {
@@ -48,11 +52,44 @@ fn generated(path: &str) -> bool {
 
 impl FileIndex {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.to_owned(), loaded: None, entries: Vec::new(), refreshing: None, more: vec![] }
+        Self {
+            root: root.to_owned(),
+            loaded: None,
+            entries: Vec::new(),
+            refreshing: None,
+            more: vec![],
+            last_query: None,
+            empty_top: Vec::new(),
+        }
     }
 
     pub fn add_roots(&mut self, roots: impl Iterator<Item = PathBuf>) {
         self.more.extend(roots.map(|root| Self::new(&root)));
+    }
+
+    /// Kick off an asynchronous initial scan so the first `@` keystroke never blocks typing.
+    pub(crate) fn prewarm(&mut self) {
+        if self.loaded.is_none() && self.refreshing.is_none() {
+            self.start_refresh(true);
+        }
+        for folder in &mut self.more {
+            folder.prewarm();
+        }
+    }
+
+    fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+        self.last_query = None;
+        let mut top: Vec<(usize, &str, bool)> =
+            self.entries.iter().map(|e| (e.char_len, e.path.as_str(), e.is_dir)).collect();
+        if top.len() > 30 {
+            top.select_nth_unstable_by(30, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            top.truncate(30);
+        }
+        top.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        self.empty_top =
+            top.into_iter().map(|(_, p, is_dir)| (p.to_owned(), if is_dir { "folder" } else { "" }.into())).collect();
+        self.loaded = Some(Instant::now());
     }
 
     pub(crate) fn scan(&self) -> Vec<String> {
@@ -80,9 +117,8 @@ impl FileIndex {
         let Some(rx) = &self.refreshing else { return };
         match rx.try_recv() {
             Ok(entries) => {
-                self.entries = entries;
-                self.loaded = Some(Instant::now());
                 self.refreshing = None;
+                self.set_entries(entries);
             }
             Err(mpsc::TryRecvError::Disconnected) => self.refreshing = None,
             Err(mpsc::TryRecvError::Empty) => {}
@@ -106,9 +142,15 @@ impl FileIndex {
     pub(crate) fn web_matches(&mut self, query: &str) -> Vec<String> {
         self.poll_refresh();
         if self.loaded.is_none() {
-            let files = self.scan();
-            self.entries = Self::build_entries(files, false);
-            self.loaded = Some(Instant::now());
+            if let Some(rx) = self.refreshing.take() {
+                if let Ok(entries) = rx.recv() {
+                    self.set_entries(entries);
+                }
+            }
+            if self.loaded.is_none() {
+                let files = self.scan();
+                self.set_entries(Self::build_entries(files, false));
+            }
         } else if self.loaded.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
             self.start_refresh(false);
         }
@@ -138,61 +180,100 @@ impl FileIndex {
     pub fn matches(&mut self, query: &str) -> Vec<(String, String)> {
         self.poll_refresh();
         if self.loaded.is_none() {
-            let files = self.scan();
-            self.entries = Self::build_entries(files, true);
-            self.loaded = Some(Instant::now());
+            if let Some(rx) = self.refreshing.take() {
+                if let Ok(entries) = rx.recv() {
+                    self.set_entries(entries);
+                }
+            }
+            if self.loaded.is_none() {
+                let files = self.scan();
+                self.set_entries(Self::build_entries(files, true));
+            }
         } else if self.loaded.is_some_and(|t| t.elapsed() > Duration::from_secs(15)) {
             self.start_refresh(true);
+        }
+        if query.is_empty() {
+            if self.more.is_empty() {
+                return self.empty_top.clone();
+            }
+            let mut found = self.empty_top.clone();
+            for folder in &mut self.more {
+                let base = format!("{}/", folder.root.display());
+                found.extend(folder.matches("").into_iter().map(|(p, detail)| (base.clone() + &p, detail)));
+            }
+            found.truncate(30);
+            return found;
         }
         let q = query.to_lowercase();
         let q_ascii = q.is_ascii();
         let qb = q.as_bytes();
-        let mut scored: Vec<(u8, usize, &str, bool)> = self
-            .entries
-            .iter()
-            .filter_map(|e| {
-                let p = e.lower.as_str();
+        let narrow = self
+            .last_query
+            .as_ref()
+            .filter(|(prev, _)| !prev.is_empty() && q.starts_with(prev.as_str()))
+            .map(|(_, idxs)| idxs.as_slice());
+        let mut matched_idxs = Vec::new();
+        let mut scored: Vec<(u8, usize, usize)> = Vec::new();
+        let score_one = |e: &Entry| -> Option<u8> {
+            let p = e.lower.as_str();
+            if let Some(pos) = p.find(&q) {
+                if pos == 0 {
+                    return Some(0);
+                }
                 let base = &p[e.base_start..];
-                let rank = if p.starts_with(&q) {
-                    0
-                } else if base.starts_with(&q) {
-                    1
-                } else if base.contains(&q) {
-                    2
-                } else if p.contains(&q) {
-                    3
-                } else if q_ascii {
-                    let mut hay = p.as_bytes();
-                    let mut matched = true;
-                    for &needle in qb {
-                        if let Some(pos) = hay.iter().position(|&b| b == needle) {
-                            hay = &hay[pos + 1..];
-                        } else {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    if !matched {
-                        return None;
-                    }
-                    4
-                } else {
-                    let mut chars = p.chars();
-                    if !q.chars().all(|ch| chars.any(|c| c == ch)) {
-                        return None;
-                    }
-                    4
-                };
-                Some((rank, e.char_len, e.path.as_str(), e.is_dir))
-            })
-            .collect();
+                if base.starts_with(&q) {
+                    return Some(1);
+                }
+                if pos >= e.base_start || base.contains(&q) {
+                    return Some(2);
+                }
+                return Some(3);
+            }
+            if q_ascii {
+                let mut hay = p.as_bytes();
+                for &needle in qb {
+                    let pos = hay.iter().position(|&b| b == needle)?;
+                    hay = &hay[pos + 1..];
+                }
+                Some(4)
+            } else {
+                let mut chars = p.chars();
+                q.chars().all(|ch| chars.any(|c| c == ch)).then_some(4)
+            }
+        };
+        if let Some(cands) = narrow {
+            for &idx in cands {
+                if let Some(rank) = score_one(&self.entries[idx]) {
+                    matched_idxs.push(idx);
+                    scored.push((rank, self.entries[idx].char_len, idx));
+                }
+            }
+        } else {
+            for (idx, e) in self.entries.iter().enumerate() {
+                if let Some(rank) = score_one(e) {
+                    matched_idxs.push(idx);
+                    scored.push((rank, e.char_len, idx));
+                }
+            }
+        }
+        self.last_query = Some((q, matched_idxs));
+        let entries = &self.entries;
         if scored.len() > 30 {
-            scored.select_nth_unstable_by(30, |a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+            scored.select_nth_unstable_by(30, |a, b| {
+                (a.0, a.1, entries[a.2].path.as_str()).cmp(&(b.0, b.1, entries[b.2].path.as_str()))
+            });
             scored.truncate(30);
         }
-        scored.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
-        let detail = |is_dir| if is_dir { "folder" } else { "" }.to_string();
-        let mut found: Vec<_> = scored.into_iter().map(|(_, _, p, is_dir)| (p.to_owned(), detail(is_dir))).collect();
+        scored.sort_unstable_by(|a, b| {
+            (a.0, a.1, entries[a.2].path.as_str()).cmp(&(b.0, b.1, entries[b.2].path.as_str()))
+        });
+        let mut found: Vec<_> = scored
+            .into_iter()
+            .map(|(_, _, idx)| {
+                let e = &entries[idx];
+                (e.path.clone(), if e.is_dir { "folder" } else { "" }.into())
+            })
+            .collect();
         for folder in &mut self.more {
             let base = format!("{}/", folder.root.display());
             let short = folder.root.file_name().map(|n| format!("{}/", n.to_string_lossy())).unwrap_or_default();
@@ -285,6 +366,34 @@ mod tests {
         let mut idx = FileIndex::new(d.path());
         assert!(idx.matches("hidden").is_empty());
         assert_eq!(idx.matches("vis").len(), 1);
+    }
+
+    #[test]
+    fn matches_and_web_matches_await_in_flight_refresh_without_rescanning() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("disk_only.txt"), "").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = tx.send(FileIndex::build_entries(vec!["from_bg.txt".into()], true));
+        });
+        let mut idx = FileIndex::new(d.path());
+        idx.refreshing = Some(rx);
+        assert_eq!(idx.matches("from_bg"), vec![("from_bg.txt".into(), String::new())]);
+        assert!(idx.matches("disk_only").is_empty());
+        t.join().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = tx.send(FileIndex::build_entries(vec!["web_bg.txt".into()], false));
+        });
+        let mut idx = FileIndex::new(d.path());
+        idx.refreshing = Some(rx);
+        assert_eq!(idx.web_matches("web_bg"), vec!["web_bg.txt".to_owned()]);
+        assert!(idx.web_matches("disk_only").is_empty());
+        t.join().unwrap();
     }
 }
 

@@ -62,7 +62,11 @@ fn tool(outputs: &export::OutputReader, e: &Value) -> Value {
         let took = format!("{:.1}s", result["duration_s"].as_f64().unwrap_or_default());
         let killed = truthy(result.get("killed"));
         let ok = result["exit_code"] == 0 && !killed;
-        item["output"] = json!(clip(outputs.bash_output(e).trim_end_matches('\n')));
+        // Wait to disk-clip until the body exceeds OUTPUT_MAX * 4 bytes so multi-byte UTF-8 under OUTPUT_MAX chars
+        // is never prematurely clipped.
+        let (raw, already_clipped) = outputs.bash_output_clipped_flag(e, OUTPUT_MAX * 4, OUTPUT_MAX / 2);
+        let trimmed = raw.trim_end_matches('\n');
+        item["output"] = json!(if already_clipped { trimmed.to_owned() } else { clip(trimmed) });
         item["ok"] = json!(ok);
         item["status"] = json!(if killed {
             format!("killed after {took}")
@@ -278,4 +282,49 @@ pub(super) fn observer(dir: PathBuf, emit: Listener) -> Observer {
         };
         emit(event)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_bash_history_clips_in_one_stage_and_preserves_true_omission_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("log/outputs");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let out_path = out_dir.join("0001.txt");
+        let mut content = String::from("$ big_cmd\n");
+        for i in 0..8_000 {
+            content.push_str(&format!("line-{i:05}: 0123456789abcdef0123456789abcdef\n"));
+        }
+        std::fs::write(&out_path, &content).unwrap();
+        let event = json!({
+            "kind": "bash",
+            "args": {"command": "big_cmd"},
+            "result": {"output": out_path.to_string_lossy(), "exit_code": 0, "duration_s": 0.2},
+        });
+        let outputs = export::OutputReader::new(dir.path());
+        let item = tool(&outputs, &event);
+        let text = item["output"].as_str().unwrap();
+        assert!(text.starts_with("line-00000:"), "missing head");
+        assert!(text.ends_with("line-07999: 0123456789abcdef0123456789abcdef"), "missing tail");
+        assert!(!text.contains("characters …"), "must not double-clip already clipped output");
+        let start = text.find("… (").unwrap() + "… (".len();
+        let end = text[start..].find(" bytes omitted)").unwrap() + start;
+        let omitted: usize = text[start..end].parse().unwrap();
+        assert!(omitted > 300_000, "omission count should reflect original file (~340 KiB), got {omitted}");
+
+        // Multi-byte UTF-8 output under OUTPUT_MAX characters (9,000 CJK chars = 27,000 bytes) must stay unclipped.
+        let cjk_path = out_dir.join("0002.txt");
+        let cjk_body = "界".repeat(9_000);
+        std::fs::write(&cjk_path, format!("$ cjk_cmd\n{cjk_body}\n")).unwrap();
+        let cjk_event = json!({
+            "kind": "bash",
+            "args": {"command": "cjk_cmd"},
+            "result": {"output": cjk_path.to_string_lossy(), "exit_code": 0, "duration_s": 0.1},
+        });
+        let cjk_item = tool(&outputs, &cjk_event);
+        assert_eq!(cjk_item["output"].as_str().unwrap(), cjk_body);
+    }
 }

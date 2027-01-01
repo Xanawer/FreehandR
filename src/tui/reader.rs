@@ -34,6 +34,7 @@ enum Input {
     Mode(u8),
     Light(bool),
     Background(String),
+    Da1,
     Ignore,
 }
 
@@ -100,6 +101,7 @@ impl Reader {
                 let event = match csi {
                     b"997;1n" => Input::Light(false),
                     b"997;2n" => Input::Light(true),
+                    _ if csi.ends_with(b"c") => Input::Da1,
                     _ => csi
                         .strip_prefix(b"2031;")
                         .and_then(|body| body.strip_suffix(b"$y"))
@@ -172,7 +174,7 @@ impl Reader {
                     }
                     Input::Light(light) => theme::scheme(light),
                     Input::Background(value) => theme::report(&value),
-                    Input::Ignore => false,
+                    Input::Da1 | Input::Ignore => false,
                 };
                 if redraw {
                     return Ok(Some(Key::Redraw));
@@ -205,9 +207,38 @@ impl Reader {
         }
     }
 
-    /// Read only through the reply, leaving any subsequent input for the shell.
+    /// Drain an already-buffered key from `self.bytes` without blocking or calling `poll()`.
+    pub(super) fn try_key(&mut self, shortcut: Option<super::ask::Shortcut>) -> Option<Key> {
+        while let Some(input) = self.next() {
+            let redraw = match input {
+                Input::Key(Event::FocusGained) => {
+                    appearance::refresh();
+                    false
+                }
+                Input::Key(event) => {
+                    if let Some(key) = shortcut.map_or_else(|| key_of(&event), |binding| binding.key(&event)) {
+                        return Some(key);
+                    }
+                    false
+                }
+                Input::Mode(value) => {
+                    appearance::mode(value);
+                    false
+                }
+                Input::Light(light) => theme::scheme(light),
+                Input::Background(value) => theme::report(&value),
+                Input::Da1 | Input::Ignore => false,
+            };
+            if redraw {
+                return Some(Key::Redraw);
+            }
+        }
+        None
+    }
+
+    /// Read only through the reply (and trailing DA1 sentinel), leaving any subsequent input for the shell.
     pub(super) fn background(&mut self, wait: Duration) -> io::Result<()> {
-        let end = Instant::now() + wait;
+        let mut end = Instant::now() + wait;
         while let Some(left) = end.checked_duration_since(Instant::now()) {
             if !self.read(Some(left), &mut [0], false)? {
                 break;
@@ -215,9 +246,10 @@ impl Reader {
             match self.next() {
                 Some(Input::Background(value)) => {
                     theme::report(&value);
-                    break;
+                    // Drain the companion DA1 sentinel briefly so it never leaks to the shell.
+                    end = end.min(Instant::now() + Duration::from_millis(20));
                 }
-                Some(Input::Key(_)) => break,
+                Some(Input::Da1) | Some(Input::Key(_)) => break,
                 _ => {}
             }
         }

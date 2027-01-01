@@ -1694,7 +1694,11 @@ export default {
   "Not a text file": "Не текстовый файл",
   "Could not read this file": "Не удалось прочитать файл",
   "This image could not be read back": "Не удалось повторно прочитать изображение",
-  "take back": "отозвать",
+  "Up next": "Далее",
+  "Show less": "Свернуть",
+  "Collapse": "Свернуть",
+  "Take back": "Отозвать",
+  "$1 more": "Ещё $1",
   "Back to the question, before the model reads it": "Вернуться к вопросу, пока модель его не прочитала",
   "Back into the input, before the model reads it": "Вернуть в поле ввода, пока модель не прочитала сообщение",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

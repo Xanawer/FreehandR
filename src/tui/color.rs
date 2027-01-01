@@ -1,6 +1,5 @@
 //! Keep layouts in RGB. Map only the changed screen rows to the terminal's requested color depth.
 use crate::rich::ColorSystem;
-use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 type Rgb = [i32; 3];
@@ -133,6 +132,37 @@ fn passthrough(text: &str, system: Depth, log: bool) -> bool {
     !text.as_bytes().contains(&0x1b) || (system == Some(ColorSystem::TrueColor) && (log || !text.contains(";5;")))
 }
 
+#[inline]
+fn parse_u8_fast(s: &str) -> Option<u8> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 3 {
+        return None;
+    }
+    let mut v = 0u16;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + u16::from(c - b'0');
+    }
+    (v <= 255).then_some(v as u8)
+}
+
+#[inline]
+fn push_u8(out: &mut String, n: i32) {
+    let n = n as u32;
+    if n >= 100 {
+        out.push((b'0' + (n / 100) as u8) as char);
+        out.push((b'0' + ((n / 10) % 10) as u8) as char);
+        out.push((b'0' + (n % 10) as u8) as char);
+    } else if n >= 10 {
+        out.push((b'0' + (n / 10) as u8) as char);
+        out.push((b'0' + (n % 10) as u8) as char);
+    } else {
+        out.push((b'0' + n as u8) as char);
+    }
+}
+
 fn rewrite_sgr(params: &str, system: Depth, log: bool, out: &mut String) {
     out.push_str("\x1b[");
     let mark = out.len();
@@ -150,7 +180,7 @@ fn rewrite_sgr(params: &str, system: Depth, log: bool, out: &mut String) {
     }
     while let Some(field) = fields.next() {
         if field != "38" && field != "48" {
-            if system.is_some() || !matches!(field.parse::<u8>(), Ok(30..=37 | 40..=47 | 90..=97 | 100..=107)) {
+            if system.is_some() || !matches!(parse_u8_fast(field), Some(30..=37 | 40..=47 | 90..=97 | 100..=107)) {
                 sep!();
                 out.push_str(field);
             }
@@ -158,18 +188,20 @@ fn rewrite_sgr(params: &str, system: Depth, log: bool, out: &mut String) {
         }
         let rgb = match fields.next() {
             Some("2") => [
-                fields.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) as i32,
-                fields.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) as i32,
-                fields.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) as i32,
+                fields.next().and_then(parse_u8_fast).unwrap_or(0) as i32,
+                fields.next().and_then(parse_u8_fast).unwrap_or(0) as i32,
+                fields.next().and_then(parse_u8_fast).unwrap_or(0) as i32,
             ],
             Some("5") => {
-                let Some(n) = fields.next().and_then(|n| n.parse::<u8>().ok()) else { continue };
+                let Some(n) = fields.next().and_then(parse_u8_fast) else { continue };
                 if system.is_none() {
                     continue;
                 }
                 if log || n < 16 || system == Some(ColorSystem::EightBit) {
                     sep!();
-                    let _ = write!(out, "{field};5;{n}");
+                    out.push_str(field);
+                    out.push_str(";5;");
+                    push_u8(out, n as i32);
                     continue;
                 }
                 palette(n)
@@ -179,7 +211,13 @@ fn rewrite_sgr(params: &str, system: Depth, log: bool, out: &mut String) {
         let Some(system) = system else { continue };
         sep!();
         if system == ColorSystem::TrueColor {
-            let _ = write!(out, "{field};2;{};{};{}", rgb[0], rgb[1], rgb[2]);
+            out.push_str(field);
+            out.push_str(";2;");
+            push_u8(out, rgb[0]);
+            out.push(';');
+            push_u8(out, rgb[1]);
+            out.push(';');
+            push_u8(out, rgb[2]);
         } else if log {
             let fg = crate::rich::rgb_codes(rgb.map(i64::from), system);
             if field == "38" {
@@ -188,14 +226,16 @@ fn rewrite_sgr(params: &str, system: Depth, log: bool, out: &mut String) {
                 out.push_str(&crate::rich::background(&fg));
             }
         } else if system == ColorSystem::EightBit {
-            let _ = write!(out, "{field};5;{}", indexed(rgb));
+            out.push_str(field);
+            out.push_str(";5;");
+            push_u8(out, indexed(rgb));
         } else if field == "38" {
             let code = basic(rgb, None);
             foreground = Some((rgb, code));
-            let _ = write!(out, "{code}");
+            push_u8(out, code);
         } else {
             let exclude = foreground.filter(|(fg, _)| *fg != rgb).map(|(_, code)| code);
-            let _ = write!(out, "{}", basic(rgb, exclude) + 10);
+            push_u8(out, basic(rgb, exclude) + 10);
         }
     }
     if out.len() == mark {

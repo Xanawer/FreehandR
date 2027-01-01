@@ -298,6 +298,11 @@ impl Reader<'_> {
     }
 }
 
+/// Pre-warm bundled syntax grammars on a background thread so the first code block doesn't stall.
+pub(crate) fn warm_syntax() {
+    syntax::warm();
+}
+
 /// *text* as Markdown, in lines at most *width* cells wide: rich's blocks with a blank line between them (none
 /// after a rule), and without padding at the ends of lines.
 pub fn render(text: &str, width: usize) -> Vec<Line> {

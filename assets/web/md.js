@@ -226,129 +226,285 @@ const CODE_SETS = Object.fromEntries(Object.entries(CODE_WORDS).map(([k, v]) => 
 const CODE_RULES = new Map();
 const tint = (kind, text) => kind ? `<span class="t-${kind}">${esc(text)}</span>` : esc(text);
 
+const ALPHA_LO = "abcdefghijklmnopqrstuvwxyz";
+const ALPHA_HI = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const DIGITS = "0123456789";
+const WORD_CHARS = ALPHA_LO + ALPHA_HI + DIGITS + "_";
+const IDENT_FIRST = ALPHA_LO + ALPHA_HI + "_$";
+
+function isWordChar(c) {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+}
+function isTypeWord(word) {
+  const c0 = word.charCodeAt(0);
+  if (c0 < 65 || c0 > 90) return false;
+  let hasLower = false;
+  for (let i = 1; i < word.length; i++) {
+    const c = word.charCodeAt(i);
+    if (c >= 97 && c <= 122) hasLower = true;
+    else if (!((c >= 65 && c <= 90) || (c >= 48 && c <= 57))) return false;
+  }
+  return hasLower;
+}
+
 function codeRules(lang) {
   if (CODE_RULES.has(lang)) return CODE_RULES.get(lang);
   const rules = [];
-  const add = (kind, re) => rules.push([kind, new RegExp(re.source, re.flags + "y")]);
+  const byChar = Array.from({ length: 128 }, () => []);
+  let hasFallback = false;
+  const add = (kind, re, firstChars = null, lookahead = false) => {
+    const entry = [kind, new RegExp(re.source, re.flags + "y"), lookahead];
+    rules.push(entry);
+    if (firstChars === null) {
+      hasFallback = true;
+      for (let i = 0; i < 128; i++) byChar[i].push(entry);
+    } else {
+      for (let i = 0; i < firstChars.length; i++) {
+        const cc = firstChars.charCodeAt(i);
+        if (cc < 128) byChar[cc].push(entry);
+      }
+    }
+  };
   const string = /"(?:\\[\s\S]|[^"\\\n])*(?:"|$)|'(?:\\[\s\S]|[^'\\\n])*(?:'|$)/;
   const blockComment = /\/\*[\s\S]*?(?:\*\/|$)/;
   const commentHash = new Set(["python", "bash", "ruby", "r", "yaml", "toml", "ini", "make", "dockerfile"]);
   if (lang === "latex") {
-    add("c", /%[^\n]*/);
+    add("c", /%[^\n]*/, "%");
     add((m) => tint("k", m[1]) + tint("p", "{") + tint("a", m[2]) + tint("p", "}"),
-      /(\\(?:label|ref|eqref|pageref|autoref|cite[a-zA-Z]*|begin|end))\{([^{}\n]*)\}/);
-    add("k", /\\(?:[A-Za-z@]+\*?|[^\n])/);
-    add("p", /\$\$?|[{}\[\]_^&~]/);
-    add("", /[^\\%${}\[\]_^&~]+/);
+      /(\\(?:label|ref|eqref|pageref|autoref|cite[a-zA-Z]*|begin|end))\{([^{}\n]*)\}/, "\\");
+    add("k", /\\(?:[A-Za-z@]+\*?|[^\n])/, "\\");
+    add("p", /\$\$?|[{}\[\]_^&~]/, "${}[]_^&~");
+    add("", /[^\\%${}\[\]_^&~]+/, null);
   } else if (lang === "bibtex") {
-    add("c", /%[^\n]*/);
-    add("k", /@[A-Za-z]+/);
-    add("a", /[\w-]+(?=\s*=)/);
-    add("s", string);
-    add("p", /[{}=,]/);
+    add("c", /%[^\n]*/, "%");
+    add("k", /@[A-Za-z]+/, "@");
+    add("a", /[\w-]+(?=\s*=)/, WORD_CHARS + "-", true);
+    add("s", string, "\"'");
+    add("p", /[{}=,]/, "{}=,");
   } else if (lang === "markup") {
-    add("c", /<!--[\s\S]*?(?:-->|$)/);
-    add("k", /<!DOCTYPE[^>]*>|<\/?[\w:.-]+/i);
-    add("a", /[\w:.-]+(?=\s*=)/);
-    add("s", string);
-    add("n", /&(?:#\d+|#x[\da-f]+|[a-z]+);/i);
-    add("p", /\/?>/);
-    add("", /[^<&>"'\s]+/);
+    add("c", /<!--[\s\S]*?(?:-->|$)/, "<");
+    add("k", /<!DOCTYPE[^>]*>|<\/?[\w:.-]+/i, "<");
+    add("a", /[\w:.-]+(?=\s*=)/, WORD_CHARS + ":.-", true);
+    add("s", string, "\"'");
+    add("n", /&(?:#\d+|#x[\da-f]+|[a-z]+);/i, "&");
+    add("p", /\/?>/, "/>");
+    add("", /[^<&>"'\s]+/, null);
   } else {
-    if (commentHash.has(lang)) add("c", /#[^\n]*/);
-    else if (lang === "sql") add("c", /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/);
-    else if (lang === "lua") add("c", /--\[\[[\s\S]*?(?:\]\]|$)|--[^\n]*/);
-    else if (lang !== "json" && lang !== "css") add("c", /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/);
-    if (lang === "css") add("c", blockComment);
+    if (commentHash.has(lang)) add("c", /#[^\n]*/, "#");
+    else if (lang === "sql") add("c", /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/, "-/");
+    else if (lang === "lua") add("c", /--\[\[[\s\S]*?(?:\]\]|$)|--[^\n]*/, "-");
+    else if (lang !== "json" && lang !== "css") add("c", /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)/, "/");
+    if (lang === "css") add("c", blockComment, "/");
     if (lang === "python") {
-      add("s", /(?:[rubf]{1,2})?(?:"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$))/i);
-      add("s", /[rubf]{1,2}(?:"(?:\\.|[^"\\\n])*(?:"|$)|'(?:\\.|[^'\\\n])*(?:'|$))/i);
-      add("a", /@[\w.]+/);
+      add("s", /(?:[rubf]{1,2})?(?:"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$))/i, "rubfRUBF\"'");
+      add("s", /[rubf]{1,2}(?:"(?:\\.|[^"\\\n])*(?:"|$)|'(?:\\.|[^'\\\n])*(?:'|$))/i, "rubfRUBF");
+      add("a", /@[\w.]+/, "@");
     }
-    if (["javascript", "typescript", "bash", "go"].includes(lang)) add("s", /`(?:\\[\s\S]|[^`\\])*(?:`|$)/);
-    if (lang === "toml") add("s", /"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)/);
-    if (lang === "lua") add("s", /\[\[[\s\S]*?(?:\]\]|$)/);
-    if (lang === "rust") add("s", /r(#+)?"[\s\S]*?"\1/);
-    if (["bash", "php", "make"].includes(lang)) add("a", /\$(?:\{[^}\n]*\}|\([^)\n]*\)|[\w@#?$*!-]+)/);
-    if (["c", "cpp"].includes(lang)) add("k", /#[ \t]*[a-z]+/);
-    if (lang === "json" || lang === "jsonc") add("a", /"(?:\\.|[^"\\])*"(?=\s*:)/);
+    if (["javascript", "typescript", "bash", "go"].includes(lang)) add("s", /`(?:\\[\s\S]|[^`\\])*(?:`|$)/, "`");
+    if (lang === "toml") add("s", /"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)/, "\"'");
+    if (lang === "lua") add("s", /\[\[[\s\S]*?(?:\]\]|$)/, "[");
+    if (lang === "rust") add("s", /r(#+)?"[\s\S]*?"\1/, "r");
+    if (["bash", "php", "make"].includes(lang)) add("a", /\$(?:\{[^}\n]*\}|\([^)\n]*\)|[\w@#?$*!-]+)/, "$");
+    if (["c", "cpp"].includes(lang)) add("k", /#[ \t]*[a-z]+/, "#");
+    if (lang === "json" || lang === "jsonc") add("a", /"(?:\\.|[^"\\])*"(?=\s*:)/, "\"", true);
     if (["yaml", "toml", "ini"].includes(lang)) {
-      add("a", /[\w.-]+(?=\s*[:=])/);
-      if (lang === "yaml") add("a", /[&*!][\w.-]+/);
-      else add("a", /\[[^\]\n]+\]/);
+      add("a", /[\w.-]+(?=\s*[:=])/, WORD_CHARS + ".-", true);
+      if (lang === "yaml") add("a", /[&*!][\w.-]+/, "&*!");
+      else add("a", /\[[^\]\n]+\]/, "[");
     }
     if (lang === "css") {
-      add("a", /--[\w-]+|[\w-]+(?=\s*:)/);
-      add("n", /#[\da-f]{3,8}\b/i);
-      add("k", /@[\w-]+|!important\b/);
-      add("f", /[.#][a-z_][\w-]*/i);
+      add("a", /--[\w-]+|[\w-]+(?=\s*:)/, WORD_CHARS + "-", true);
+      add("n", /#[\da-f]{3,8}\b/i, "#");
+      add("k", /@[\w-]+|!important\b/, "@!");
+      add("f", /[.#][a-z_][\w-]*/i, ".#");
     }
-    add("s", lang === "sql" ? /'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)/ : string);
+    add("s", lang === "sql" ? /'(?:''|[^'])*(?:'|$)|"(?:""|[^"])*(?:"|$)/ : string, "\"'");
   }
-  if (lang !== "latex" && lang !== "markup") {
+  const hasIdent = lang !== "latex" && lang !== "markup";
+  const lowerLang = lang === "sql" || lang === "yaml";
+  const plainWord = ["json", "jsonc", "yaml", "toml", "ini", "bibtex"].includes(lang);
+  const kwSet = CODE_SETS[lang];
+  let identEntry = null;
+  if (hasIdent) {
+    add("n", /\b(?:0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b/, DIGITS);
     const callAhead = /\s*\(/y;
-    const typeWord = /^[A-Z][A-Za-z\d]*[a-z][A-Za-z\d]*$/;
-    const lowerLang = lang === "sql" || lang === "yaml";
-    const plainWord = ["json", "jsonc", "yaml", "toml", "ini", "bibtex"].includes(lang);
-    add("n", /\b(?:0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b/);
-    add((m, at, code) => {
+    identEntry = [(m, at, code) => {
       const word = m[0], key = lowerLang ? word.toLowerCase() : word;
-      if (CODE_SETS[lang]?.has(key)) return tint("k", word);
-      if (plainWord) return esc(word);
+      if (kwSet?.has(key)) return tint("k", word);
+      if (plainWord) return word;
       callAhead.lastIndex = at + word.length;
       if (callAhead.test(code)) return tint("f", word);
-      if (typeWord.test(word)) return tint("t", word);
-      return esc(word);
-    }, /[A-Za-z_$][\w$]*/);
+      if (isTypeWord(word)) return tint("t", word);
+      return word;
+    }, /[A-Za-z_$][\w$]*/y, !plainWord];
+    rules.push(identEntry);
+    for (let i = 0; i < IDENT_FIRST.length; i++) byChar[IDENT_FIRST.charCodeAt(i)].push(identEntry);
   }
-  CODE_RULES.set(lang, rules);
-  return rules;
+  const identOnly = new Uint8Array(128);
+  if (identEntry) {
+    for (let i = 0; i < 128; i++) {
+      if (byChar[i].length === 1 && byChar[i][0] === identEntry) identOnly[i] = 1;
+    }
+  }
+  const compiled = { rules, byChar, hasFallback, identOnly, kwSet, lowerLang, plainWord, isRust: lang === "rust" };
+  CODE_RULES.set(lang, compiled);
+  return compiled;
 }
 
 const HIGHLIGHT_CACHE = new Map();
+const STREAM_HIGHLIGHT_CACHE = new Map();
 const WS_RUN = /[ \t\r\n]+/y;
 function highlight(code, lang, useCache = true) {
   lang = String(lang || "").toLowerCase();
   lang = Object.hasOwn(CODE_ALIASES, lang) ? CODE_ALIASES[lang] : lang;
-  if (code.length > 60000 || !(Object.hasOwn(CODE_WORDS, lang) || ["latex", "bibtex", "markup"].includes(lang))) {
+  const len = code.length;
+  if (len > 60000 || !(Object.hasOwn(CODE_WORDS, lang) || ["latex", "bibtex", "markup"].includes(lang))) {
     return esc(code);
   }
-  let cacheKey = "";
-  if (useCache) {
-    cacheKey = `${lang}\0${code}`;
-    const hit = HIGHLIGHT_CACHE.get(cacheKey);
+  const streamHit = useCache && len >= 256 ? STREAM_HIGHLIGHT_CACHE.get(lang) : null;
+  if (streamHit && code === streamHit.lastCode) return streamHit.lastHtml;
+  let langCache = null;
+  let streamPrefixHtml = "";
+  let at = 0;
+  let safeEnd = 0;
+  let safeOutLen = 0;
+  const isStreamContinue = Boolean(
+    streamHit && streamHit.safeEnd > 0 && len > streamHit.safeEnd
+      && code.charCodeAt(streamHit.safeEnd - 1) === 10
+      && code.charCodeAt(0) === streamHit.firstChar
+      && code.startsWith(streamHit.safePrefix),
+  );
+  if (isStreamContinue) {
+    streamPrefixHtml = streamHit.safeHtml;
+    at = streamHit.safeEnd;
+    safeEnd = at;
+  } else if (useCache) {
+    langCache = HIGHLIGHT_CACHE.get(lang);
+    const hit = langCache?.get(code);
     if (hit !== undefined) {
-      HIGHLIGHT_CACHE.delete(cacheKey);
-      HIGHLIGHT_CACHE.set(cacheKey, hit);
+      langCache.delete(code);
+      langCache.set(code, hit);
       return hit;
     }
   }
-  const rules = codeRules(lang), out = [];
-  for (let at = 0; at < code.length;) {
+  const spec = codeRules(lang);
+  const { rules, byChar, hasFallback, identOnly, kwSet, lowerLang, plainWord, isRust } = spec;
+  const out = [];
+  let pendingLookahead = false;
+  let blocked = false;
+  while (at < len) {
     const ch = code.charCodeAt(at);
     if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
-      WS_RUN.lastIndex = at;
-      const ws = WS_RUN.exec(code);
-      out.push(ws[0]);
-      at += ws[0].length;
+      let end = at;
+      let lastNl = -1;
+      while (end < len) {
+        const c = code.charCodeAt(end);
+        if (c === 10) { lastNl = end; end++; break; }
+        if (c === 32 || c === 9 || c === 13) end++;
+        else break;
+      }
+      out.push(code.slice(at, end));
+      at = end;
+      if (lastNl >= 0 && !blocked && !pendingLookahead) {
+        safeEnd = at;
+        safeOutLen = out.length;
+      }
+      continue;
+    }
+    if (ch < 128 && identOnly[ch]) {
+      let end = at + 1;
+      while (end < len && isWordChar(code.charCodeAt(end))) end++;
+      const word = code.slice(at, end);
+      const key = lowerLang ? word.toLowerCase() : word;
+      if (kwSet?.has(key)) {
+        out.push(`<span class="t-k">${word}</span>`);
+        pendingLookahead = false;
+      } else if (plainWord) {
+        out.push(word);
+        pendingLookahead = false;
+      } else {
+        let k = end;
+        while (k < len) {
+          const c = code.charCodeAt(k);
+          if (c === 32 || c === 9 || c === 10 || c === 13) k++;
+          else break;
+        }
+        if (k < len && code.charCodeAt(k) === 40) {
+          out.push(`<span class="t-f">${word}</span>`);
+          pendingLookahead = false;
+        } else {
+          out.push(isTypeWord(word) ? `<span class="t-t">${word}</span>` : word);
+          pendingLookahead = k >= len;
+        }
+      }
+      at = end;
+      continue;
+    }
+    const list = ch < 128 ? byChar[ch] : (hasFallback ? rules : null);
+    if (!list || !list.length) {
+      const start = at;
+      let needsEsc = false;
+      let hitNl = false;
+      while (at < len) {
+        const c = code.charCodeAt(at);
+        if (c < 128 && byChar[c].length) break;
+        if (c === 10) { at++; hitNl = true; break; }
+        if (c === 38 || c === 60 || c === 62 || c === 34 || c === 39) needsEsc = true;
+        at++;
+      }
+      const chunk = code.slice(start, at);
+      out.push(needsEsc ? esc(chunk) : chunk);
+      pendingLookahead = false;
+      if (hitNl && !blocked) {
+        safeEnd = at;
+        safeOutLen = out.length;
+      }
       continue;
     }
     let found = false;
-    for (const [kind, re] of rules) {
+    for (let r = 0; r < list.length; r++) {
+      const entry = list[r];
+      const re = entry[1];
       re.lastIndex = at;
       const m = re.exec(code);
       if (!m) continue;
+      const kind = entry[0];
       out.push(typeof kind === "function" ? kind(m, at, code) : tint(kind, m[0]));
-      at += m[0].length;
+      const nextAt = at + m[0].length;
+      if (isRust && m[0] === "r" && nextAt < len) {
+        const nc = code.charCodeAt(nextAt);
+        if (nc === 35 || nc === 34) blocked = true;
+      }
+      pendingLookahead = entry[2];
+      at = nextAt;
       found = true;
       break;
     }
-    if (!found) out.push(esc(code[at++]));
+    if (!found) {
+      out.push(esc(code[at++]));
+      pendingLookahead = false;
+    }
   }
-  const html = out.join("");
+  const suffixHtml = out.join("");
+  const html = streamPrefixHtml ? streamPrefixHtml + suffixHtml : suffixHtml;
   if (useCache) {
-    if (HIGHLIGHT_CACHE.size >= 256) HIGHLIGHT_CACHE.delete(HIGHLIGHT_CACHE.keys().next().value);
-    HIGHLIGHT_CACHE.set(cacheKey, html);
+    if (safeEnd >= 128) {
+      const safeHtml = safeOutLen === out.length ? html
+        : (streamPrefixHtml ? streamPrefixHtml + out.slice(0, safeOutLen).join("") : out.slice(0, safeOutLen).join(""));
+      STREAM_HIGHLIGHT_CACHE.set(lang, {
+        safeEnd,
+        firstChar: code.charCodeAt(0),
+        safePrefix: code.slice(0, safeEnd),
+        safeHtml,
+        lastCode: code,
+        lastHtml: html,
+      });
+    }
+    if (!isStreamContinue) {
+      if (!langCache) { langCache = new Map(); HIGHLIGHT_CACHE.set(lang, langCache); }
+      if (langCache.size >= 128) langCache.delete(langCache.keys().next().value);
+      langCache.set(code, html);
+    }
   }
   return html;
 }
@@ -920,7 +1076,21 @@ function inline(source) {
 }
 
 function markdown(source, previewFences = true) {
-  const lines = String(source).replace(/\r\n?/g, "\n").split("\n");
+  let raw = String(source);
+  if (raw.includes("\r")) raw = raw.replace(/\r\n?/g, "\n");
+  // Fast path: a streaming unclosed top-level fenced code block skips splitting & rejoining every line.
+  const fc0 = raw.charCodeAt(0);
+  if (fc0 === 96 || fc0 === 126 || fc0 === 32 || fc0 === 9) {
+    const nl = raw.indexOf("\n");
+    if (nl > 0) {
+      const firstLine = raw.slice(0, nl);
+      const fence = firstLine.match(/^\s*(```+|~~~+)\s*([\w+#.-]*)/);
+      if (fence && raw.indexOf(fence[1], nl + 1) < 0) {
+        return codeBlock(raw.slice(nl + 1), fence[2], previewFences);
+      }
+    }
+  }
+  const lines = raw.split("\n");
   const out = [];
   let para = [];
   // a line break the model wrote stays one, as in the terminal and in other chat interfaces
@@ -1055,12 +1225,13 @@ function markdown(source, previewFences = true) {
 }
 
 // Last safe top-level block split point in streaming Markdown: everything before it parses independently.
-function splitStableMarkdown(source) {
+function splitStableMarkdown(source, startOffset = 0) {
   const text = String(source);
-  if (text.length < 120) return 0;
+  const start = startOffset > 0 && startOffset < text.length ? startOffset : 0;
+  if (start === 0 && text.length < 120) return 0;
   let fence = null, mathClose = null, inList = false, inQuote = false, inTable = false;
-  let pendingBlank = -1, best = 0;
-  for (let pos = 0; pos < text.length;) {
+  let pendingBlank = -1, best = start;
+  for (let pos = start; pos < text.length;) {
     const nl = text.indexOf("\n", pos);
     if (nl < 0) break;                                 // never split on an incomplete final line
     const lineEnd = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
@@ -1155,6 +1326,7 @@ function diffHtml(patch, split = false) {
     const cls = line.startsWith("@@") ? "d-hunk" : line.startsWith("+") ? "d-add"
       : line.startsWith("-") ? "d-del" : "d-ctx";
     if (line.startsWith("Binary files")) return '<div class="d-note">Binary file</div>';
+    if (line.startsWith("\\ ")) return `<div class="d-note">${esc(line.slice(2))}</div>`;
     const text = cls === "d-hunk" ? line : line.slice(1);
     const body = cls === "d-hunk" ? esc(text) : lang ? highlight(text, lang, false) : esc(text);
     const number = cls === "d-hunk" ? "" : `<span class="d-num" data-line="${num}"`

@@ -69,33 +69,38 @@ fn repair(confirm: bool) -> Result<Value> {
 struct ActivityCached {
     cfg_stamp: Option<util::FileStamp>,
     wb_stamp: Option<util::FileStamp>,
-    cfg: Obj,
+    journal_stamp: Option<util::FileStamp>,
+    auth: String,
+    service: String,
+    model: String,
     outcome: String,
     summary: String,
 }
 
-static ACTIVITY_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, ActivityCached>>> =
+static ACTIVITY_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<ActivityCached>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) fn activity_row(info: &session::Info, busy: bool, seen: Value, names: &HashMap<String, String>) -> Value {
     let mut row = sidebar::row(info, busy, names);
     let cfg_path = info.path.join("config.json");
-    let wb_path = info.path.join("workbench.json");
+    let wb_path = info.path.join(".state/workbench.json");
+    let journal_path = info.path.join("log/journal.jsonl");
     let cfg_stamp = util::FileStamp::path(&cfg_path);
     let wb_stamp = util::FileStamp::path(&wb_path);
-    let (model, service, outcome, summary) = {
-        let auth = info.meta.get("auth").and_then(Value::as_str).unwrap_or("");
+    let journal_stamp = util::FileStamp::path(&journal_path);
+    let auth = info.meta.get("auth").and_then(Value::as_str).unwrap_or("");
+    let cached = {
         let cache = ACTIVITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let hit = cache.get(&info.path).filter(|c| c.cfg_stamp == cfg_stamp && c.wb_stamp == wb_stamp);
-        if let Some(c) = hit {
-            (
-                c.cfg.get("model").and_then(Value::as_str).unwrap_or("").to_owned(),
-                sidebar::service(&c.cfg, auth),
-                c.outcome.clone(),
-                c.summary.clone(),
-            )
-        } else {
-            drop(cache);
+        cache
+            .get(&info.path)
+            .filter(|c| {
+                c.cfg_stamp == cfg_stamp && c.wb_stamp == wb_stamp && c.journal_stamp == journal_stamp && c.auth == auth
+            })
+            .cloned()
+    };
+    let entry = match cached {
+        Some(c) => c,
+        None => {
             let ended = crate::control::outcome(&info.path);
             let outcome = s(&ended, "outcome").to_owned();
             let summary = s(&ended, "summary").to_owned();
@@ -105,17 +110,28 @@ pub(crate) fn activity_row(info: &session::Info, busy: bool, seen: Value, names:
             };
             let model = cfg.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
             let service = sidebar::service(&cfg, auth);
+            let entry = Arc::new(ActivityCached {
+                cfg_stamp,
+                wb_stamp,
+                journal_stamp,
+                auth: auth.to_owned(),
+                service,
+                model,
+                outcome,
+                summary,
+            });
             let mut cache = ACTIVITY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= 2048 {
                 cache.clear();
             }
-            cache.insert(
-                info.path.clone(),
-                ActivityCached { cfg_stamp, wb_stamp, cfg, outcome: outcome.clone(), summary: summary.clone() },
-            );
-            (model, service, outcome, summary)
+            cache.insert(info.path.clone(), Arc::clone(&entry));
+            entry
         }
     };
+    let service = entry.service.as_str();
+    let model = entry.model.as_str();
+    let outcome = entry.outcome.as_str();
+    let summary = entry.summary.as_str();
     let meta = &info.meta;
     let status = meta.get("status").and_then(Value::as_str).unwrap_or("");
     let status = if !busy && status == "running" {
@@ -123,19 +139,19 @@ pub(crate) fn activity_row(info: &session::Info, busy: bool, seen: Value, names:
     } else if outcome.is_empty() {
         status
     } else {
-        outcome.as_str()
+        outcome
     };
     let count = |k| meta.get(k).cloned().unwrap_or(json!(0));
     row["cost"] = count("cost_usd");
     row["cost_known"] = meta.get("cost_known").cloned().unwrap_or(json!(true));
     row["model"] = json!(model);
-    row["plan"] = json!(matches!(service.as_str(), "ChatGPT plan" | "GitHub Copilot"));
+    row["plan"] = json!(matches!(service, "ChatGPT plan" | "GitHub Copilot"));
     row["service"] = json!(service);
     row["input"] = count("input_tokens");
     row["output"] = count("output_tokens");
     row["status"] = json!(status);
     row["seen"] = seen;
-    row["summary"] = json!(if outcome == status { summary.as_str() } else { "" });
+    row["summary"] = json!(if outcome == status { summary } else { "" });
     if busy {
         row["since"] = json!(if info.asked > 0. { info.asked } else { info.updated });
         row["doing"] = Value::Null;
@@ -162,11 +178,14 @@ impl Hub {
         let seen = storage::read_seen()?;
         let names = projects::Settings::load().projects.names;
         let sessions = self.sessions.lock().unwrap().clone();
+        let now = util::now();
         let mut items = vec![];
-        for info in self.listed(interactive_only) {
+        for info in self.listed_arc(interactive_only) {
             let id = info.id();
             let c = sessions.get(&id);
-            let busy = c.is_some_and(|c| c.busy()) || live::locked(&info.path);
+            let maybe_external =
+                info.meta.get("status").and_then(Value::as_str) == Some("running") || now - info.updated < 300.0;
+            let busy = c.is_some_and(|c| c.busy()) || (maybe_external && live::locked(&info.path));
             let mut row = activity_row(&info, busy, seen.get(&id).cloned().unwrap_or(json!(0)), &names);
             if busy {
                 if let Some(c) = c {

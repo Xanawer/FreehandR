@@ -94,9 +94,9 @@ impl Hub {
         self.folder(s(d, "cwd")).map(Some)
     }
 
-    pub(super) fn listed(&self, interactive_only: bool) -> Vec<Info> {
-        let mut found = session::listed_sessions(interactive_only);
-        let known: HashSet<_> = found.iter().map(Info::id).collect();
+    pub(super) fn listed_arc(&self, interactive_only: bool) -> Vec<std::sync::Arc<Info>> {
+        let mut found = session::listed_sessions_arc(interactive_only);
+        let known: HashSet<String> = found.iter().map(|i| i.id()).collect();
         let others = self
             .sessions
             .lock()
@@ -112,7 +112,7 @@ impl Hub {
                     if info.title.is_empty() {
                         info.title = first;
                     }
-                    found.push(info)
+                    found.push(std::sync::Arc::new(info));
                 }
             }
         }
@@ -120,20 +120,16 @@ impl Hub {
         found
     }
 
+    pub(super) fn listed(&self, interactive_only: bool) -> Vec<Info> {
+        self.listed_arc(interactive_only).into_iter().map(|i| (*i).clone()).collect()
+    }
+
     fn rows(&self, infos: &[Info], names: &Names) -> HashMap<PathBuf, Value> {
-        let sessions: Vec<(String, std::sync::Arc<super::live::Conversation>)> = {
-            let guard = self.sessions.lock().unwrap();
-            if guard.is_empty() {
-                Vec::new()
-            } else {
-                guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-            }
-        };
+        let sessions = self.sessions.lock().unwrap().clone();
         infos
             .iter()
             .map(|info| {
-                let id = info.id();
-                let open = sessions.iter().find(|(k, _)| k == &id).map(|(_, c)| c);
+                let open = if sessions.is_empty() { None } else { sessions.get(&info.id()) };
                 let mut row = row(info, open.is_some_and(|c| c.busy_or_elsewhere()), names);
                 row["question_count"] = json!(open.map_or(0, |c| c.question_count()));
                 (info.path.clone(), row)
@@ -141,10 +137,127 @@ impl Hub {
             .collect()
     }
 
+    fn overview_ready(settings: &Obj, fresh: &Obj) -> bool {
+        (truthy(settings.get("gateway")) && !crate::runtime::cliproxy::active(settings))
+            || if truthy(settings.get("active_connection")) {
+                super::workbench::connections::credential(settings)["ready"] == true
+            } else {
+                session::credentials_problem(fresh).is_none()
+            }
+    }
+
     pub(super) fn overview_reply(&self, q: &Value, if_none_match: &str) -> Result<super::Reply> {
-        let value = self.overview(q)?;
+        use std::sync::{Arc, Mutex, OnceLock};
+        // Retain Arcs in the cache entry so Arc::ptr_eq cannot suffer allocator address reuse (ABA).
+        struct CachedOverview {
+            auth_home: PathBuf,
+            hub_cwd: PathBuf,
+            cwd: Option<PathBuf>,
+            query: Value,
+            ready: bool,
+            git_top: Option<PathBuf>,
+            auth_stamp: Option<util::FileStamp>,
+            settings: Arc<Obj>,
+            models: Arc<Obj>,
+            found: Vec<(Arc<Info>, bool, usize)>,
+            project_dirs: Vec<(PathBuf, bool)>,
+            etag: String,
+            body: Arc<Vec<u8>>,
+        }
+        static CACHE: OnceLock<Mutex<Option<CachedOverview>>> = OnceLock::new();
+        let cwd = self.location(q)?;
+        let settings = session::load_settings_arc();
+        let models = session::models_cache_arc();
+        let fresh = session::config_from_settings(cwd.as_deref().unwrap_or(&self.cwd), true, &Obj::new(), &settings);
+        let ready = Self::overview_ready(&settings, &fresh);
+        let git_top = cwd.as_deref().and_then(session::git_root);
+        let auth_home = crate::runtime::auth::home();
+        let auth_stamp = util::FileStamp::path(&auth_home.join("auth.json"));
+        session::sync_catalog_later();
+        let found_arc = self.listed_arc(true);
+        let sessions = self.sessions.lock().unwrap().clone();
+        let found_state: Vec<(Arc<Info>, bool, usize)> = found_arc
+            .into_iter()
+            .map(|info| {
+                let open = if sessions.is_empty() { None } else { sessions.get(&info.id()) };
+                let busy = open.is_some_and(|c| c.busy_or_elsewhere());
+                let questions = open.map_or(0, |c| c.question_count());
+                (info, busy, questions)
+            })
+            .collect();
+        let options = projects::Settings::from_map(&settings);
+        let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut project_dirs: Vec<(PathBuf, bool)> = Vec::new();
+        let mut check_dir = |pb: PathBuf| {
+            if seen_dirs.insert(pb.clone()) {
+                let ok = pb.is_dir();
+                project_dirs.push((pb, ok));
+            }
+        };
+        if let Some(c) = &cwd {
+            check_dir(c.clone());
+        }
+        for p in &options.projects.added {
+            check_dir(PathBuf::from(p));
+        }
+        for (info, _, _) in &found_state {
+            if info.interactive() {
+                if let Some(folder) = info.project() {
+                    check_dir(PathBuf::from(folder));
+                }
+            }
+        }
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some(c) = guard.as_ref() {
+                let same = c.auth_home == auth_home
+                    && c.hub_cwd == self.cwd
+                    && c.cwd == cwd
+                    && c.ready == ready
+                    && c.git_top == git_top
+                    && c.auth_stamp == auth_stamp
+                    && Arc::ptr_eq(&c.settings, &settings)
+                    && Arc::ptr_eq(&c.models, &models)
+                    && c.project_dirs == project_dirs
+                    && c.found.len() == found_state.len()
+                    && c.found
+                        .iter()
+                        .zip(&found_state)
+                        .all(|((a, ab, aq), (b, bb, bq))| ab == bb && aq == bq && Arc::ptr_eq(a, b))
+                    && c.query == *q;
+                if same {
+                    if !if_none_match.is_empty() && if_none_match == c.etag {
+                        return Ok(super::Reply::data("application/json; charset=utf-8", Vec::new())
+                            .status(304)
+                            .header("ETag", c.etag.clone()));
+                    }
+                    return Ok(super::Reply::data("application/json; charset=utf-8", (*c.body).clone())
+                        .header("ETag", c.etag.clone()));
+                }
+            }
+        }
+        let found: Vec<Info> = found_state.iter().map(|(i, _, _)| (**i).clone()).collect();
+        let value = self.overview_with(q, cwd.clone(), &settings, fresh, ready, git_top.clone(), found);
         let body = crate::pyjson::to_string(&value, crate::pyjson::UNICODE).into_bytes();
         let etag = format!("W/\"{}\"", &util::sha_hex(&body)[..16]);
+        let body_arc = Arc::new(body.clone());
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(CachedOverview {
+                auth_home,
+                hub_cwd: self.cwd.clone(),
+                cwd,
+                query: q.clone(),
+                ready,
+                git_top,
+                auth_stamp,
+                settings,
+                models,
+                found: found_state,
+                project_dirs,
+                etag: etag.clone(),
+                body: body_arc,
+            });
+        }
         if !if_none_match.is_empty() && if_none_match == etag {
             return Ok(super::Reply::data("application/json; charset=utf-8", Vec::new())
                 .status(304)
@@ -156,9 +269,26 @@ impl Hub {
     pub(super) fn overview(&self, q: &Value) -> Result<Value> {
         let cwd = self.location(q)?;
         let settings = session::load_settings_arc();
-        let options = projects::Settings::from_map(&settings);
+        let fresh = session::config_from_settings(cwd.as_deref().unwrap_or(&self.cwd), true, &Obj::new(), &settings);
+        let ready = Self::overview_ready(&settings, &fresh);
+        let git_top = cwd.as_deref().and_then(session::git_root);
         session::sync_catalog_later();
         let found = self.listed(true);
+        Ok(self.overview_with(q, cwd, &settings, fresh, ready, git_top, found))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn overview_with(
+        &self,
+        q: &Value,
+        cwd: Option<PathBuf>,
+        settings: &Obj,
+        fresh: Obj,
+        ready: bool,
+        git_top: Option<PathBuf>,
+        found: Vec<Info>,
+    ) -> Value {
+        let options = projects::Settings::from_map(settings);
         let aliases = &options.projects.names;
         let mut rows = self.rows(&found, aliases);
         let limit = s(q, "projects").parse().unwrap_or(projects::MAX_LISTED).max(1);
@@ -228,14 +358,6 @@ impl Hub {
                 projects.iter().find(|g| g["path"] == json!(cwd)).map(|g| g["sessions"].clone()).unwrap_or(json!([]))
             }
         };
-        let fresh = session::new_config(cwd.as_deref().unwrap_or(&self.cwd), true, &Obj::new());
-        let ready = (truthy(settings.get("gateway")) && !crate::runtime::cliproxy::active(&settings))
-            || if truthy(settings.get("active_connection")) {
-                super::workbench::connections::credential(&settings)["ready"] == true
-            } else {
-                session::credentials_problem(&fresh).is_none()
-            };
-        let git_top = cwd.as_deref().and_then(session::git_root);
         let project = cwd.as_deref().map(|c| {
             git_top
                 .as_deref()
@@ -269,7 +391,7 @@ impl Hub {
             .filter(|(_, n)| n.as_u64().is_some_and(|n| (1..=projects::MAX_LISTED as u64).contains(&n)))
             .map(|(k, n)| (k.clone(), n.clone()))
             .collect();
-        Ok(json!({"version":VERSION,"message_modes":["steer","queue"],"cwd":cwd,"no_project":no_project,
+        json!({"version":VERSION,"message_modes":["steer","queue"],"cwd":cwd,"no_project":no_project,
             "home":util::home_dir(),"sessions":current,
             "image_input_max":INPUT_MAX,"image_max_bytes":super::live::image_budget(&fresh),
             "connection_names":connection_names,"project_name":project_name,
@@ -281,7 +403,7 @@ impl Hub {
             "project":project,"efforts":session::model_efforts(&fresh,None),
             "default_efforts":modelmetadata::DEFAULT_EFFORTS,"theme":options.theme,"show_thinking":options.thinking,
             "notify":settings.get("notify").cloned().unwrap_or_default(),
-            "ready":ready,"git":git_top.is_some()}))
+            "ready":ready,"git":git_top.is_some()})
     }
 
     /// One list by itself, page by page, unlike the overview that the page asks for again and again. The filter comes

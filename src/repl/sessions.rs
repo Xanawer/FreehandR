@@ -40,7 +40,7 @@ impl Repl {
         loop {
             let mut found = if all { session::all_sessions() } else { session::for_cwd(&self.cwd, true) };
             found.retain(|s| s.path != self.dir);
-            if !all && found.is_empty() && !session::all_sessions().iter().any(|s| s.path != self.dir) {
+            if !all && found.is_empty() && !session::has_other_session(&self.dir) {
                 return self.report("No earlier sessions.", "dim");
             }
             let folders = if all { "this folder" } else { "every folder" };

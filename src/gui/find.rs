@@ -93,6 +93,7 @@ pub(super) struct Search {
     due: Option<Instant>,
     pending: Option<Scan>,
     results: Vec<Hit>,
+    projects: Option<Vec<store::Project>>,
 }
 
 impl Search {
@@ -137,14 +138,15 @@ impl Search {
                 .into_iter()
                 .map(|(i, line)| Hit::session(i, line))
                 .collect();
-            let folders = store::projects(data.sessions, data.projects, data.cwd.as_deref());
-            for g in folders.into_iter().filter(|g| !g.missing && g.name.to_lowercase().contains(&q)).take(10) {
-                if let Some(dir) = g.path {
+            let folders =
+                self.projects.get_or_insert_with(|| store::projects(data.sessions, data.projects, data.cwd.as_deref()));
+            for g in folders.iter().filter(|g| !g.missing && g.name.to_lowercase().contains(&q)).take(10) {
+                if let Some(dir) = &g.path {
                     self.results.push(Hit {
-                        label: g.name,
+                        label: g.name.clone(),
                         detail: short_path(&dir.to_string_lossy()),
                         line: String::new(),
-                        target: Target::Project(dir),
+                        target: Target::Project(dir.clone()),
                     });
                 }
             }

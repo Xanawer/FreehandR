@@ -105,7 +105,13 @@ pub enum Key {
 pub fn key_of(ev: &Event) -> Option<Key> {
     let k: &KeyEvent = match ev {
         Event::Key(k) if k.kind != KeyEventKind::Release => k,
-        Event::Paste(s) => return Some(Key::Paste(s.replace("\r\n", "\n").replace('\r', "\n"))),
+        Event::Paste(s) => {
+            return Some(Key::Paste(if s.as_bytes().contains(&b'\r') {
+                s.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                s.clone()
+            }));
+        }
         Event::Resize(..) => return Some(Key::Redraw),
         Event::Mouse(m) if m.kind != event::MouseEventKind::Moved => return Some(Key::Mouse(*m)),
         _ => return None,
@@ -354,6 +360,12 @@ impl Input {
         self
     }
 
+    pub(crate) fn prewarm_files(&mut self) {
+        if let Some(files) = &mut self.files {
+            files.prewarm();
+        }
+    }
+
     fn word(&self) -> &str {
         self.text[..self.at].rsplit(char::is_whitespace).next().unwrap_or_default()
     }
@@ -391,9 +403,12 @@ impl Input {
             return vec![];
         }
         let starts: Vec<usize> = (0..self.commands.len()).filter(|&i| self.commands[i].0.starts_with(before)).collect();
-        let inside = (0..self.commands.len())
-            .filter(|&i| before.len() > 1 && self.commands[i].0[1..].contains(&before[1..]) && !starts.contains(&i));
-        starts.iter().copied().chain(inside).collect()
+        let inside = (0..self.commands.len()).filter(|&i| {
+            before.len() > 1
+                && self.commands[i].0[1..].contains(&before[1..])
+                && !self.commands[i].0.starts_with(before)
+        });
+        starts.into_iter().chain(inside).collect()
     }
 
     fn has_menu_match(&self) -> bool {
@@ -422,6 +437,7 @@ impl Input {
             let start = self.at - self.word().len();
             let insert = format!("@{command}{}", if dir { "" } else { " " });
             self.text.replace_range(start..self.at, &insert);
+            self.text_rev = self.text_rev.wrapping_add(1);
             self.at = start + insert.len();
             self.menu_at = 0;
             self.menu_closed = !dir;
@@ -429,6 +445,7 @@ impl Input {
             return insert;
         }
         self.text = command.clone() + &self.text[self.at..];
+        self.text_rev = self.text_rev.wrapping_add(1);
         self.at = command.len();
         self.menu_closed = true;
         command
@@ -813,6 +830,17 @@ pub fn ago(ts: f64) -> String {
 
 /// *s* cut to at most *width* cells, with "…" when something was cut.
 pub fn fit(s: &str, width: usize) -> String {
+    if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        if s.len() <= width {
+            return s.to_owned();
+        }
+        let mut out = String::with_capacity(width + 2);
+        if width > 0 {
+            out.push_str(&s[..width - 1]);
+            out.push('…');
+        }
+        return out;
+    }
     if width_of(s) <= width {
         return s.to_string();
     }
@@ -832,27 +860,24 @@ pub fn fit(s: &str, width: usize) -> String {
     out
 }
 
-/// The text broken into rows of *room* cells, and the row and column of byte offset *at*.
-fn wrap(text: &str, at: usize, room: usize, first_indent: usize) -> (Vec<String>, (usize, usize)) {
+/// The text broken into rows of *room* cells, recording each row's starting byte offset and the final column so
+/// cursor motion computes `(row, col)` in O(log R) without re-wrapping the draft.
+fn wrap_rows(text: &str, room: usize, first_indent: usize) -> (Vec<String>, Vec<usize>, usize) {
     let mut rows = vec![String::new()];
+    let mut starts = vec![0usize];
     let mut col = first_indent;
-    let mut cursor = None;
     for (i, c) in text.char_indices() {
         if c == '\n' {
-            if i == at {
-                cursor = Some((rows.len() - 1, col));
-            }
             rows.push(String::new());
+            starts.push(i + 1);
             col = 0;
             continue;
         }
         let (shown, w) = cell(c);
         if col > 0 && col + w > room {
             rows.push(String::new());
+            starts.push(i);
             col = 0;
-        }
-        if i == at {
-            cursor = Some((rows.len() - 1, col));
         }
         rows.last_mut().unwrap().push(shown);
         col += w;
@@ -860,9 +885,27 @@ fn wrap(text: &str, at: usize, room: usize, first_indent: usize) -> (Vec<String>
     // BufferControl reserves space for a cursor after the last character, even on an empty draft.
     if col >= room {
         rows.push(String::new());
+        starts.push(text.len());
         col = 0;
     }
-    let cursor = cursor.unwrap_or((rows.len() - 1, col));
+    (rows, starts, col)
+}
+
+fn cursor_in_wrapped(text: &str, starts: &[usize], last_col: usize, at: usize, first_indent: usize) -> (usize, usize) {
+    if at >= text.len() {
+        return (starts.len() - 1, last_col);
+    }
+    let row = starts.partition_point(|&s| s <= at).saturating_sub(1);
+    let mut col = if row == 0 { first_indent } else { 0 };
+    for c in text[starts[row]..at].chars() {
+        col += cell(c).1;
+    }
+    (row, col)
+}
+
+fn wrap(text: &str, at: usize, room: usize, first_indent: usize) -> (Vec<String>, (usize, usize)) {
+    let (rows, starts, last_col) = wrap_rows(text, room, first_indent);
+    let cursor = cursor_in_wrapped(text, &starts, last_col, at, first_indent);
     (rows, cursor)
 }
 
@@ -882,12 +925,23 @@ fn piece(code: &str, text: impl Into<String>) -> Piece {
 }
 
 struct WrapCache {
-    text: String,
-    at: usize,
+    text_rev: u64,
+    empty: bool,
+    busy: bool,
+    text_len: usize,
+    edge_hash: u64,
     room: usize,
     first_indent: usize,
     lines: Vec<String>,
-    cursor: (usize, usize),
+    row_starts: Vec<usize>,
+    last_col: usize,
+}
+
+fn edge_fingerprint(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.as_bytes().hash(&mut h);
+    h.finish()
 }
 
 /// *cells* as runs of one colour each, for a row that is cut at its edge piece by piece.
@@ -1081,10 +1135,91 @@ fn menu_rows(input: &Input, width: usize) -> Vec<String> {
     rows
 }
 
+fn cached_rule(shell_mode: bool, width: usize) -> String {
+    use std::cell::RefCell;
+    type RuleKey = (bool, usize, &'static str);
+    thread_local! {
+        static CACHE: RefCell<Option<(RuleKey, String)>> = const { RefCell::new(None) };
+    }
+    let key = (shell_mode, width, crate::theme::current().text);
+    CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some((k, v)) = guard.as_ref() {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let v = paint(if shell_mode { "shell" } else { "rule" }, &"─".repeat(width));
+        *guard = Some((key, v.clone()));
+        v
+    })
+}
+
+fn cached_footer_row(
+    footer: &Footer,
+    hint: &[Piece],
+    keep: bool,
+    width: usize,
+    kind: &'static str,
+    slam: bool,
+) -> (String, (usize, usize)) {
+    use std::cell::RefCell;
+    #[derive(PartialEq)]
+    struct Key {
+        model: String,
+        level_bits: Option<u64>,
+        tail: String,
+        hint: Vec<Piece>,
+        keep: bool,
+        width: usize,
+        kind: &'static str,
+        slam: bool,
+        palette: &'static str,
+    }
+    type CachedFooter = (Key, (String, (usize, usize)));
+    thread_local! {
+        static CACHE: RefCell<Option<CachedFooter>> = const { RefCell::new(None) };
+    }
+    let level_bits = footer.level.map(f64::to_bits);
+    let palette = crate::theme::current().text;
+    let hit = CACHE.with(|cell| {
+        let guard = cell.borrow();
+        guard.as_ref().and_then(|(k, v)| {
+            (k.width == width
+                && k.keep == keep
+                && k.slam == slam
+                && k.kind == kind
+                && k.palette == palette
+                && k.level_bits == level_bits
+                && k.model == footer.model
+                && k.tail == footer.tail
+                && k.hint.as_slice() == hint)
+                .then(|| v.clone())
+        })
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let out = footer_row(footer, hint, keep, width, kind, slam);
+    let key = Key {
+        model: footer.model.clone(),
+        level_bits,
+        tail: footer.tail.clone(),
+        hint: hint.to_vec(),
+        keep,
+        width,
+        kind,
+        slam,
+        palette,
+    };
+    CACHE.with(|cell| *cell.borrow_mut() = Some((key, out.clone())));
+    out
+}
+
 pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -> Frame {
     let width = width.max(10);
     let shell_mode = input.text.starts_with('!') && input.find.is_none();
-    let rule = paint(if shell_mode { "shell" } else { "rule" }, &"─".repeat(width));
+    let rule = cached_rule(shell_mode, width);
     let (hint, keep) = if let Some(find) = &input.find {
         (vec![piece("accent", find.count()), piece("2", " · enter/n older · N newer · esc close")], true)
     } else if let Some(flash) = input.flash_text(now) {
@@ -1099,7 +1234,7 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
         (vec![piece("2", if input.busy { BUSY_HINT } else { "? for shortcuts" })], false)
     };
     // the footer first: the stage's bar travels from where the footer's bar is
-    let (footer, origin) = footer_row(footer, &hint, keep, width, input.bar_kind, input.slam.is_some());
+    let (footer, origin) = cached_footer_row(footer, &hint, keep, width, input.bar_kind, input.slam.is_some());
     // the lines above the input (Python's InputArea): while the model works, what it is doing and what waits for
     // it; while a context edit plays, the stage instead
     let mut rows = match &input.slam {
@@ -1142,16 +1277,35 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
         let at_rel = input.at.saturating_sub(shell);
         let room = width - 2;
         let first_indent = shell.saturating_sub(1);
+        let edge_hash = edge_fingerprint(text);
         let mut cache = input.wrap_cache.borrow_mut();
-        let hit = cache
-            .as_ref()
-            .is_some_and(|c| c.at == at_rel && c.room == room && c.first_indent == first_indent && c.text == text);
+        let hit = cache.as_ref().is_some_and(|c| {
+            c.text_rev == input.text_rev
+                && c.empty == empty
+                && c.busy == input.busy
+                && c.text_len == text.len()
+                && c.edge_hash == edge_hash
+                && c.room == room
+                && c.first_indent == first_indent
+        });
         if !hit {
-            let (lines, cursor) = wrap(text, at_rel, room, first_indent);
-            *cache = Some(WrapCache { text: text.to_owned(), at: at_rel, room, first_indent, lines, cursor });
+            let (lines, row_starts, last_col) = wrap_rows(text, room, first_indent);
+            *cache = Some(WrapCache {
+                text_rev: input.text_rev,
+                empty,
+                busy: input.busy,
+                text_len: text.len(),
+                edge_hash,
+                room,
+                first_indent,
+                lines,
+                row_starts,
+                last_col,
+            });
         }
         let cached = cache.as_ref().unwrap();
-        let (lines, (crow, ccol)) = (&cached.lines, cached.cursor);
+        let lines = &cached.lines;
+        let (crow, ccol) = cursor_in_wrapped(text, &cached.row_starts, cached.last_col, at_rel, first_indent);
         let visible = input.height.saturating_sub(top + 2).clamp(1, 12);
         let start = input
             .input_scroll
@@ -2214,6 +2368,11 @@ impl FullScreen {
     pub fn key(&self, wait: Option<Duration>) -> io::Result<Option<Key>> {
         appearance::key(wait)
     }
+
+    /// Drain an already-buffered key without blocking.
+    pub fn try_key(&self) -> Option<Key> {
+        appearance::try_key()
+    }
 }
 
 impl Drop for FullScreen {
@@ -2379,7 +2538,7 @@ pub fn pick_over(log: &ScreenLog, p: &mut Picker) -> io::Result<Option<String>> 
     let chosen = loop {
         let (width, height) = screen.size();
         log.reflow(width);
-        screen.draw(&compose(log, &picker_frame(p, width), height))?;
+        screen.draw_composed(log, &picker_frame(p, width), (width, height))?;
         let Some(key) = screen.key(None)? else { continue };
         match p.handle(key) {
             Pick::Edit => continue,
@@ -3366,5 +3525,87 @@ mod attachment_tests {
         i.put("a\\");
         assert_eq!(i.handle(Key::Enter, now), Outcome::Edit);
         assert_eq!(i.text, "a\n");
+    }
+
+    #[test]
+    fn wrap_rows_and_cursor_lookup_match_wrap_at_every_offset() {
+        // Independent char-by-char oracle verbatim from the original wrap algorithm.
+        fn oracle(text: &str, at: usize, room: usize, first_indent: usize) -> (Vec<String>, (usize, usize)) {
+            let mut rows = vec![String::new()];
+            let mut col = first_indent;
+            let mut cursor = None;
+            for (i, c) in text.char_indices() {
+                if c == '\n' {
+                    if i == at {
+                        cursor = Some((rows.len() - 1, col));
+                    }
+                    rows.push(String::new());
+                    col = 0;
+                    continue;
+                }
+                let (shown, w) = cell(c);
+                if col > 0 && col + w > room {
+                    rows.push(String::new());
+                    col = 0;
+                }
+                if i == at {
+                    cursor = Some((rows.len() - 1, col));
+                }
+                rows.last_mut().unwrap().push(shown);
+                col += w;
+            }
+            if col >= room {
+                rows.push(String::new());
+                col = 0;
+            }
+            let end = (rows.len() - 1, col);
+            (rows, cursor.unwrap_or(end))
+        }
+        let samples =
+            ["", "hello", "0123456789abcdef", "line1\n\nline3 with 界世界 emoji 😀 end", "界界界界界", "abc\ndef\n"];
+        for text in samples {
+            for room in [4, 7, 12] {
+                for indent in [0, 2] {
+                    let (rows, starts, last_col) = wrap_rows(text, room, indent);
+                    for at in text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())) {
+                        let (ref_rows, ref_cursor) = oracle(text, at, room, indent);
+                        assert_eq!(rows, ref_rows, "rows mismatch text={text:?} room={room} indent={indent}");
+                        let got = cursor_in_wrapped(text, &starts, last_col, at, indent);
+                        assert_eq!(
+                            got, ref_cursor,
+                            "cursor mismatch text={text:?} at={at} room={room} indent={indent}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vim_undo_and_middle_edit_never_return_stale_wrap_cache() {
+        let now = Instant::now();
+        let footer = Footer { model: "m".into(), level: None, tail: String::new() };
+        let mut i = Input::new(vec![]);
+        i.set_vim(true);
+        let original = format!("{}ALPHA{}", "a".repeat(30), "b".repeat(30));
+        i.put(&original);
+        let _ = input_frame(&i, 80, &footer, now);
+        // Move into the middle of the long draft, replace 'A' with 'Z' (same length & ends), redraw, then undo/redo.
+        i.at = 31;
+        i.handle(Key::Esc, now);
+        i.handle(Key::Char('s'), now);
+        i.handle(Key::Char('Z'), now);
+        i.handle(Key::Esc, now);
+        assert_eq!(i.text.len(), original.len());
+        let edited = input_frame(&i, 80, &footer, now);
+        assert!(edited.rows.iter().any(|r| r.contains("ZLPHA")), "edited frame: {:?}", edited.rows);
+        assert!(!edited.rows.iter().any(|r| r.contains("ALPHA")), "stale cache after edit: {:?}", edited.rows);
+        i.handle(Key::Char('u'), now);
+        let undone = input_frame(&i, 80, &footer, now);
+        assert!(undone.rows.iter().any(|r| r.contains("ALPHA")), "stale cache after vim undo: {:?}", undone.rows);
+        assert!(!undone.rows.iter().any(|r| r.contains("ZLPHA")), "stale cache after vim undo: {:?}", undone.rows);
+        i.handle(Key::Char('U'), now);
+        let redone = input_frame(&i, 80, &footer, now);
+        assert!(redone.rows.iter().any(|r| r.contains("ZLPHA")), "stale cache after vim redo: {:?}", redone.rows);
     }
 }

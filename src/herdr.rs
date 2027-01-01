@@ -45,22 +45,30 @@ pub fn begin(dir: &Path) {
 
 /// A turn started, or a queued message joined the one running.
 pub fn working() {
-    send(&status("working", "", ""));
+    if active() {
+        send(&status("working", "", ""));
+    }
 }
 
 /// A turn ended: Herdr tells the person it is done, or shows it as idle once they look.
 pub fn done() {
-    send(&status("done", "", ""));
+    if active() {
+        send(&status("done", "", ""));
+    }
 }
 
 /// Ready for input, with nothing waiting.
 pub fn idle() {
-    send(&status("idle", "", ""));
+    if active() {
+        send(&status("idle", "", ""));
+    }
 }
 
 /// Waiting on the person: a question, a permission or a sign-in.
 pub fn blocked(kind: &str, msg: &str) {
-    send(&status("blocked", kind, msg));
+    if active() {
+        send(&status("blocked", kind, msg));
+    }
 }
 
 /// The session's title changed (an automatic one or `/rename`): the tab follows it without waiting for a turn.

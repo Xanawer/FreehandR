@@ -15,23 +15,25 @@ pub(crate) struct Tuning {
     pub telemetry: bool,
 }
 
-fn read() -> Result<Obj, String> {
+fn read_tuning() -> Result<Tuning, String> {
     use std::sync::{Mutex, OnceLock};
-    type TuningCache = Option<(PathBuf, util::FileStamp, Obj)>;
+    type TuningCache = Option<(PathBuf, util::FileStamp, Tuning)>;
     static CACHE: OnceLock<Mutex<TuningCache>> = OnceLock::new();
     let path = auth::home().join("freehandr-tuning.json");
     let meta = match std::fs::metadata(&path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Obj::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Tuning { rtk: false, pxpipe: false, telemetry: true });
+        }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let stamp = util::FileStamp::of(&meta);
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Some(st) = stamp {
         if let Ok(guard) = cache.lock() {
-            if let Some((cp, cs, data)) = guard.as_ref() {
+            if let Some((cp, cs, tuning)) = guard.as_ref() {
                 if *cp == path && *cs == st {
-                    return Ok(data.clone());
+                    return Ok(*tuning);
                 }
             }
         }
@@ -43,9 +45,31 @@ fn read() -> Result<Obj, String> {
             return Err(format!("{}: {key} must be true or false", path.display()));
         }
     }
+    let tuning = Tuning {
+        rtk: data.get("rtk").is_some_and(|v| v == true),
+        telemetry: data.get("telemetry").is_none_or(|v| v == true),
+        pxpipe: data.get("pxpipe").is_some_and(|v| v == true),
+    };
     if let Some(st) = stamp {
         if let Ok(mut guard) = cache.lock() {
-            *guard = Some((path, st, data.clone()));
+            *guard = Some((path, st, tuning));
+        }
+    }
+    Ok(tuning)
+}
+
+fn read() -> Result<Obj, String> {
+    let path = auth::home().join("freehandr-tuning.json");
+    match std::fs::metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Obj::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let data = util::read_json_or(&path, json!({})).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Value::Object(data) = data else { return Err(format!("{} must hold an object", path.display())) };
+    for key in ["rtk", "pxpipe", "telemetry"] {
+        if data.get(key).is_some_and(|v| !v.is_boolean()) {
+            return Err(format!("{}: {key} must be true or false", path.display()));
         }
     }
     Ok(data)
@@ -53,12 +77,7 @@ fn read() -> Result<Obj, String> {
 
 impl Tuning {
     pub fn load() -> Result<Self, String> {
-        let data = read()?;
-        Ok(Self {
-            rtk: data.get("rtk").is_some_and(|v| v == true),
-            telemetry: data.get("telemetry").is_none_or(|v| v == true),
-            pxpipe: data.get("pxpipe").is_some_and(|v| v == true),
-        })
+        read_tuning()
     }
 
     // A model response can arrive long after the user switched recording off. Check again at commit

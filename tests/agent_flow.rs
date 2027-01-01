@@ -741,6 +741,27 @@ fn chat_text(text: &str) -> Reply {
 }
 
 #[test]
+fn gateway_routes_the_unpinned_deployment_once_then_pins_the_account() {
+    let home = test_home!();
+    let fake = serve(vec![chat_text("done")]);
+    let gateway = json!({"api_base":format!("{}/v1", fake.base),"api_key_env":KEY_ENV,"accounts":{"gw-":"team-a"}});
+    freehand::session::save_setting("gateway", gateway).unwrap();
+    let config = json!({"model":"gw-prod-kimi-k3.1-pro"});
+    let root = freehand::session::create(Some(&home), false, config.as_object().unwrap(), false).unwrap();
+    std::fs::write(root.join("task.md"), "hello").unwrap();
+    let saved = freehand::util::read_json(&root.join("config.json")).unwrap();
+    assert_eq!(saved["provider"], "openai-chat");
+    assert_eq!(saved["api_base"], format!("{}/v1", fake.base));
+    let mut a = agent(&root);
+    assert_eq!(a.run().unwrap(), 0);
+    assert_eq!(a.cfg["provider"], "openai-chat");
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/chat/completions");
+    assert_eq!(requests[0].body["model"], "gw/prod-kimi-k3.1-pro@team-a");
+}
+
+#[test]
 fn a_422_naming_a_message_restores_the_last_accepted_transcript() {
     test_home!();
     // Python's test_422_missing_tool_call_id_restores_last_accepted_transcript (upstream 7011bcc). Here the edit is

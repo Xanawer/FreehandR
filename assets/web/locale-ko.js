@@ -1538,7 +1538,11 @@ export default {
   "Not a text file": "텍스트 파일이 아님",
   "Could not read this file": "이 파일을 읽을 수 없음",
   "This image could not be read back": "이 이미지를 다시 읽을 수 없음",
-  "take back": "회수",
+  "Up next": "다음",
+  "Show less": "간략히 보기",
+  "Collapse": "접기",
+  "Take back": "회수",
+  "$1 more": "외 $1개",
   "Back to the question, before the model reads it": "모델이 읽기 전에 질문으로 돌아가기",
   "Back into the input, before the model reads it": "모델이 읽기 전에 입력란으로 되돌리기",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

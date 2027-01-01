@@ -3,14 +3,26 @@
   const nativeGet = Storage.prototype.getItem, nativeSet = Storage.prototype.setItem;
   const nativeRemove = Storage.prototype.removeItem;
   const known = (key) => key.startsWith("freehand.") || ["folded", "next", "noside"].includes(key);
-  const dictionary = new Set(["freehand.drafts", "freehand.draftImages", "freehand.draftFiles", "freehand.seen"]);
+  const dictionary = new Set(["freehand.drafts", "freehand.draftImages", "freehand.draftFiles",
+    "freehand.commitDrafts", "freehand.seen"]);
   const saved = window.freehandSavedState || {};
   const values = { ...saved };
-  let pending = {}, timer = 0, flight = null, sending = null, lastError = "", seq = 0;
+  let pending = {}, pendingDesktop = null, timer = 0, desktopTimer = 0;
+  let flight = null, sending = null, lastError = "", seq = 0;
   const client = crypto.randomUUID();
   const returns = new Map();  // return ID -> session, retained across failed draft saves
   const imported = new Set(), received = new Set();
   const report = () => window.dispatchEvent(new CustomEvent("freehand-storage", { detail: lastError }));
+  const flushDesktop = () => {
+    clearTimeout(desktopTimer);
+    desktopTimer = 0;
+    if (!pendingDesktop) return;
+    const batch = pendingDesktop;
+    pendingDesktop = null;
+    window.freehandDesktop?.saveUIState?.(batch).catch(() => {
+      lastError = "Desktop recovery backup could not be saved. Check disk space."; report();
+    });
+  };
   const enqueue = (key, value, old) => {
     if (!known(key) || old === value) return;
     if (dictionary.has(key)) {
@@ -26,9 +38,11 @@
         pending[key] = delta;
       } catch { pending[key] = value; }
     } else pending[key] = value;
-    window.freehandDesktop?.saveUIState?.({ [key]: pending[key] }).catch(() => {
-      lastError = "Desktop recovery backup could not be saved. Check disk space."; report();
-    });
+    if (window.freehandDesktop?.saveUIState) {
+      pendingDesktop = merge(pendingDesktop || {}, { [key]: pending[key] });
+      // Bound worst-case crash loss during continuous typing independent of the 150ms debounce.
+      if (!desktopTimer) desktopTimer = setTimeout(flushDesktop, 500);
+    }
     clearTimeout(timer);
     timer = setTimeout(() => flush(), 150);
   };
@@ -49,6 +63,7 @@
   };
   async function flush(leaving = false) {
     clearTimeout(timer);
+    flushDesktop();
     if (flight && leaving !== true) { const ok = await flight; return ok ? flush() : false; }
     // Unloading cannot wait for an older request. Its higher revision covers that request too, in case it dies.
     if (flight && leaving === true) pending = merge(sending, pending);

@@ -148,6 +148,7 @@ struct App {
     tuning_stats: tuning_stats::Panel,
     sessions: Vec<Info>,
     sessions_rev: u64,
+    seen_db_stamp: (Option<util::FileStamp>, Option<util::FileStamp>),
     bg_refresh: Option<std::sync::mpsc::Receiver<Vec<Info>>>,
     sidebar_cache: Option<SidebarCache>,
     settings_cache: Option<SettingsSnapshot>,
@@ -207,6 +208,7 @@ impl App {
             tuning_stats: Default::default(),
             sessions,
             sessions_rev: 0,
+            seen_db_stamp: (None, None),
             bg_refresh: None,
             sidebar_cache: None,
             settings_cache: None,
@@ -249,8 +251,21 @@ impl App {
     }
 
     fn apply_sessions(&mut self, sessions: Vec<Info>) {
+        let changed = self.sessions.len() != sessions.len()
+            || self.sessions.iter().zip(&sessions).any(|(a, b)| {
+                a.path != b.path
+                    || a.title != b.title
+                    || a.turns != b.turns
+                    || a.asked != b.asked
+                    || a.updated != b.updated
+                    || a.has_messages != b.has_messages
+                    || a.data.get("pinned") != b.data.get("pinned")
+                    || a.data.get("archived") != b.data.get("archived")
+            });
         self.sessions = sessions;
-        self.sessions_rev = self.sessions_rev.wrapping_add(1);
+        if changed {
+            self.sessions_rev = self.sessions_rev.wrapping_add(1);
+        }
         // Background titles can arrive after the service has announced the end of the turn.
         if let Some(dir) = &self.chat().dir {
             if let Some(info) = self.sessions.iter().find(|i| i.path == *dir && !i.title.is_empty()) {
@@ -258,7 +273,16 @@ impl App {
             }
         }
         self.refreshed = util::now();
-        self.refresh_inbox();
+        let db_home = auth::home();
+        let db_stamp = (
+            util::FileStamp::path(&db_home.join("workbench.sqlite3")),
+            util::FileStamp::path(&db_home.join("workbench.sqlite3-wal")),
+        );
+        let db_changed = db_stamp.0.is_none() || db_stamp != self.seen_db_stamp;
+        self.seen_db_stamp = db_stamp;
+        if changed || db_changed || matches!(self.dialog, Some(Dialog::Activity)) || !self.inbox.running().is_empty() {
+            self.refresh_inbox();
+        }
     }
 
     fn refresh(&mut self) {

@@ -1535,7 +1535,11 @@ export default {
   "Not a text file": "テキストファイルではありません",
   "Could not read this file": "このファイルを読み込めませんでした",
   "This image could not be read back": "この画像を再読み込みできませんでした",
-  "take back": "取り消す",
+  "Up next": "次の送信",
+  "Show less": "表示を減らす",
+  "Collapse": "折りたたむ",
+  "Take back": "取り消す",
+  "$1 more": "ほか $1 件",
   "Back to the question, before the model reads it": "モデルが読む前に質問に戻る",
   "Back into the input, before the model reads it": "モデルが読む前に入力欄に戻す",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

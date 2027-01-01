@@ -214,6 +214,11 @@ impl Input {
         super::appearance::input_key(wait, shortcut)
     }
 
+    pub(crate) fn try_read_key(&self) -> Option<Key> {
+        let shortcut = (!self.asks.is_empty() && self.find.is_none()).then_some(self.answer_shortcut);
+        super::appearance::try_input_key(shortcut)
+    }
+
     pub fn sync_asks(&mut self, asks: Vec<Value>) {
         self.sync_at(asks, Instant::now());
     }

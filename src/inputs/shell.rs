@@ -63,11 +63,13 @@ impl Shell {
             .join("\n")
     }
 
-    /// Return `(total_lines, last_keep_lines)` without materializing all 200k buffered chars.
+    /// Return `(total_lines, last_keep_lines)` without materializing or scanning all 200k buffered chars.
     pub fn tail_lines(&self, keep: usize) -> (usize, Vec<String>) {
         let mut end = self.output.tail.len();
+        let mut trimmed_nl = 0usize;
         while end > 0 && self.output.tail[end - 1] == '\n' {
             end -= 1;
+            trimmed_nl += 1;
             if end > 0 && self.output.tail[end - 1] == '\r' {
                 end -= 1;
             }
@@ -75,17 +77,21 @@ impl Shell {
         if end == 0 {
             return (0, vec![]);
         }
-        let mut total = 1usize;
+        let total = self.output.tail_newlines.saturating_sub(trimmed_nl) + 1;
+        let mut seen = 0usize;
         let mut take_from = 0usize;
-        let mut found_keep = false;
-        for idx in (0..end).rev() {
-            if self.output.tail[idx] == '\n' {
-                if !found_keep && total == keep {
-                    take_from = idx + 1;
-                    found_keep = true;
+        if keep > 0 {
+            for idx in (0..end).rev() {
+                if self.output.tail[idx] == '\n' {
+                    seen += 1;
+                    if seen == keep {
+                        take_from = idx + 1;
+                        break;
+                    }
                 }
-                total += 1;
             }
+        } else {
+            return (total, vec![]);
         }
         let raw: String = self.output.tail.range(take_from..end).copied().collect();
         let lines = raw
@@ -136,6 +142,7 @@ impl Drop for Shell {
 struct Output {
     head: String,
     tail: VecDeque<char>,
+    tail_newlines: usize,
     count: usize,
     limit: usize,
     pending: Vec<u8>,
@@ -143,7 +150,7 @@ struct Output {
 
 impl Output {
     fn new(limit: usize) -> Self {
-        Self { head: String::new(), tail: VecDeque::new(), count: 0, limit, pending: vec![] }
+        Self { head: String::new(), tail: VecDeque::new(), tail_newlines: 0, count: 0, limit, pending: vec![] }
     }
 
     fn push(&mut self, bytes: &[u8]) {
@@ -157,7 +164,16 @@ impl Output {
                     Err(e) => (std::str::from_utf8(&bytes[start..start + e.valid_up_to()]).unwrap(), e.error_len()),
                 };
                 start += valid.len() + invalid.unwrap_or(0);
-                push_chars(&mut self.head, &mut self.tail, &mut self.count, valid, invalid.is_some(), half, max);
+                push_chars(
+                    &mut self.head,
+                    &mut self.tail,
+                    &mut self.tail_newlines,
+                    &mut self.count,
+                    valid,
+                    invalid.is_some(),
+                    half,
+                    max,
+                );
                 if invalid.is_none() {
                     break;
                 }
@@ -175,7 +191,16 @@ impl Output {
                 Err(e) => (std::str::from_utf8(&self.pending[start..start + e.valid_up_to()]).unwrap(), e.error_len()),
             };
             start += valid.len() + invalid.unwrap_or(0);
-            push_chars(&mut self.head, &mut self.tail, &mut self.count, valid, invalid.is_some(), half, max);
+            push_chars(
+                &mut self.head,
+                &mut self.tail,
+                &mut self.tail_newlines,
+                &mut self.count,
+                valid,
+                invalid.is_some(),
+                half,
+                max,
+            );
             if invalid.is_none() {
                 break;
             }
@@ -199,9 +224,11 @@ impl Output {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_chars(
     head: &mut String,
     tail: &mut VecDeque<char>,
+    tail_newlines: &mut usize,
     count: &mut usize,
     valid: &str,
     replacement: bool,
@@ -212,8 +239,11 @@ fn push_chars(
         if *count < half {
             head.push(c);
         }
-        if tail.len() == max {
-            tail.pop_front();
+        if tail.len() == max && tail.pop_front() == Some('\n') {
+            *tail_newlines -= 1;
+        }
+        if c == '\n' {
+            *tail_newlines += 1;
         }
         tail.push_back(c);
         *count += 1;
@@ -249,5 +279,19 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn tail_newlines_counter_stays_exact_across_eviction() {
+        let mut out = Output::new(64);
+        let mut blob = String::new();
+        for i in 0..25_000 {
+            blob.push_str(&format!("line-{i:05}\n"));
+        }
+        for chunk in blob.as_bytes().chunks(4096) {
+            out.push(chunk);
+        }
+        let expected = out.tail.iter().filter(|&&c| c == '\n').count();
+        assert_eq!(out.tail_newlines, expected);
     }
 }

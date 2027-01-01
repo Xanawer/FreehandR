@@ -360,6 +360,7 @@ impl Input {
                         let Some((text, at)) = old else { break };
                         let current = (std::mem::replace(&mut self.text, text), self.at);
                         self.at = at;
+                        self.text_rev = self.text_rev.wrapping_add(1);
                         if key == 'u' {
                             self.vim.redo.push(current);
                         } else {

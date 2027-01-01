@@ -76,13 +76,23 @@ fn ts() -> Value {
     util::float(round(util::now(), 3))
 }
 
+struct ReqPrefix {
+    frame_h: String,
+    key: String,
+    suffix: String,
+    /// `states[k]` is `(Sha256, bytes)` after hashing `frame_prefix` and unmarked `items[0..k]`.
+    states: Vec<(Sha256, usize)>,
+}
+
 pub struct Trace {
     dir: PathBuf,
     blobs: PathBuf,
     requests: PathBuf,
+    loaded: bool,
     seen: HashSet<String>,
     n: i64,
     last: Vec<String>,
+    req_prefix: Option<ReqPrefix>,
 }
 
 fn lines(path: &Path) -> Vec<Value> {
@@ -108,34 +118,98 @@ impl Trace {
         let _ = std::fs::create_dir_all(dir);
         let blobs = dir.join("blobs.jsonl");
         let requests = dir.join("requests.jsonl");
-        let mut seen = HashSet::new();
-        if let Ok(f) = std::fs::File::open(&blobs) {
+        Trace {
+            dir: dir.to_path_buf(),
+            blobs,
+            requests,
+            loaded: false,
+            seen: HashSet::new(),
+            n: 0,
+            last: Vec::new(),
+            req_prefix: None,
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        if let Ok(f) = std::fs::File::open(&self.blobs) {
             let mut reader = std::io::BufReader::with_capacity(64 * 1024, f);
-            let mut buf = Vec::with_capacity(4096);
+            let mut head = [0u8; 80];
+            let mut head_len = 0usize;
+            let mut line_len = 0usize;
+            let mut last_byte = 0u8;
+            let mut prev_byte = 0u8;
             loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
-                        let line = line.strip_suffix(b"\r").unwrap_or(line);
-                        // Format: {"h":"<64 hex>","v":...}
-                        if line.len() >= 78
-                            && line.starts_with(b"{\"h\":\"")
-                            && &line[70..76] == b"\",\"v\":"
-                            && line.ends_with(b"}")
-                            && line[6..70].iter().all(|b| b.is_ascii_hexdigit())
+                let buf = match reader.fill_buf() {
+                    Ok([]) | Err(_) => break,
+                    Ok(b) => b,
+                };
+                let mut pos = 0usize;
+                while pos < buf.len() {
+                    let nl = buf[pos..].iter().position(|&b| b == b'\n');
+                    let chunk = match nl {
+                        Some(rel) => &buf[pos..pos + rel],
+                        None => &buf[pos..],
+                    };
+                    if head_len < head.len() && !chunk.is_empty() {
+                        let take = (head.len() - head_len).min(chunk.len());
+                        head[head_len..head_len + take].copy_from_slice(&chunk[..take]);
+                        head_len += take;
+                    }
+                    if let Some(&b) = chunk.last() {
+                        prev_byte = if chunk.len() >= 2 { chunk[chunk.len() - 2] } else { last_byte };
+                        last_byte = b;
+                    }
+                    line_len += chunk.len();
+                    if let Some(rel) = nl {
+                        let (eff_len, end_b) = if line_len > 0 && last_byte == b'\r' {
+                            (line_len - 1, prev_byte)
+                        } else {
+                            (line_len, last_byte)
+                        };
+                        if eff_len >= 78
+                            && head_len >= 76
+                            && &head[..6] == b"{\"h\":\""
+                            && &head[70..76] == b"\",\"v\":"
+                            && end_b == b'}'
+                            && head[6..70].iter().all(|b| b.is_ascii_hexdigit())
                         {
-                            if let Ok(hash) = std::str::from_utf8(&line[6..70]) {
-                                seen.insert(hash.to_owned());
+                            if let Ok(hash) = std::str::from_utf8(&head[6..70]) {
+                                self.seen.insert(hash.to_owned());
                             }
                         }
+                        head_len = 0;
+                        line_len = 0;
+                        last_byte = 0;
+                        prev_byte = 0;
+                        pos += rel + 1;
+                    } else {
+                        pos = buf.len();
+                    }
+                }
+                let consumed = buf.len();
+                reader.consume(consumed);
+            }
+            if line_len > 0 {
+                let (eff_len, end_b) =
+                    if last_byte == b'\r' { (line_len - 1, prev_byte) } else { (line_len, last_byte) };
+                if eff_len >= 78
+                    && head_len >= 76
+                    && &head[..6] == b"{\"h\":\""
+                    && &head[70..76] == b"\",\"v\":"
+                    && end_b == b'}'
+                    && head[6..70].iter().all(|b| b.is_ascii_hexdigit())
+                {
+                    if let Ok(hash) = std::str::from_utf8(&head[6..70]) {
+                        self.seen.insert(hash.to_owned());
                     }
                 }
             }
         }
-        let (mut n, mut last) = (0, Vec::new());
-        if let Ok(f) = std::fs::File::open(&requests) {
+        if let Ok(f) = std::fs::File::open(&self.requests) {
             let mut reader = std::io::BufReader::with_capacity(64 * 1024, f);
             let mut line = String::with_capacity(4096);
             loop {
@@ -148,17 +222,16 @@ impl Trace {
                         }
                         if let Ok(rec) = serde_json::from_str::<Value>(&line) {
                             if rec.get("kind").and_then(Value::as_str) == Some("request") {
-                                n = rec.get("n").and_then(Value::as_i64).unwrap_or(n);
+                                self.n = rec.get("n").and_then(Value::as_i64).unwrap_or(self.n);
                                 let keep = rec.get("keep").and_then(Value::as_u64).unwrap_or(0) as usize;
-                                last.truncate(keep);
-                                last.extend(hashes(rec.get("add")));
+                                self.last.truncate(keep);
+                                self.last.extend(hashes(rec.get("add")));
                             }
                         }
                     }
                 }
             }
         }
-        Trace { dir: dir.to_path_buf(), blobs, requests, seen, n, last }
     }
 
     pub fn dir(&self) -> &Path {
@@ -188,6 +261,7 @@ impl Trace {
     }
 
     pub fn put(&mut self, value: &Value) -> String {
+        self.ensure_loaded();
         let mut pending = String::new();
         let h = self.put_buffered(value, &mut pending);
         self.flush_blobs(&pending);
@@ -196,6 +270,7 @@ impl Trace {
 
     /// Record a request about to be sent (its items unmarked, `cache_points` beside them); returns its number.
     pub fn request(&mut self, body: &Map<String, Value>, key: &str, turn: i64, cache_points: &[usize]) -> i64 {
+        self.ensure_loaded();
         let items = body.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         let mut pending = String::new();
         let hs: Vec<String> = items.iter().map(|it| self.put_buffered(it, &mut pending)).collect();
@@ -203,12 +278,8 @@ impl Trace {
         while keep < hs.len().min(self.last.len()) && hs[keep] == self.last[keep] {
             keep += 1;
         }
-        let (req_sha, req_bytes) = if cache_points.is_empty() {
-            pyjson::hash_object(body, pyjson::DEFAULT)
-        } else {
-            pyjson::hash_object_with_marked(body, key, items, cache_points, mark_cloned, pyjson::DEFAULT)
-        };
         let (frame_h, _) = pyjson::hash_object_with_hole(body, key, HOLE, COMPACT);
+        let (req_sha, req_bytes) = self.hash_request_incremental(body, key, &frame_h, items, keep, cache_points);
         if !self.seen.contains(&frame_h) {
             pending.push_str("{\"h\":\"");
             pending.push_str(&frame_h);
@@ -239,7 +310,57 @@ impl Trace {
         self.n
     }
 
+    fn hash_request_incremental(
+        &mut self,
+        body: &Map<String, Value>,
+        key: &str,
+        frame_h: &str,
+        items: &[Value],
+        keep: usize,
+        cache_points: &[usize],
+    ) -> (String, usize) {
+        let same_frame = self.req_prefix.as_ref().is_some_and(|rp| rp.frame_h == frame_h && rp.key == key);
+        if !same_frame {
+            self.req_prefix = pyjson::array_frame(body, key).map(|(prefix, suffix)| {
+                let mut h = Sha256::new();
+                h.update(prefix.as_bytes());
+                let len = prefix.len();
+                ReqPrefix { frame_h: frame_h.to_owned(), key: key.to_owned(), suffix, states: vec![(h, len)] }
+            });
+        }
+        let Some(rp) = self.req_prefix.as_mut() else {
+            return if cache_points.is_empty() {
+                pyjson::hash_object(body, pyjson::DEFAULT)
+            } else {
+                pyjson::hash_object_with_marked(body, key, items, cache_points, mark_cloned, pyjson::DEFAULT)
+            };
+        };
+        let first_mark = cache_points.iter().copied().min().unwrap_or(items.len()).min(items.len());
+        let reuse = keep.min(first_mark).min(rp.states.len().saturating_sub(1));
+        rp.states.truncate(reuse + 1);
+        let (mut hasher, mut bytes) = rp.states[reuse].clone();
+        for (i, item) in items.iter().enumerate().skip(reuse) {
+            if i > 0 {
+                hasher.update(pyjson::DEFAULT.item_sep.as_bytes());
+                bytes += pyjson::DEFAULT.item_sep.len();
+            }
+            if cache_points.contains(&i) {
+                let marked = mark_cloned(item);
+                bytes += pyjson::update_hash_value(&mut hasher, &marked, pyjson::DEFAULT);
+            } else {
+                bytes += pyjson::update_hash_value(&mut hasher, item, pyjson::DEFAULT);
+                if i < first_mark {
+                    rp.states.push((hasher.clone(), bytes));
+                }
+            }
+        }
+        hasher.update(rp.suffix.as_bytes());
+        bytes += rp.suffix.len();
+        (util::digest_hex(&hasher.finalize()), bytes)
+    }
+
     pub fn response(&mut self, n: i64, ok: bool, mut fields: Map<String, Value>) {
+        self.ensure_loaded();
         if let Some(Value::Array(out)) = fields.remove("output") {
             let mut pending = String::new();
             let hs: Vec<Value> = out.iter().map(|it| Value::String(self.put_buffered(it, &mut pending))).collect();
@@ -257,6 +378,7 @@ impl Trace {
 
     /// Something else about request n, e.g. a streamed reasoning summary ("summary", text=...).
     pub fn note(&mut self, n: Option<i64>, kind: &str, fields: Map<String, Value>) {
+        self.ensure_loaded();
         let mut rec = Map::new();
         rec.insert("n".into(), n.map(Value::from).unwrap_or(Value::Null));
         rec.insert("kind".into(), json!(kind));
@@ -267,6 +389,7 @@ impl Trace {
 
     /// A context edit: the items before it (without this turn's tail) and after it.
     pub fn edit(&mut self, turn: i64, when: &str, old: &[Value], new: &[Value]) {
+        self.ensure_loaded();
         let mut pending = String::new();
         let before: Vec<String> = old.iter().map(|it| self.put_buffered(it, &mut pending)).collect();
         let after: Vec<String> = new.iter().map(|it| self.put_buffered(it, &mut pending)).collect();

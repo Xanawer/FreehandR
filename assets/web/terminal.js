@@ -58,9 +58,11 @@
       this._sbHead = 0;
       this._sbLen = 0;
       this._sbRev = (this._sbRev || 0) + 1;
+      this._sbClearRev = (this._sbClearRev || 0) + 1;
       this.x = 0; this.y = 0; this.pendingWrap = false;
       this.top = 0; this.bottom = this.rows - 1;
       this.saved = { x: 0, y: 0, attr: PLAIN };
+      this.mainSaved = null;                  // the main screen's saved cursor while the alternate screen is shown
       this.cursorVisible = true; this.appCursor = false; this.bracketedPaste = false;
       this.state = "text"; this.params = ""; this.osc = "";
       this.title = "";
@@ -79,22 +81,15 @@
       const max = this.scrollbackMax;
       if (max <= 0) return null;
       this._sbRev++;
-      if (this._sbBuf.length < max) {
-        if (this._sbHead === 0) {
-          this._sbBuf.push(line);
-          this._sbLen++;
-          return null;
-        }
-        const idx = (this._sbHead + this._sbLen) % this._sbBuf.length;
-        if (this._sbLen < this._sbBuf.length) {
-          this._sbBuf[idx] = line;
-          this._sbLen++;
-          return null;
-        }
-      }
+      // Growing the window pops rows without shrinking the ring. Fill those slots before appending.
       if (this._sbLen < this._sbBuf.length) {
         const idx = (this._sbHead + this._sbLen) % this._sbBuf.length;
         this._sbBuf[idx] = line;
+        this._sbLen++;
+        return null;
+      }
+      if (this._sbBuf.length < max && this._sbHead === 0) {
+        this._sbBuf.push(line);
         this._sbLen++;
         return null;
       }
@@ -117,6 +112,7 @@
       this._sbHead = 0;
       this._sbLen = 0;
       this._sbRev++;
+      this._sbClearRev++;
     }
     grid(n) { return Array.from({ length: n }, () => this.row()); }
     row(fillAttr = PLAIN, reuse = null) {
@@ -139,9 +135,9 @@
     resize(rows, cols) {
       rows = Math.max(2, rows | 0); cols = Math.max(10, cols | 0);
       if (rows === this.rows && cols === this.cols) return;
+      const widthChanged = this.cols !== cols;
       const fitLine = (line) => {
-        if (line.length !== cols) {
-          if (line.length > cols) line.length = cols;
+        if (widthChanged) {
           while (line.length < cols) line.push(blank(PLAIN));
           line._rev = (line._rev || 0) + 1;
         }
@@ -149,25 +145,37 @@
       this.cols = cols;
       for (const line of this.main) fitLine(line);
       for (let i = 0; i < this._sbLen; i++) fitLine(this._sbAt(i));
-      if (this._sbLen > 0) this._sbRev++;
+      if (this._sbLen > 0) { this._sbRev++; this._sbClearRev++; }
       if (this.alt) for (const line of this.alt) fitLine(line);
       const adjust = (lines, isMain) => {
+        const cursor = isMain && this.alt ? this.mainSaved : this;
         while (lines.length > rows) {
+          // nothing redraws a main screen hidden by the alternate one, so it gives up empty rows before output
+          const spare = isMain && this.alt && cursor.y < lines.length - 1 && lines.at(-1).every((c) => c.ch === " ");
           // keep the cursor's line in sight: the lines above it go to the scrollback first
-          if (this.lines === lines && this.y > 0) {
+          if (cursor.y > 0 && !spare) {
             const gone = lines.shift();
             if (isMain) this._sbPush(gone);
-            this.y -= 1;
+            cursor.y -= 1;
           } else lines.pop();
         }
         while (lines.length < rows) {
-          if (isMain && this.lines === lines && this._sbLen > 0) { lines.unshift(this._sbPop()); this.y++; }
+          if (isMain && this._sbLen) { lines.unshift(this._sbPop()); cursor.y++; }
           else lines.push(this.row());
         }
       };
-      adjust(this.main, true); if (this.alt) adjust(this.alt, false);
+      adjust(this.main, true);
+      if (this.alt) {
+        adjust(this.alt, false);
+        // Only the program using the alternate screen will redraw clipped output.
+        if (widthChanged) for (const line of this.alt) this.trim(line);
+      }
       this.rows = rows; this.top = 0; this.bottom = rows - 1;
       this.x = Math.min(this.x, cols - 1); this.y = Math.min(this.y, rows - 1); this.pendingWrap = false;
+      // a cursor saved before the resize (ESC 7, CSI s, the alternate screen) is restored onto this screen
+      for (const saved of [this.saved, this.mainSaved]) {
+        if (saved) { saved.x = Math.min(saved.x, cols - 1); saved.y = Math.min(saved.y, rows - 1); }
+      }
       this.version++;
     }
     scrollUp(n = 1, top = this.top, bottom = this.bottom) {
@@ -191,6 +199,18 @@
       if (this.y === this.bottom) this.scrollUp();
       else if (this.y < this.rows - 1) this.y++;
     }
+    // Hide the clipped part of a main-screen or scrollback row until it fits again. A redraw supersedes it.
+    visible(line) {
+      if (line.length <= this.cols) return line;
+      const cells = line.slice(0, this.cols + 1);
+      this.trim(cells);
+      return cells;
+    }
+    trim(line) {
+      if (line.length <= this.cols) return;
+      if (line[this.cols].ch === "") line[this.cols - 1] = blank(PLAIN);
+      line.length = this.cols;
+    }
     put(ch) {
       const code = ch.codePointAt(0);
       if (code >= 0x300 && /[\p{Mn}\p{Me}]/u.test(ch)) {
@@ -201,7 +221,10 @@
         let at = this.pendingWrap ? this.x : this.x - 1;
         if (line[at]?.ch === "") at--;
         const cell = line[at];
-        if (cell && cell.ch.length + ch.length <= MAX_CELL_UNITS) cell.ch += ch;
+        if (cell && cell.ch.length + ch.length <= MAX_CELL_UNITS) {
+          cell.ch += ch;
+          line._rev++;
+        }
         return;
       }
       const width = wide(code) ? 2 : 1;
@@ -210,6 +233,9 @@
         this.pendingWrap = false;
       }
       const line = this.lines[this.y];
+      this.trim(line);
+      this.splitWide(line, this.x);
+      this.splitWide(line, this.x + width);
       const cell = line[this.x];
       cell.ch = ch;
       cell.attr = this.attr;
@@ -234,6 +260,8 @@
               this.x = 0; this.newline(); this.pendingWrap = false;
             }
             const line = this.lines[this.y];
+            this.trim(line);
+            this.splitWide(line, this.x);
             const attr = this.attr;
             const cols = this.cols;
             let x = this.x;
@@ -246,6 +274,8 @@
               x++;
               i++;
             }
+            // The last ASCII cell may have overwritten the start of a wide glyph.
+            if (line[x]?.ch === "") line[x] = blank(this.bgOnly());
             line._rev = (line._rev || 0) + 1;
             if (x >= cols) { this.x = cols - 1; this.pendingWrap = true; }
             else this.x = x;
@@ -298,6 +328,7 @@
       this.osc = ""; this.state = "text";
     }
     escape(ch) {
+      if (ch === "D" || ch === "E" || ch === "M") this.pendingWrap = false;
       this.state = "text";
       switch (ch) {
         case "[": this.state = "csi"; this.params = ""; return;
@@ -312,7 +343,17 @@
         default:
       }
     }
+    // If an edit cuts a two-column glyph, neither half can stand on its own.
+    splitWide(line, at) {
+      if (at > 0 && line[at]?.ch === "") {
+        line[at - 1] = blank(this.bgOnly());
+        line[at] = blank(this.bgOnly());
+      }
+    }
     clear(line, from, to) {
+      this.trim(line);
+      this.splitWide(line, from);
+      this.splitWide(line, to);
       const bg = this.bgOnly();
       for (let i = from; i < to; i++) {
         const cell = line[i];
@@ -337,7 +378,15 @@
       }
       const n = (i = 0, d = 1) => (Number.isFinite(args[i]) && args[i] > 0 ? args[i] : d);
       const line = this.lines[this.y];
-      this.pendingWrap = false;
+      if (final === "P" || final === "@") {
+        const count = Math.min(n(), this.cols - this.x);
+        this.trim(line);
+        this.splitWide(line, this.x);
+        this.splitWide(line, final === "P" ? this.x + count : this.cols - count);
+      }
+      // Styling, status queries and input or cursor visibility flags don't move the cursor off the margin.
+      const flags = priv && (final === "h" || final === "l") && args.every(m => m === 1 || m === 25 || m === 2004);
+      if (final !== "m" && final !== "n" && final !== "c" && !flags) this.pendingWrap = false;
       switch (final) {
         case "A": this.y = Math.max(this.y < this.top ? 0 : this.top, this.y - n()); break;
         case "B": case "e": this.y = Math.min(this.y > this.bottom ? this.rows - 1 : this.bottom, this.y + n()); break;
@@ -373,7 +422,8 @@
         case "P": line.splice(this.x, Math.min(n(), this.cols - this.x));
           while (line.length < this.cols) line.push(blank(this.bgOnly()));
           line._rev = (line._rev || 0) + 1; break;
-        case "@": for (let i = 0; i < n() && this.x < this.cols; i++) line.splice(this.x, 0, blank(this.bgOnly()));
+        case "@":
+          for (let i = 0; i < Math.min(n(), this.cols - this.x); i++) line.splice(this.x, 0, blank(this.bgOnly()));
           line.length = this.cols; line._rev = (line._rev || 0) + 1; break;
         case "X": this.clear(line, this.x, Math.min(this.cols, this.x + n())); break;
         case "S": this.scrollUp(n()); break;
@@ -404,10 +454,13 @@
         else if (m === 1049 || m === 1047 || m === 47) {
           if (on && !this.alt) {
             if (m === 1049) this.saved = { x: this.x, y: this.y, attr: this.attr };
+            // each screen has its own saved cursor: what the program saves must not replace the shell's
+            this.mainSaved = this.saved; this.saved = { x: 0, y: 0, attr: PLAIN };
             this.alt = this.grid(this.rows); this.lines = this.alt;
             this.top = 0; this.bottom = this.rows - 1;
           } else if (!on && this.alt) {
             this.alt = null; this.lines = this.main;
+            this.saved = this.mainSaved; this.mainSaved = null;
             this.top = 0; this.bottom = this.rows - 1;
             if (m === 1049) ({ x: this.x, y: this.y, attr: this.attr } = this.saved);
           }
@@ -448,14 +501,38 @@
     // the visible text, for tests and for copying the screen
     text(withScrollback = false) {
       const rows = withScrollback && this.lines === this.main ? [...this.scrollback, ...this.lines] : this.lines;
-      return rows.map((l) => l.map((c) => c.ch).join("").replace(/\s+$/, "")).join("\n").replace(/\n+$/, "");
+      return rows.map((line) => this.visible(line).map((c) => c.ch).join("").trimEnd()).join("\n").trimEnd();
+    }
+    // A wide glyph has one node, even with the cursor on its continuation cell.
+    visibleRuns(line, cursorCol) {
+      const cells = this.visible(line);
+      return this.rowRuns(cells, cells[cursorCol]?.ch === "" ? cursorCol - 1 : cursorCol);
     }
     // the screen as HTML-free rows of runs: [{text, style}] per line, the cursor marked
     rowRuns(line, cursorCol) {
+      const len = line.length;
+      if (cursorCol < 0) {
+        let plain = true;
+        for (let c = 0; c < len; c++) {
+          if (line[c].attr !== PLAIN) { plain = false; break; }
+        }
+        if (plain) {
+          let text = "";
+          for (let c = 0; c < len; c++) {
+            const ch = line[c].ch;
+            if (ch !== "") text += ch;
+          }
+          return text ? [{ text, style: "", cursor: false }] : [];
+        }
+      }
       const out = [];
       let prevAttr = null;
       let prevStyle = "";
-      for (let c = 0; c < line.length; c++) {
+      let curText = "";
+      let curStyle = "";
+      let curCursor = false;
+      let hasCur = false;
+      for (let c = 0; c < len; c++) {
         const cell = line[c];
         if (cell.ch === "") continue;
         const cursor = c === cursorCol;
@@ -465,16 +542,20 @@
           style = styleOf(cell.attr, cursor);
           if (!cursor) { prevAttr = cell.attr; prevStyle = style; }
         }
-        const last = out[out.length - 1];
-        if (last && last.style === style && !cursor && !last.cursor) last.text += cell.ch;
-        else out.push({ text: cell.ch, style, cursor });
+        if (hasCur && curStyle === style && !cursor && !curCursor) {
+          curText += cell.ch;
+        } else {
+          if (hasCur) out.push({ text: curText, style: curStyle, cursor: curCursor });
+          curText = cell.ch; curStyle = style; curCursor = cursor; hasCur = true;
+        }
       }
+      if (hasCur) out.push({ text: curText, style: curStyle, cursor: curCursor });
       return out;
     }
     runs(withScrollback = true) {
       const lines = withScrollback && this.lines === this.main ? [...this.scrollback, ...this.lines] : this.lines;
       const offset = lines.length - this.rows;
-      return lines.map((line, r) => this.rowRuns(line, this.cursorVisible && r - offset === this.y ? this.x : -1));
+      return lines.map((line, r) => this.visibleRuns(line, this.cursorVisible && r - offset === this.y ? this.x : -1));
     }
   }
 
@@ -531,18 +612,29 @@
     const lineAt = (i) => (i < sbLen ? screen._sbAt(i) : screen.lines[i - sbLen]);
     const firstId = total > 0 ? lineAt(0)._id : 0;
     let rows = node._rowNodes;
-    if (!rows || rows.length !== node.childElementCount) rows = node._rowNodes = Array.from(node.children);
-    let sbChanged = node._lastSbLen !== sbLen || node._lastSbRev !== screen._sbRev || node._lastFirstId !== firstId
+    let synced = Boolean(rows && rows.length === node.childElementCount);
+    if (!synced) rows = node._rowNodes = Array.from(node.children);
+    const prevSbLen = node._lastSbLen || 0;
+    let sbChanged = prevSbLen !== sbLen || node._lastSbRev !== screen._sbRev || node._lastFirstId !== firstId
       || node._lastUseScroll !== useScroll;
+    let fullScan = !synced || node._lastUseScroll !== useScroll || node._lastCols !== screen.cols
+      || node._lastRows !== screen.rows || node._lastSbClearRev !== screen._sbClearRev;
+    let drop = 0;
     if (firstId && rows.length > 0 && rows[0]._rowId !== firstId) {
-      let drop = 0;
       while (drop < rows.length && rows[drop]._rowId !== firstId) drop++;
       if (drop < rows.length) {
-        const range = document.createRange();
-        range.setStartBefore(rows[0]);
-        range.setEndAfter(rows[drop - 1]);
-        range.deleteContents();
-        rows.splice(0, drop);
+        if (drop === 1 && typeof rows[0].remove === "function") {
+          rows[0].remove();
+          rows.shift();
+        } else {
+          const range = document.createRange();
+          range.setStartBefore(rows[0]);
+          range.setEndAfter(rows[drop - 1]);
+          range.deleteContents();
+          rows.splice(0, drop);
+        }
+      } else {
+        fullScan = true;
       }
       sbChanged = true;
     }
@@ -564,7 +656,15 @@
       sbChanged = true;
     }
     const offset = total - screen.rows;
-    const start = sbChanged ? 0 : Math.max(0, offset);
+    let start;
+    if (!sbChanged && !fullScan) {
+      start = Math.max(0, offset);
+    } else if (!fullScan && prevSbLen > 0 && sbLen > 0) {
+      const kept = Math.min(Math.max(0, prevSbLen - drop), sbLen);
+      start = kept > 0 && rows[0]._rowId === firstId && rows[kept - 1]._rowId === lineAt(kept - 1)._id ? kept : 0;
+    } else {
+      start = 0;
+    }
     let mutated = sbChanged;
     for (let i = start; i < total; i++) {
       const line = lineAt(i);
@@ -575,7 +675,7 @@
       div._rowId = line._id;
       div._rowRev = line._rev;
       div._cursorCol = cursorCol;
-      const runs = screen.rowRuns(line, cursorCol);
+      const runs = screen.visibleRuns(line, cursorCol);
       if (!runs.length) {
         div.replaceChildren(document.createTextNode(" "));
         continue;
@@ -584,19 +684,25 @@
         div.textContent = runs[0].text;
         continue;
       }
-      div.replaceChildren(...runs.map((run) => {
-        if (!run.style && !run.cursor) return document.createTextNode(run.text);
+      const nodes = new Array(runs.length);
+      for (let r = 0; r < runs.length; r++) {
+        const run = runs[r];
+        if (!run.style && !run.cursor) { nodes[r] = document.createTextNode(run.text); continue; }
         const span = document.createElement("span");
         span.textContent = run.text;
         if (run.style) span.style.cssText = run.style;
         if (run.cursor) span.className = "cursor";
-        return span;
-      }));
+        nodes[r] = span;
+      }
+      div.replaceChildren(...nodes);
     }
     node._lastSbLen = sbLen;
     node._lastSbRev = screen._sbRev;
     node._lastFirstId = firstId;
     node._lastUseScroll = useScroll;
+    node._lastCols = screen.cols;
+    node._lastRows = screen.rows;
+    node._lastSbClearRev = screen._sbClearRev;
     if (atEnd && mutated) node.scrollTop = node.scrollHeight;
   }
 

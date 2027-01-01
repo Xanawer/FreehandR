@@ -308,7 +308,11 @@ pub(super) fn read(cwd: &Path, action: &str, d: &Value) -> Result<Value> {
             if !(4..=64).contains(&rev.len()) || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(problem(400, "Invalid commit ID."));
             }
-            read_git(root, &filters(root), &["show", "--no-ext-diff", "--no-textconv", "--no-color", rev, "--"])?
+            read_git(
+                root,
+                &filters(root),
+                &["-c", "core.quotePath=false", "show", "--no-ext-diff", "--no-textconv", "--no-color", rev, "--"],
+            )?
         }
         _ => {
             let path = relative(root, s(d, "path"))?;
@@ -324,8 +328,15 @@ pub(super) fn read(cwd: &Path, action: &str, d: &Value) -> Result<Value> {
                     Err(_) => "Binary file. Open the file preview instead.".into(),
                 }
             } else {
-                let mut args =
-                    vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty"];
+                let mut args = vec![
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--ignore-submodules=dirty",
+                ];
                 if d["staged"] == "1" {
                     args.push("--cached");
                 }

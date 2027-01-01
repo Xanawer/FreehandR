@@ -491,6 +491,10 @@ impl Hub {
                         done["state"] = c.state();
                         Ok(done)
                     }
+                    "queue-effort" => {
+                        c.set_queue_effort(s(d, "queue_id"), s(d, "reasoning_effort"))?;
+                        Ok(json!({"ok":true}))
+                    }
                     "unqueue" => Ok(json!({"state":c.unqueue(text,s(d,"queue_id"))?})),
                     "interrupt" => {
                         c.interrupt();
