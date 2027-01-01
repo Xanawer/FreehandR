@@ -1730,7 +1730,11 @@ export default {
   "Not a text file": "Keine Textdatei",
   "Could not read this file": "Diese Datei konnte nicht gelesen werden",
   "This image could not be read back": "Dieses Bild konnte nicht wieder eingelesen werden",
-  "take back": "zurückholen",
+  "Up next": "Als Nächstes",
+  "Show less": "Weniger anzeigen",
+  "Collapse": "Einklappen",
+  "Take back": "Zurückholen",
+  "$1 more": "Weitere $1",
   "Back to the question, before the model reads it": "Zurück zur Frage, bevor das Modell sie liest",
   "Back into the input, before the model reads it": "Zurück ins Eingabefeld, bevor das Modell die Nachricht liest",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

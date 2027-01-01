@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `1554f251b20f3cadda0b4ab404f6721c0ba9d4e5` (2026-12-30, version 0.2.2) |
+| Ported from commit | `07b98ccab6429f568f07a8393a47fa691001c66f` (2026-12-31, version 0.2.2) |
 
 The `main` branch holds the Rust port, including the shared web assets, optional desktop shell and
 Python adapters for the Copilot SDK and Harbor. Use `Upstream` to read the original and compare changes.
@@ -20,8 +20,8 @@ the bundled page, keep these changes and run the [mobile layout checks](docs/des
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 1554f25..Upstream -- src/freehand desktop`
-3. `git diff 1554f25 Upstream -- src/freehand/runtime`
+2. `git log --oneline 07b98cc..Upstream -- src/freehand desktop`
+3. `git diff 07b98cc Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -112,6 +112,38 @@ scripts/parity.sh "$HOME/.freehand"
 Earlier interoperability checks on 2026-12-07 confirmed that Python could list, start, export and verify a
 Rust-created session. Its `transcript.json`, `meta.json`, `session.json` and `config.json` survived a Python
 JSON round trip byte for byte. The transcript hash matched, and both programs rebuilt both requests.
+
+### Changes after 0.2.2 through 2026-12-31
+
+This sync covers the 33 upstream commits after `1554f25` through `07b98cc`. The upstream version remains 0.2.2.
+
+- Gateways recognize Chat Completions families and support exact model IDs and prefix rules in
+  [`gateway.model_providers`](README.md#routing-models-through-one-gateway). Synced prices prefer the
+  exact ID, then the longest matching deployment suffix. The terminal shows standard prices in its model
+  picker and preserves literal image labels in history.
+- A separate turn in the web queue keeps its model, connection and reasoning effort. Editing that effort
+  applies to one message. A pending connection switch waits for earlier messages to finish.
+- Reloading recovers unsent drafts. When the event stream confirms delivery, a lost HTTP reply no longer
+  restores that message to the composer. The browser also picks up edits from other tabs, shows pasted
+  link addresses and searches long conversations in batches.
+- Undo and worktree setup keep the session that requested them. The Git panel tracks the latest selection,
+  keeps commit drafts, and accepts feedback from diff line numbers. The terminal restores clipped output on
+  resize while retaining FreehandR's scrollback and rendering caches.
+- Workbench preserves document proportions and saves rejected drafts in a separate recovery file so the
+  window can still open. Git commit drafts survive reloads independently of upstream's update system.
+
+Microsoft release checks, installation and automatic restart remain excluded. FreehandR keeps its own
+branding, phone layout and distribution instructions.
+
+The default and CLI-only suites passed 867 and 790 tests respectively. Both skipped the optional pxpipe
+socket test. Clippy passed with warnings treated as errors. The prompt, tools and default configuration
+matched Python, as did 1,214 provider cases, 53 setup cases and 32 model-list cases. Release builds passed
+the conversation, MCP and workbench draft handoffs.
+
+All 81 selected upstream UI checks passed with FreehandR's assets. A broader comparison against the
+Python service found 33 failures that also reproduced with the previous assets, including differences
+in branding, settings, project loading and scroll behavior. The Rust-backed tests cover chat switches,
+draft recovery and short phone layouts. The browser queue was also checked against a local fake provider.
 
 ### Sync through 0.2.2 on 2026-12-30
 
@@ -340,8 +372,8 @@ HTML and omits images reached through symbolic links or viewed outside the proje
 - **The search index** (`session_search.py`). Search reads the journals directly.
 - **Resizing large images in the terminal** (`attachments.py`). The browser resizes them before sending. The terminal
   and the native app refuse an image over the limit and say so.
-- **Prices beside the names in the terminal's model picker**, and its tabs per connection. The models of other
-  connections are listed below the session's own.
+- **Tabs per connection in the terminal model picker.** Models on other connections appear below the
+  current connection's list. The picker retains the readable name alongside the model ID.
 - **Completion of a skill's name in the middle of a message.** A skill named there is still used.
 - **The daily check for a newer release** in the terminal, for the same reason as automatic updates.
 - **Syntax colors in exported HTML.** Code blocks keep their language label.

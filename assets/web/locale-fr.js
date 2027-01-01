@@ -1747,7 +1747,11 @@ export default {
   "Not a text file": "Ce n’est pas un fichier texte",
   "Could not read this file": "Impossible de lire ce fichier",
   "This image could not be read back": "Impossible de relire cette image",
-  "take back": "reprendre",
+  "Up next": "À suivre",
+  "Show less": "Voir moins",
+  "Collapse": "Réduire",
+  "Take back": "Reprendre",
+  "$1 more": "$1 de plus",
   "Back to the question, before the model reads it": "Revenir à la question avant que le modèle ne la lise",
   "Back into the input, before the model reads it":
     "Remettre dans le champ de saisie avant que le modèle ne lise le message",

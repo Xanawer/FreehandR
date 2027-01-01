@@ -304,32 +304,73 @@ pub fn gateway() -> Option<Map<String, Value>> {
     load_settings().get("gateway").and_then(Value::as_object).filter(|g| truthy(g.get("api_base"))).cloned()
 }
 
+pub(crate) fn validate_model_providers(gw: &Value) -> Result<(), &'static str> {
+    let Some(rules) = gw.get("model_providers") else { return Ok(()) };
+    if rules.as_object().is_some_and(|rules| {
+        rules.iter().all(|(pattern, provider)| {
+            !pattern.is_empty()
+                && pattern.chars().count() <= 1000
+                && pattern.trim() == pattern
+                && !pattern.strip_suffix('*').unwrap_or(pattern).contains('*')
+                && matches!(provider.as_str(), Some(RESPONSES | CHAT | ANTHROPIC))
+        })
+    }) {
+        return Ok(());
+    }
+    Err("gateway.model_providers must map model IDs or prefixes ending in * to openai-responses, \
+         openai-chat or anthropic.")
+}
+
+fn gateway_provider<'a>(model: &str, gw: &'a Map<String, Value>) -> &'a str {
+    // The picker's full ID wins before pinning an account. JSON key order must not affect overlapping prefixes.
+    if let Some(rules) = gw.get("model_providers").and_then(Value::as_object) {
+        let longest = || {
+            rules
+                .iter()
+                .filter(|(key, _)| key.strip_suffix('*').is_some_and(|prefix| model.starts_with(prefix)))
+                .max_by_key(|(key, _)| key.len())
+                .map(|(_, value)| value)
+        };
+        if let Some(provider) = rules.get(model).or_else(longest).and_then(Value::as_str) {
+            return provider;
+        }
+    }
+    static CHAT_FAMILY: OnceLock<Regex> = OnceLock::new();
+    let family = CHAT_FAMILY.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)(?:^|[-._])(?:deepseek|kimi|moonshot|qwen|qwq|glm|chatglm|minimax|grok|gpt-oss|llama|gemma|phi|",
+            r"mistral|mixtral|codestral|devstral|ministral|pixtral)(?:$|[-._:]|[0-9])"
+        ))
+        .unwrap()
+    });
+    let lower = model.to_lowercase();
+    let slug = model.split('@').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    if lower.contains("claude-") {
+        ANTHROPIC
+    } else if lower.contains("gemini-") || family.is_match(slug) {
+        CHAT
+    } else {
+        RESPONSES
+    }
+}
+
 pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Map<String, Value> {
     let base = gw.get("api_base").and_then(Value::as_str).unwrap_or("").trim_end_matches('/').to_string();
     let mut route = Map::new();
-    let (provider, api_base) = if model.contains("claude-") {
-        let b = gw
-            .get("anthropic_api_base")
+    let provider = gateway_provider(model, gw);
+    let api_base = if provider == ANTHROPIC {
+        gw.get("anthropic_api_base")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| base.strip_suffix("/v1").unwrap_or(&base).to_string());
-        (ANTHROPIC, b)
-    } else if model.contains("gemini-") {
-        (CHAT, base.clone())
+            .unwrap_or_else(|| base.strip_suffix("/v1").unwrap_or(&base))
     } else {
-        (RESPONSES, base.clone())
+        &base
     };
     route.insert("provider".into(), json!(provider));
-    if provider != ANTHROPIC {
-        route.insert("api_base".into(), json!(api_base));
-    }
+    route.insert("api_base".into(), json!(api_base));
     route.insert("api_key_env".into(), gw.get("api_key_env").cloned().unwrap_or(Value::Null));
     route.insert("auth".into(), json!("api_key"));
     route.insert("accounts".into(), gw.get("accounts").cloned().unwrap_or(Value::Null));
-    if provider == ANTHROPIC {
-        route.insert("api_base".into(), json!(api_base));
-    }
     route
 }
 
@@ -653,6 +694,9 @@ pub(crate) fn oauth_settings(p: OAuth) -> Map<String, Value> {
 /// Why a session with this config has nothing to sign its requests with, in words for the person. None when it has,
 /// and for any service but the two public ones: a gateway or a local server may need no key at all.
 pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
+    if let Some(error) = cfg.get("gateway").and_then(|gw| validate_model_providers(gw).err()) {
+        return Some(error.into());
+    }
     let text = |k: &str| cfg.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let name = text("provider").unwrap_or(RESPONSES);
     let method = match Method::of(cfg) {
@@ -1173,14 +1217,19 @@ pub(crate) fn create_with_settings(
 ) -> std::io::Result<PathBuf> {
     let sid = format!("{}-{}", util::strftime_local("%Y%m%d-%H%M%S"), uuid_hex(6));
     let d = sessions_dir().join(&sid);
+    // A rejected route must not leave a partial session or an unused workspace behind.
+    let workspace = auth::home().join("workspaces").join(&sid);
+    let mut config = config_from_settings(cwd.unwrap_or(&workspace), interactive, overrides, settings);
+    if let Some(gateway) = config.get("gateway") {
+        validate_model_providers(gateway).map_err(std::io::Error::other)?;
+    }
     std::fs::create_dir_all(&d)?;
     let cwd = match cwd {
         Some(c) => c.to_path_buf(),
         None => {
             project = false;
-            let w = auth::home().join("workspaces").join(&sid);
-            std::fs::create_dir_all(&w)?;
-            w.canonicalize()?
+            std::fs::create_dir_all(&workspace)?;
+            workspace.canonicalize()?
         }
     };
     let trusted_in = worktree.map(|(p, _, _)| p).unwrap_or(&cwd);
@@ -1189,7 +1238,6 @@ pub(crate) fn create_with_settings(
         d.join("prompt.md"),
         format!("{PROMPT}{display}{}", if interactive { INTERACTIVE_NOTE } else { "" }),
     )?;
-    let mut config = config_from_settings(&cwd, interactive, overrides, settings);
     // Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     // project skills out of the context.
     if !config.contains_key("project_instructions") {
@@ -2555,6 +2603,100 @@ mod tests {
         assert_eq!(gateway_route("gw-claude-opus-5-5", &gw)["provider"], ANTHROPIC);
         assert_eq!(gateway_route("gemini-4-neon", &gw)["provider"], CHAT);
         assert_eq!(gateway_route("gpt-6", &gw)["provider"], RESPONSES);
+    }
+
+    #[test]
+    fn gateway_recognizes_chat_families_only_in_the_deployment_slug() {
+        let gw = Map::new();
+        for model in [
+            "gw-prod-kimi-k3.1-pro",
+            "vendor/DeepSeek-R1",
+            "gw-Qwen3-Coder",
+            "team/GLM-5",
+            "gw-MiniMax-M4",
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "llama3.2:latest",
+            "google/gemma-3-27b-it",
+            "mistralai/Codestral-2501",
+            "gw-devstral-2512",
+            "mixtral-8x7b",
+            "moonshot-v1-8k",
+            "qwq-32b",
+            "microsoft/Phi-4",
+            "openai/gpt-oss-20b",
+            "x.GROK4",
+            "team_chatglm",
+            "pixtral:alpha",
+            "ministral",
+            "mistral-large-4",
+            "Gemini-4",
+        ] {
+            assert_eq!(gateway_route(model, &gw)["provider"], CHAT, "{model}");
+        }
+        for model in [
+            "gw-gpt-6.3-astra",
+            "openai/o3",
+            "notqwen3",
+            "gw-llamatic",
+            "ophi-4",
+            "deepseek-team/gpt-6",
+            "private@team-minimax",
+            "gw-unlisted",
+        ] {
+            assert_eq!(gateway_route(model, &gw)["provider"], RESPONSES, "{model}");
+        }
+        assert_eq!(gateway_route("GW-Claude-Test", &gw)["provider"], ANTHROPIC);
+    }
+
+    #[test]
+    fn invalid_gateway_rules_do_not_create_an_empty_session_or_workspace() {
+        with_home(|home| {
+            let gateway = json!({"api_base":"http://127.0.0.1:4000/v1","model_providers":{"bad*rule":CHAT}});
+            save_setting("gateway", gateway).unwrap();
+            let error = create(None, true, &Map::new(), false).unwrap_err();
+            assert!(error.to_string().contains("model_providers"));
+            for dir in ["sessions", "workspaces"] {
+                let path = home.join(dir);
+                assert!(!path.exists() || path.read_dir().unwrap().next().is_none(), "{dir}");
+            }
+        });
+    }
+
+    #[test]
+    fn gateway_uses_exact_then_longest_prefix_before_defaults() {
+        let gw = json!({"api_base":"https://gateway.example/v1/", "anthropic_api_base":"https://messages.example",
+            "model_providers":{"gw-*":CHAT,"gw-private-*":ANTHROPIC,"gw-private-kimi-k3":RESPONSES,"*":CHAT},
+            "accounts":{"gw-":"team-a"}});
+        for (id, expected) in [
+            ("gw-claude-custom", CHAT),
+            ("gw-private-a", ANTHROPIC),
+            ("gw-private-kimi-k3", RESPONSES),
+            ("unlisted", CHAT),
+        ] {
+            let route = gateway_route(id, gw.as_object().unwrap());
+            assert_eq!(route["provider"], expected, "{id}");
+            let base = if expected == ANTHROPIC { "https://messages.example" } else { "https://gateway.example/v1" };
+            assert_eq!(route["api_base"], base);
+            assert_eq!(route["accounts"], gw["accounts"]);
+        }
+    }
+
+    #[test]
+    fn synced_prices_use_the_longest_matching_deployment_suffix() {
+        with_home(|home| {
+            let models = json!({"next-astra":{"pricing":{"input":1}},"gpt-next-astra":{"pricing":{"input":2}},
+                "gw-gpt-next-astra":{"pricing":{"input":3}},"router/Team-Model:fast":{"pricing":{"input":4}},
+                "qwen-next":{"pricing":{"input":5}}});
+            util::write_json(&home.join("models.json"), &json!({"models":models})).unwrap();
+            let rate = |m| crate::runtime::pricing::cached_pricing(m).map(|p| p["input"].clone());
+            assert_eq!(rate("gw-gpt-next-astra"), Some(json!(3)));
+            assert_eq!(rate("team-prod-gpt-next-astra"), Some(json!(2)));
+            assert_eq!(rate("router/team-GPT-next-astra:fast@team"), Some(json!(2)));
+            assert_eq!(rate("router/Team-Model:fast"), Some(json!(4)));
+            assert_eq!(rate("vendor/prodQwen-Next:fast@team"), Some(json!(5)));
+            assert_eq!(rate("team-othernext-astra"), None);
+            assert_eq!(rate("team-gpt-next-astra-preview"), None);
+        });
     }
 
     #[test]

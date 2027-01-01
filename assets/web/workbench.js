@@ -22,9 +22,13 @@
     if (hint) hint.textContent = cachedBindings.new.replace("Mod+", MOD);
   };
   let selected = "files";
-  // a commit message being written outlives the Git panel being drawn again (a stage, an unstage, a refresh), one per
-  // repository; it is let go once committed
-  const commitDrafts = new Map();
+  // An unfinished message belongs to the repository across redraws and reloads.
+  const commitDrafts = new Map(Object.entries(recall("freehand.commitDrafts", {})));
+  function setCommitDraft(root, text) {
+    if (text) commitDrafts.set(root, text);
+    else commitDrafts.delete(root);
+    keep("freehand.commitDrafts", Object.fromEntries(commitDrafts));
+  }
   const filesAt = new Map();                          // the Files list's folder and options, per conversation
   // pages of the settings window (the workbench draws them there) and the settings tab each is on
   const settingsTab = { workspaces: "workspaces", usage: "usage", trash: "trash",
@@ -718,17 +722,21 @@
         }
         tree.replaceChildren(frag);
       };
+      let folderRequest = 0;
       const load = async () => {
+        const id = ++folderRequest;
         const data = await request("files", { root, path: folder }, sid);
-        if (!active(body)) return;
-        folder = data.folder;
-        filesAt.set(sid, { folder, root, order, mode });
-        items = data.items;
+        if (id !== folderRequest || !active(body)) return;
+        let listing = data.items;
         if (mode === "changed") {
           const changes = await api(`/api/sessions/${sid}/changes`);
+          if (id !== folderRequest || !active(body)) return;
           const paths = new Set(changes.files.map((f) => pathKey(joinPath(data.root, f.path))));
-          items = items.filter((f) => f.directory || paths.has(pathKey(f.path)));
+          listing = listing.filter((f) => f.directory || paths.has(pathKey(f.path)));
         }
+        folder = data.folder;
+        filesAt.set(sid, { folder, root, order, mode });
+        items = listing;
         // the folder as the steps from the top one, each a way back up
         const steps = [];
         const relative = pathKey(folder).startsWith(pathKey(data.root)) ? pathKey(folder).slice(data.root.length) : "";
@@ -789,7 +797,7 @@
       body.replaceChildren(bar, search, tree);
       await load();
     },
-    async git(body, sid) {
+    async git(body, sid, { keepTab = false } = {}) {
       const data = await request("git", {}, sid);
       if (!active(body)) return;
       if (data.repo === false) {                      // nothing went wrong and nothing would change on a second try
@@ -798,14 +806,20 @@
         return;
       }
       const content = el("div", "git-content"), tabs = el("div", "wb-tabs git-tabs");
-      const refresh = () => open("git");
       const op = async (action, extra = {}) => {
+        const tab = tabs.querySelector(".on");
         const result = await post("git", { action, ...extra }, sid);
+        // Clear only the message that was committed, before the refreshed panel reads the draft.
+        if (action === "commit" && commitDrafts.get(data.root) === extra.message) setCommitDraft(data.root, "");
         if (result.output) toast(result.output.slice(-300));
         if (result.path) {
           await addProject(result.path);
           toast("Worktree created. New conversations here have an isolated working folder.");
-        } else await refresh();
+        } else if (sid === view.session && active(body)) {
+          // A tab chosen while Git worked stays open, and shows the result too.
+          if (tab?.classList.contains("on")) await open("git");
+          else await panels.git(body, sid, { keepTab: true });
+        }
       };
       const remote = async (action) => {
         const about = "Git credentials and hooks are used. Pull is fast-forward only; push never force-pushes.";
@@ -850,7 +864,9 @@
       more.setAttribute("aria-haspopup", "menu");
       const heading = row(summary, more);
       heading.classList.add("git-heading");
+      const shown = keepTab && body.querySelector(".git-tabs .on")?.dataset.name || "Changes";
       body.replaceChildren(heading, tabs, content);
+      let patchRequest = 0;
       const views = {
         Changes() {
           const chosen = new Set(), list = el("div", "git-files"), patch = el("div", "git-patch diff");
@@ -858,14 +874,26 @@
           selection.hidden = true;
           selection.classList.add("git-selection");
           patch.tabIndex = 0;
-          const detail = el("div", "wb-review"), selected = { path: "", staged: false };
+          const detail = el("div", "wb-review");
           const show = async (file, staged) => {
-            selected.path = file.path; selected.staged = staged;
+            const id = ++patchRequest;
             const diff = await request("git-diff", { path: file.path, staged: staged ? "1" : "0",
               untracked: file.index === "?" ? "1" : "0" }, sid);
-            if (!active(body)) return;
+            if (id !== patchRequest || !active(list)) return;
             // coloured as the conversation's diffs are, and opened with the file rather than below the fold
             patch.innerHTML = diff.patch ? diffHtml(diff.patch) : "";
+            patch.onclick = (event) => {
+              const num = event.target.closest(".d-num");
+              if (!num || Number(num.dataset.line) <= 0) return;
+              const quote = num.parentElement.querySelector(".d-text")?.textContent || "";
+              feedback(file.path, num.dataset.line, quote);
+            };
+            patch.onkeydown = (event) => {
+              if (event.target.matches(".d-num") && (event.key === "Enter" || event.key === " ")) {
+                event.preventDefault();
+                event.target.click();
+              }
+            };
             if (!diff.patch) patch.textContent = "No textual difference.";
             if (diff.cut) patch.append(text("Diff truncated"));
             list.querySelectorAll(".wb-row").forEach((r) => r.classList.toggle("on", r.dataset.path === file.path));
@@ -906,7 +934,7 @@
           message.wrap.classList.add("git-message");
           message.input.placeholder = "Commit message";
           message.input.value = commitDrafts.get(data.root) || "";
-          message.input.addEventListener("input", () => commitDrafts.set(data.root, message.input.value));
+          message.input.addEventListener("input", () => setCommitDraft(data.root, message.input.value));
           const selectedPaths = (action) => {
             if (!chosen.size) throw new Error("Select files first.");
             const paths = [];
@@ -929,10 +957,7 @@
             const commit = button("Commit staged", async () => {
               if (await confirmDialog("Commit staged files?", "Git hooks and signing run as configured. "
                 + "Only the index is committed.", "Commit")) {
-                const said = message.input.value;
-                commitDrafts.delete(data.root);             // before the panel is drawn again around the commit
-                try { await op("commit", { message: said }); }
-                catch (err) { commitDrafts.set(data.root, said); throw err; }
+                await op("commit", { message: message.input.value });
               }
             });
             // the panel's one main action, once there is something for it to act on
@@ -952,7 +977,9 @@
           const detail = el("pre", "git-patch");
           for (const line of data.log.split("\n").filter(Boolean)) {
             content.append(button(line, async () => {
+              const id = ++patchRequest;
               const found = await request("git-commit", { commit: line.split("\t")[0] }, sid);
+              if (id !== patchRequest || !active(detail)) return;
               detail.textContent = found.patch + (found.cut ? "\n[Truncated]" : "");
             }, "commit-row"));
           }
@@ -1009,7 +1036,7 @@
         });
         tab.dataset.name = name; tabs.append(tab);
       }
-      tabs.firstChild.classList.add("on"); views.Changes();
+      tabs.querySelector(`[data-name=${shown}]`).classList.add("on"); views[shown]();
     },
     async preview(body, sid) {
       const saved = recall("freehand.previewURLs", {});

@@ -1689,7 +1689,11 @@ export default {
   "Not a text file": "Metin dosyası değil",
   "Could not read this file": "Bu dosya okunamadı",
   "This image could not be read back": "Bu görsel geri okunamadı",
-  "take back": "geri al",
+  "Up next": "Sıradaki",
+  "Show less": "Daha az göster",
+  "Collapse": "Daralt",
+  "Take back": "Geri al",
+  "$1 more": "$1 tane daha",
   "Back to the question, before the model reads it": "Model okumadan önce soruya dön",
   "Back into the input, before the model reads it": "Model okumadan önce giriş alanına geri al",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

@@ -407,15 +407,45 @@ async function callService(route, body, url = address) {
     headers: { Authorization: `Bearer ${base.searchParams.get("token")}`, "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10000) });
   const data = await result.json();
-  if (!result.ok) throw new Error(data.error || "The local service refused this operation.");
+  if (!result.ok) {
+    const error = new Error(data.error || "The local service refused this operation.");
+    error.status = result.status;
+    throw error;
+  }
   return data;
 }
 async function replayRecovery() {
   const changes = recovery.read(recoveryPath());
-  if (Object.keys(changes).length) {
-    await callService("/api/workbench/state", { changes });
-    recovery.ack(recoveryPath(), changes);
+  if (!Object.keys(changes).length || await replay(changes)) return;
+  // One draft that is too large must not take the other drafts out of the app with it.
+  const refused = {};
+  for (const part of recovery.parts(changes)) {
+    if (await replay(part)) continue;
+    for (const [key, value] of Object.entries(part)) {
+      refused[key] = value && typeof value === "object" ? { ...refused[key], ...value } : value;
+    }
   }
+  if (!Object.keys(refused).length) return;
+  // Retrying a rejected draft on every launch would keep the window from ever opening.
+  const backup = recovery.preserve(recoveryPath(), refused);
+  recovery.ack(recoveryPath(), refused);
+  const answer = await dialog.showMessageBox({ type: "warning", title: "FreehandR",
+    message: "Some unsaved changes could not be restored.",
+    detail: `FreehandR saved a separate recovery copy at\n${backup}`,
+    buttons: ["Continue", "Show in folder"], defaultId: 0, cancelId: 0 });
+  if (answer.response === 1) shell.showItemInFolder(backup);
+}
+// False when the service will never take these changes; other failures are worth another try.
+async function replay(changes) {
+  const body = { changes: recovery.forService(changes) };
+  // The service hangs up on a larger request before reading it, which looks like a lost connection here.
+  if (!recovery.fits(body)) return false;
+  try { await callService("/api/workbench/state", body); } catch (error) {
+    if (error.status === 400 || error.status === 413) return false;
+    throw error;
+  }
+  recovery.ack(recoveryPath(), changes);
+  return true;
 }
 async function restartService(stop = true, bin = serviceBin) {
   if (restarting) return restarting;
@@ -485,8 +515,9 @@ ipcMain.handle("file-thumbnail", async (event, file) => {
   try {
     const stat = await fs.promises.stat(file);
     if (!stat.isFile() || stat.size > 64_000_000) return "";
-    const image = await nativeImage.createThumbnailFromPath(file, { width: 320, height: 180 });
-    return image.isEmpty() ? "" : image.toDataURL();
+    // On macOS toDataURL stretches the page to the requested box. PNG keeps the original proportions.
+    const image = await nativeImage.createThumbnailFromPath(file, { width: 320, height: 320 });
+    return image.isEmpty() ? "" : "data:image/png;base64," + image.toPNG().toString("base64");
   } catch { return ""; }
 });
 ipcMain.handle("save-as", async (event, name) => {

@@ -1,6 +1,6 @@
 //! Provider-aware model names and reasoning levels. Never hold the renderer while a picker waits for input.
 use super::Repl;
-use crate::runtime::providers;
+use crate::runtime::{pricing, providers};
 use crate::tui::{self, Choice, Choices};
 use crate::{chat, models, session, util};
 use serde_json::Value;
@@ -54,6 +54,28 @@ fn readable(id: &str) -> String {
 fn picker_rows(models: &[String], current: &str) -> Vec<(String, String)> {
     let detail = |m: &String| if m == current { format!("{m} · current") } else { m.clone() };
     models.iter().map(|m| (readable(m), detail(m))).collect()
+}
+
+/// Upstream displays six significant digits in dollars per million tokens.
+fn amount(rate: &Value) -> String {
+    let Some(price) = rate.as_f64().filter(|n| (0.0..1e300).contains(n)) else { return "—".into() };
+    let value = price * 1e6;
+    let scientific = format!("{value:.5e}");
+    let (digits, exp) = scientific.split_once('e').unwrap();
+    let exponent: i32 = exp.parse().unwrap();
+    if !(-4..6).contains(&exponent) {
+        let digits = digits.trim_end_matches('0').trim_end_matches('.');
+        return format!("${digits}e{exponent:+03}");
+    }
+    let fixed = format!("{value:.*}", (5 - exponent) as usize);
+    let number = if fixed.contains('.') { fixed.trim_end_matches('0').trim_end_matches('.') } else { &fixed };
+    format!("${number}")
+}
+
+fn price_hint(model: &str, catalog: Option<&util::Obj>) -> Option<String> {
+    let rate = pricing::lookup(&pricing::base_model(model)).or_else(|| pricing::catalog_pricing(model, catalog?))?;
+    let [input, read, write, output] = ["input", "cached_input", "cache_write", "output"].map(|key| amount(&rate[key]));
+    Some(format!("in {input}  read {read}  write {write}  out {output}"))
 }
 
 /// As in difflib, compare the longest matching block, then the unmatched pieces on either side.
@@ -305,10 +327,25 @@ impl Repl {
             let at = models.iter().position(|m| m == &current).unwrap_or(0);
             let mut rows = picker_rows(&models, &current);
             rows.extend(others.iter().map(|o| (readable(&o.model), format!("{} · {}", o.connection, o.model))));
+            let ids: Vec<_> = models.iter().chain(others.iter().map(|o| &o.model)).cloned().collect();
+            let cache = session::models_cache_arc();
+            let catalog = cache.get("models").and_then(Value::as_object);
+            let mut heading = heading.to_string();
+            let mut priced = false;
+            for ((_, detail), id) in rows.iter_mut().zip(&ids) {
+                if let Some(hint) = price_hint(id, catalog) {
+                    detail.push_str("  ");
+                    detail.push_str(&hint);
+                    priced = true;
+                }
+            }
+            if priced {
+                heading.push_str("\nStandard USD / 1M tokens · read/write = cache");
+            }
             let choice = Choices::new("Model", rows)
                 .initial(at)
-                .subtitle(heading)
-                .values(models.iter().chain(others.iter().map(|o| &o.model)).cloned().collect())
+                .subtitle(&heading)
+                .values(ids)
                 .typed("Use “{}”", "an ID the service did not list")
                 .choose(log);
             return match choice {
@@ -429,6 +466,16 @@ mod tests {
             assert_eq!(read_json(&path).unwrap(), config, "{change}");
             assert!(std::fs::read_to_string(&path).unwrap().is_ascii());
         }
+    }
+
+    #[test]
+    fn price_hints_distinguish_missing_rates_from_zero_and_use_standard_units() {
+        let catalog = serde_json::json!({"next":{"pricing":{"input":0.0,"output":1.234567e-6,"cache_write":-1}}});
+        assert_eq!(price_hint("gw-next", catalog.as_object()).unwrap(), "in $0  read —  write —  out $1.23457");
+        assert_eq!(price_hint("gw-gpt-6.1-sol", None).unwrap(), "in $2  read $0.1  write $2.5  out $10");
+        assert_eq!(price_hint("unknown", None), None);
+        assert_eq!(amount(&serde_json::json!(1e-12)), "$1e-06");
+        assert_eq!(amount(&serde_json::json!(0.12345)), "$123450");
     }
 
     #[test]

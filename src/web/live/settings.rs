@@ -32,6 +32,7 @@ impl Conversation {
     pub(super) fn apply_pending(&self, v: &mut Inner, session: &mut Session) -> Option<String> {
         session::apply_conversation_settings(&mut session.agent);
         let mut pending = std::mem::take(&mut v.pending);
+        let restoring = std::mem::take(&mut v.restoring_effort);
         for key in ["connection_model", "model"] {
             if let Some(model) = pending.remove(key) {
                 if let Err(e) = change(session, key, &model) {
@@ -41,7 +42,18 @@ impl Conversation {
         }
         for (key, mut value) in pending {
             if key == "reasoning_effort" {
-                value = modelmetadata::fit_effort(&value, &session::model_efforts(&session.agent.cfg, None));
+                let offered = session::model_efforts(&session.agent.cfg, None);
+                if restoring && offered.is_empty() {
+                    continue;
+                }
+                value = modelmetadata::fit_effort(&value, &offered);
+                if restoring {
+                    let level = value.as_str().unwrap_or_default();
+                    if let Err(e) = chat::change_effort(&mut session.agent, &self.dir, level, false) {
+                        return Some(e);
+                    }
+                    continue;
+                }
             }
             if let Err(e) = change(session, &key, &value) {
                 return Some(e);
@@ -68,6 +80,7 @@ impl Conversation {
                     // Keep only the service and model the person approved. Recheck the route at idle.
                     v.pending.remove("model");
                     v.pending.remove("reasoning_effort");
+                    v.restoring_effort = false;
                     v.pending.insert(
                         key.into(),
                         json!({"id":target.id,"scope":target.scope,
@@ -90,6 +103,7 @@ impl Conversation {
                         format!("{m} takes the effort {}.", offered.join(", "))
                     }));
                 }
+                v.restoring_effort = false;
             }
             "compaction" => compaction::validate(Some(value)).map_err(Error::refused)?,
             "model" if value.as_str().is_some_and(|s| !s.is_empty()) => {

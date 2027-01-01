@@ -98,11 +98,15 @@ pub fn lookup(name: &str) -> Option<&'static Value> {
     table().iter().find(|(k, _)| *k == name).map(|(_, v)| v)
 }
 
+fn model_slug(model: &str) -> &str {
+    let name = model.split('@').next().unwrap_or("");
+    name.rsplit('/').next().unwrap_or("").split(':').next().unwrap_or("")
+}
+
 /// The model's own name without a gateway or provider prefix, for the built-in tables: gw-gpt-6-astra ->
 /// gpt-6-astra, deepseek/deepseek-reasoner -> deepseek-reasoner, my-gateway-claude-opus-5-5 -> claude-opus-5-5.
 pub fn base_model(model: &str) -> String {
-    let name = model.split('@').next().unwrap_or("");
-    let slug = name.rsplit('/').next().unwrap_or("").split(':').next().unwrap_or("").to_string();
+    let slug = model_slug(model);
     let low = slug.to_lowercase();
     if lookup(&low).is_some() {
         return low;
@@ -118,23 +122,31 @@ pub fn base_model(model: &str) -> String {
         .filter(|k| low.strip_suffix(k).is_some_and(|p| p.ends_with('-')))
         .max_by_key(|k| k.len())
         .map(str::to_string)
-        .unwrap_or(slug)
+        .unwrap_or_else(|| slug.to_string())
 }
 
 /// Per-token pricing from models.json (populated by `freehand models --sync`), when not in the table.
 pub fn cached_pricing(model: &str) -> Option<Value> {
     let cache = crate::session::models_cache_arc();
-    let models = cache.get("models")?.as_object()?;
-    let bm = base_model(model);
-    let low = bm.to_lowercase();
-    for key in [model, bm.as_str(), low.as_str()] {
-        if let Some(p) = models.get(key).and_then(|e| e.get("pricing")) {
-            if p.is_object() {
-                return Some(p.clone());
-            }
-        }
+    catalog_pricing(model, cache.get("models")?.as_object()?).cloned()
+}
+
+pub(crate) fn catalog_pricing<'a>(model: &str, models: &'a Map<String, Value>) -> Option<&'a Value> {
+    // A synced model can be newer than the built-in family list. Try the longest suffix first.
+    let mut slug = model_slug(model);
+    let rate = |key: &str| models.get(key)?.get("pricing").filter(|v| v.is_object());
+    if let Some(exact) = rate(model) {
+        return Some(exact);
     }
-    None
+    while !slug.is_empty() {
+        if let Some(price) = rate(slug).or_else(|| rate(&slug.to_lowercase())) {
+            return Some(price);
+        }
+        let Some((_, suffix)) = slug.split_once('-') else { break };
+        slug = suffix;
+    }
+    // Keep matching known families even when the gateway omits the separator.
+    rate(&base_model(model))
 }
 
 #[cfg(test)]
